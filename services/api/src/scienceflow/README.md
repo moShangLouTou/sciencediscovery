@@ -39,6 +39,19 @@ versions, and `services/scienceflow-preparation/preparation.py` lists packages
 and probes evaluators through the engine's own backend. The design and scope are
 documented in [`docs/en/scienceflow-task-intake.md`](../../../../docs/en/scienceflow-task-intake.md).
 
+The conversation research mode runs on a shared, engine-neutral operation
+lifecycle in `services/api/src/research/`. ScienceFlow is its first concrete
+engine adapter; the service owns operation identity, cancellation ownership,
+terminal observation and delivery retry, while the adapter owns staging, the
+Python pilot, engine-record reads, stop and result publication. The extracted
+boundary, what stays ScienceFlow-specific, and its retained limitations are
+documented in
+[`docs/en/design/research-engine-adapter.md`](../../../../docs/en/design/research-engine-adapter.md).
+Note that the service entry itself is still ScienceFlow-specific: `start`
+resolves the SD model and persists SF-shaped operation/launch records before the
+shared lifecycle runs, so a different engine also needs its own admission and
+configuration mapping.
+
 Files:
 
 | File | Role |
@@ -68,6 +81,9 @@ Files:
 | `prepared-inputs.ts` | Prepare action: gates, contract re-read, Runner call, receipt |
 | `prepared-inputs-http.ts` | The two prepared-input routes and their status mapping |
 | `result-delivery.ts` | `deliver`: resolves one existing run's selected result and publishes it as Session Artifacts |
+| `engine-adapter.ts` | The ScienceFlow engine adapter: staging, pilot launch, engine-record reads, stop and result publication |
+| `../research/engine-adapter.ts` | Engine-neutral operation record, adapter interface and lifecycle transitions |
+| `../research/operation-lifecycle.ts` | Shared lifecycle: launch gating, bounded observation, cancellation and delivery retry |
 
 `result-delivery.ts` backs `research-pilot-cli.ts deliver`: it re-registers the
 run, reads it through the same binding/reader/DTO path, requires the selected
@@ -1116,7 +1132,6 @@ stored row.
    await: nothing is recorded as current.
 8. Delete the Session/Project during the await or before a save: no row is
    resurrected.
-
 
 ## Known limits
 
