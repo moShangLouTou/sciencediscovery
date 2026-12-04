@@ -106,3 +106,24 @@ test("always_allow auto-authorizes the ordinary connector but still cards the di
     await rm(f.root, { recursive: true, force: true });
   }
 });
+
+for (const mode of ["ask_for_dangerous", "always_allow"] as const) {
+  test(`SDK Web preflight keeps disclosure explicit in ${mode} without invoking a platform provider`, async () => {
+    const { createWebWorkspaceTools } = await import("@sciencediscovery/data-source");
+    const f = await fixture();
+    try {
+      await f.store.setApprovalMode(f.session.id, mode);
+      const calls: string[] = [], pending: PermissionRequest[] = [];
+      const tools = createWebWorkspaceTools({ broker: new WebBroker(f.root, f.store, gateway(calls)),
+        context: { ...context, sessionId: f.session.id, requireDisclosure: true }, permission: runtimeFor(f.store, f.session.id, pending) });
+      await tools.authorizeWebCall("sdk-search", "search", `Unpublished finding ${randomUUID()}`);
+      assert.deepEqual(calls, []);
+      assert.ok(pending.some(request => request.action === "web_disclosure"));
+      const auth = f.store.listPermissionAuthorizations(f.session.id).find(value => value.action === "web_disclosure");
+      assert.equal(auth?.source, "user_once");
+      assert.ok(f.store.listPermissionAuthorizations(f.session.id).some(value => value.action === "connector"));
+      await assert.rejects(tools.authorizeWebCall("private-target", "fetch", "http://127.0.0.1/private"), /private network/u);
+      assert.deepEqual(calls, []);
+    } finally { await rm(f.root, { force: true, recursive: true }); }
+  });
+}

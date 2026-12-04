@@ -116,6 +116,8 @@ export function configuredMaxParallelToolCalls(
 
 export interface NativeAgentOptions extends WorkspaceAgentOptions {
   constraintPolicy?: import("../agent-run/constraint-policy.js").RunConstraintPolicy;
+  /** Validate task obligations before either plan implementation marks everything completed. */
+  planCompletionGate?: () => Promise<CompletionGateFailure | undefined>;
   versioning?: AgentVersioningOptions;
   /** Stable identity for logging/tracing; use the session id. */
   sessionId: string;

@@ -106,6 +106,7 @@ export function createAgentRun(
   const agent = (bindings.createAgent ?? defaultAgentFactory())({
     ...bindings.workspace,
     constraintPolicy,
+    planCompletionGate: () => completionGate({ ignorePlan: true }),
     extraTools: [...(bindings.workspace.extraTools ?? []), ...constraintPolicy.tools],
     ...(bindings.pluginSettings ? { pluginSettings: structuredClone(bindings.pluginSettings) } : {}),
     ...(bindings.disabledPlugins ? { disabledPlugins: bindings.disabledPlugins } : {}),

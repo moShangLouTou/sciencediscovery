@@ -544,6 +544,8 @@ export interface WorkspaceToolOptions {
   }, signal?: AbortSignal) => Promise<unknown>;
   webFetch?: (toolCallId: string, url: string, signal?: AbortSignal) => Promise<unknown>;
   webSearch?: (toolCallId: string, query: string, signal?: AbortSignal) => Promise<unknown>;
+  /** Authorize executor-owned Web tools without selecting or invoking a provider. */
+  authorizeWebCall?: (toolCallId: string, operation: "search" | "fetch", value: string, signal?: AbortSignal) => Promise<void>;
   /** Record a web search or page fetch that another runtime ran (JiuwenSwarm's own tools) as ours are recorded. */
   recordWebResult?: (toolCallId: string, result:
     | { kind: "search"; toolName: string; rows: Array<{ url: string; title?: string; snippet?: string }> }

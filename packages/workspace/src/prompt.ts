@@ -409,6 +409,7 @@ export interface WorkspaceAgentOptions {
   paperExtractPdf?: WorkspaceToolOptions["paperExtractPdf"];
   webFetch?: WorkspaceToolOptions["webFetch"];
   webSearch?: WorkspaceToolOptions["webSearch"];
+  authorizeWebCall?: WorkspaceToolOptions["authorizeWebCall"];
   recordWebResult?: WorkspaceToolOptions["recordWebResult"];
   approvalMode?: "always_allow" | "ask_for_dangerous";
   /**
