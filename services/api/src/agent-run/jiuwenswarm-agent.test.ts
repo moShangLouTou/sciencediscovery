@@ -3259,7 +3259,7 @@ for (const stream of [false, true]) for (const scenario of ["exact", "descriptio
   });
 }
 
-test("a governed SDK run keeps platform web, delegation and plan tools and hides bypasses", async t => {
+test("a governed SDK run honors explicit platform web, delegation and plan routes", async t => {
   const { RunConstraintPolicy } = await import("./constraint-policy.js");
   const { JiuwenSwarmTrajectory } = await import("./jiuwenswarm-trajectory.js");
   const starts: unknown[] = [];
@@ -3268,7 +3268,7 @@ test("a governed SDK run keeps platform web, delegation and plan tools and hides
   let sent: { tools: Array<{ name: string }>; hiddenJiuwenSwarmTools: string[]; nativeTools?: string[] } | undefined;
   const adapter = await fakeAdapter(async ({ body }, response) => { sent = body; response.writeHead(200); response.end(line({ done: { finalText: "ok" } })); });
   try {
-    await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, subagents: "jiuwenswarm", planning: "todo" })(options({
+    await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, web: "platform", subagents: "task", planning: "update_plan" })(options({
       constraintPolicy: policy, extraTools: policy.tools,
       webSearch: async () => ({}), webFetch: async () => ({}),
       runSubagent: async () => { throw new Error("unused"); },
@@ -3285,4 +3285,110 @@ test("a governed SDK run keeps platform web, delegation and plan tools and hides
     assert.equal(starts[0].config.constraintMode, "enforced");
     assert.deepEqual(starts[0].config.effectiveTools, { web: "platform", planning: "update_plan", subagents: "task" });
   } finally { await adapter.close(); }
+});
+
+for (const web of ["jiuwenswarm", "platform"] as const) {
+  for (const planning of ["todo", "update_plan"] as const) {
+    test(`constraints preserve independent ${web} Web and ${planning} planning selections`, async () => {
+      const { RunConstraintPolicy } = await import("./constraint-policy.js");
+      const policy = new RunConstraintPolicy({});
+      let sent: any;
+      const adapter = await fakeAdapter(async ({ body }, response) => { sent = body; response.writeHead(200); response.end(line({ done: { finalText: "ok" } })); });
+      try {
+        await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, tools: "ours", web, planning })(options({
+          constraintPolicy: policy, extraTools: policy.tools, webSearch: async () => ({}), webFetch: async () => ({}),
+          authorizeWebCall: async () => undefined, recordWebResult: async () => undefined,
+          planStore: planRecorder().store as never,
+        })).execute("hello");
+        assert.equal(sent.tools.some((tool: { name: string }) => tool.name === "web_search"), web === "platform");
+        assert.equal(sent.hiddenJiuwenSwarmTools.includes("free_search"), web === "platform");
+        assert.equal(sent.tools.some((tool: { name: string }) => tool.name === "update_plan"), planning === "update_plan");
+        assert.equal(sent.hiddenJiuwenSwarmTools.includes("todo_create"), planning === "update_plan");
+        if (web === "jiuwenswarm") assert.ok(sent.nativeTools.includes("free_search"), "SDK Web remains callable even with tools=ours");
+      } finally { await adapter.close(); }
+    });
+  }
+}
+
+test("native delegation without equivalent child isolation is rejected explicitly before contacting the adapter", async () => {
+  const { RunConstraintPolicy } = await import("./constraint-policy.js");
+  let contacted = false;
+  const agent = createJiuwenSwarmAgentFactory({ adapterUrl: "http://unused.test", subagents: "jiuwenswarm", fetch: async () => { contacted = true; throw new Error("unexpected network"); } })(options({ constraintPolicy: new RunConstraintPolicy({}) }));
+  await assert.rejects(agent.execute("delegate"), /SDK_DELEGATION_CONSTRAINTS_UNAVAILABLE/u);
+  assert.equal(contacted, false);
+});
+
+for (const permitted of [true, false]) {
+  test(`SDK native Web ${permitted ? "allowed" : "denied"} preflight runs before dispatch and successful results satisfy shared requirements`, async () => {
+    const { RunConstraintPolicy } = await import("./constraint-policy.js");
+    const policy = new RunConstraintPolicy({});
+    const registration = policy.tools.find(tool => tool.name === "register_task_requirements"); assert.ok(registration);
+    await registration.execute("register", { artifacts: [], required_calls: [{ tool: "web_search", arguments: { query: "TP53" } }] });
+    const order: string[] = [];
+    const adapter = await fakeAdapter(async ({ body }, response) => {
+      response.writeHead(200);
+      const reply = await fetch(`${body.model.baseUrl}/chat/completions`, {
+        method: "POST", headers: { authorization: `Bearer ${body.model.apiKey}` },
+        body: JSON.stringify({ stream: false, messages: [{ role: "user", content: "search" }], tools: [{ type: "function", function: { name: "free_search", description: "SDK search", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } } }] }),
+      });
+      if (permitted) {
+        assert.equal(reply.status, 200); await reply.text(); order.push("sdk-dispatch");
+        response.write(line({ event: { type: "tool.started", trace: { id: "sdk-web", name: "free_search", native: true, args: { query: "TP53" }, status: "running" } } }));
+        response.write(line({ event: { type: "tool.completed", trace: { id: "sdk-web", name: "free_search", native: true, status: "completed", output: "1. Paper\n   URL: https://example.org/paper\n   Snippet: Finding" } } }));
+      } else { assert.ok(reply.status >= 400); await reply.text(); }
+      response.end(line({ done: { finalText: permitted ? "found" : "authorization blocked" } }));
+    });
+    try {
+      const agent = createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, web: "jiuwenswarm", modelStreamer: async () => ({ assistantMessage: { role: "assistant", content: "" }, toolCalls: [{ id: "sdk-web", name: "free_search", args: { query: "TP53" } }] }) })(options({
+        constraintPolicy: policy, extraTools: policy.tools,
+        webSearch: async () => { throw new Error("platform provider must not run"); },
+        authorizeWebCall: async () => { order.push("authorization"); if (!permitted) throw new Error("disclosure denied"); },
+        recordWebResult: async () => { order.push("provenance"); },
+      }));
+      await agent.execute("search");
+      assert.deepEqual(order, permitted ? ["authorization", "sdk-dispatch", "provenance"] : ["authorization"]);
+      assert.equal((await policy.check())?.code, permitted ? undefined : "REQUIRED_OPERATION_UNRESOLVED");
+    } finally { await adapter.close(); }
+  });
+}
+
+for (const saved of [true, false]) {
+  test(`SDK TODO synchronizes the shared completion state and ${saved ? "preserves defaults" : "rejects failed persistence"}`, async () => {
+    const { RunConstraintPolicy } = await import("./constraint-policy.js");
+    const policy = new RunConstraintPolicy({});
+    const registration = policy.tools.find(tool => tool.name === "register_task_requirements"); assert.ok(registration);
+    await registration.execute("requirements", { artifacts: [], required_calls: [] });
+    const items = [{ id: "a", content: "Step", status: "pending" }];
+    const adapter = await fakeAdapter(async ({ body }, response) => {
+      response.writeHead(200);
+      assert.equal(body.tools.some((tool: { name: string }) => tool.name === "update_plan"), false);
+      assert.equal(body.tools.some((tool: { name: string }) => tool.name === "web_search"), false);
+      assert.equal(body.hiddenJiuwenSwarmTools.includes("free_search"), false);
+      const reply = await fetch(`${body.model.baseUrl}/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${body.model.apiKey}` },
+        body: JSON.stringify({ stream: false, messages: [{ role: "user", content: "plan" }], tools: [{ type: "function", function: { name: "todo_create", description: "SDK TODO", parameters: { type: "object", properties: { tasks: { type: "array", items: { type: "object" } } }, required: ["tasks"] } } }] }) });
+      assert.equal(reply.status, 200); await reply.text();
+      response.write(line({ event: { type: "tool.started", trace: { id: "todo", name: "todo_create", native: true, args: { tasks: items }, status: "running" } } }));
+      response.write(line({ event: { type: "plan.updated", items } }));
+      response.write(line({ event: { type: "tool.completed", trace: { id: "todo", name: "todo_create", native: true, status: "completed", output: "created" } } }));
+      response.end(line({ done: { finalText: "planned" } }));
+    });
+    try {
+      const agent = createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, modelStreamer: async () => ({ assistantMessage: { role: "assistant", content: "" }, toolCalls: [{ id: "todo", name: "todo_create", args: { tasks: items } }] }) })(options({
+        constraintPolicy: policy, extraTools: policy.tools, webSearch: async () => ({}),
+        planStore: { latest: async () => undefined, update: async (input, id) => {
+          if (!saved) throw new Error("plan storage failed");
+          return { agentId: "main", items: input.plan, toolCallId: id, turn: 0, updatedAt: new Date().toISOString() };
+        } },
+      }));
+      if (saved) { await agent.execute("plan"); assert.equal(await policy.check(), undefined); }
+      else await assert.rejects(agent.execute("plan"), /plan storage failed/u);
+    } finally { await adapter.close(); }
+  });
+}
+
+test("Web routing has an explicit independent environment selection", () => {
+  const base = { SCIENCE_AGENT_EXECUTOR: "jiuwenswarm", SCIENCE_AGENT_ADAPTER_URL: "http://adapter", SCIENCE_AGENT_JIUWENSWARM_TOOLS: "ours" };
+  assert.equal(jiuwenSwarmConfigFromEnv({ ...base, SCIENCE_AGENT_JIUWENSWARM_WEB: "jiuwenswarm" })?.web, "jiuwenswarm");
+  assert.equal(jiuwenSwarmConfigFromEnv({ ...base, SCIENCE_AGENT_JIUWENSWARM_WEB: "platform" })?.web, "platform");
+  assert.throws(() => jiuwenSwarmConfigFromEnv({ ...base, SCIENCE_AGENT_JIUWENSWARM_WEB: "typo" }), /must be platform or jiuwenswarm/u);
 });

@@ -18,6 +18,7 @@ adapter 把运行请求转给 JiuwenSwarm，其余 HTTP 路由代理到 API。Pr
 | --- | --- | --- |
 | `SCIENCE_AGENT_JIUWENSWARM_PROMPT` | `replace` | 默认仅使用产品提示词及显式运行规则；`prepend` 将产品提示词放在 JiuwenSwarm 提示词之前。 |
 | `SCIENCE_AGENT_JIUWENSWARM_TOOLS` | `jiuwenswarm` | JiuwenSwarm 的网页、记忆、技能等可用工具与产品工具一起提供；`ours` 改用产品工具集。Swarm 直接操作宿主机的 `bash`、文件读写、`glob`、`grep`、`read_pdf` 会被拦截；命令请使用产品的 `run_shell` 等工作区工具。 |
+| `SCIENCE_AGENT_JIUWENSWARM_WEB` | 跟随 `TOOLS` | 独立选择 `jiuwenswarm` 或 `platform`；不随约束开关改变。SDK Web 也执行出境/主机授权及结果登记。 |
 | `SCIENCE_AGENT_JIUWENSWARM_PLANNING` | `todo` | 启用规划时由 JiuwenSwarm todo 工具维护计划；`update_plan` 改用产品工具。 |
 | `SCIENCE_AGENT_JIUWENSWARM_SUBAGENTS` | `task` | 平台 `task` 派发独立子运行，子运行也由 JiuwenSwarm 执行，并保留产品沙箱、权限、交接和审计；`jiuwenswarm` 改用原生 `subagent_spawn`/`subagent_wait`。 |
 | `SCIENCE_AGENT_JIUWENSWARM_SKILLS` | `jiuwenswarm` | 默认提示词和工具模式下，把选中的技能安装给 `skill_tool`；`ours` 使用产品技能加载方式。JiuwenSwarm 加载失败时可回退到 `read_skill` 和 `read_skill_resource`。 |
@@ -61,3 +62,5 @@ adapter 把运行请求转给 JiuwenSwarm，其余 HTTP 路由代理到 API。Pr
 主代理和平台子代理的运行流记录 `model.input`，包含 `agentId`、`metrics.requestId`、可用时的 `responseId`、`toolsSchemaBytes`、`systemPromptBytes`、`deferredToolCount`、`selectedSkillCount` 和 `visibleToolCount`。可通过既有运行事件读取／导出路径获取，持久化后可重放；与 #1808 共用该记录，不另建计量存储或对外接口。
 
 字节数在模型客户端调用前按最终可见 `tools[]` 的紧凑 JSON 和系统提示 UTF-8 计量，不是字符数、provider token 数或特定协议的完整 HTTP 请求体积。deferred 数只统计本次允许且尚未暴露的工具，技能包数按当前运行允许目录计数。Swarm 网关流重试逐次产生独立 requestId；native 在模型客户端 invoke 边界计量，客户端内部的传输重试不另计。SDK 压缩和会话命名等辅助调用不计入任务输入。provider usage 沿用独立的用量记录；此实现未设置硬预算。
+
+受约束运行中，Web 路径和计划路径分别按 `WEB`、`PLANNING` 选择，SDK TODO 接入同一任务完成门。SDK 原生子代理尚缺隔离的子运行约束及交付身份；显式选择会返回 `SDK_DELEGATION_CONSTRAINTS_UNAVAILABLE`，不会暗中切成平台 `task`。

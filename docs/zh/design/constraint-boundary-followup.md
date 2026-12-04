@@ -49,15 +49,28 @@
 - 因此 v6 从 SDK 的 `free_search/fetch_webpage` 转向 Brave/Jina 平台路径，遭遇 HTTP 429/403 等外部服务问题。v5 到 v6 不只包含最后两项反馈修复，不能直接用它们的耗时、token 或成功率评价延迟发现。
 - 失败后改变参数仍可能反复调用发布，已有提醒没有让模型及时报告基础设施阻塞。恢复策略需区分可修正文稿的引用错误和无法通过修改文稿恢复的服务错误。
 
-## governed 工具路径的明确选择
+## 执行约束与工具路径解耦（当前实现）
 
-本次保留受治理运行使用平台 `web_search/web_fetch/update_plan/task` 的设计。SDK 原生 Web/TODO/委派不能绕开平台出境授权、来源登记、最终计划及任务交付检查；恢复 SDK 原生路径需要先提供等价边界，不能单纯取消隐藏。executor 仍为 JiuwenSwarm。
+约束检查不再覆盖 Web/TODO 的路由配置。executor 仍为 JiuwenSwarm，`constraintMode` 只记录是否强制约束，`effectiveTools` 记录实际路径。
 
-轨迹的 `config` 现在同时记录请求配置、`constraintMode` 与 `effectiveTools`，区分实际 Web、计划和委派路径（不可用时记为 disabled）。实际提供商继续由平台 Web 设置选择，并记入每次 invocation。增加提供商故障定向测试，覆盖 Brave 限流、Jina 拒绝访问和超时：保留分类、可重试性、恢复提示及实际提供商记录；失败不登记成成功来源，不静默切换提供商。
+| 能力 | 独立选择 | 约束接入 |
+|---|---|---|
+| Web | `SCIENCE_AGENT_JIUWENSWARM_WEB=jiuwenswarm/platform`；未指定时跟随 TOOLS：jiuwenswarm 用 SDK，ours 用平台 | SDK 参数离开模型 gateway、交给 SDK 执行前，执行相同出境检查、普通 connector/host 授权及 public URL 检查；工具成功结果先等待来源登记，再更新共享必需操作状态。敏感出境不受 Always Allow 绕过，strict 模式同样有效。 |
+| 计划 | `SCIENCE_AGENT_JIUWENSWARM_PLANNING=todo/update_plan`，默认 todo | SDK TODO 变更前检查任务/子代理交付义务，实际快照通过共享 PlanStore 和完成门持久化；随后同步计划收尾状态。失败不再静默忽略。 |
+| 委派 | 默认 `task`；SDK 原生子代理仍不可在受约束运行中使用 | 当前 SDK 原生子代理未接入隔离的子运行策略和交付身份。显式选择返回 `SDK_DELEGATION_CONSTRAINTS_UNAVAILABLE`，不再静默换路，也不宣称已等价。平台 task 继续使用既有嵌套运行检查。 |
 
-这些是使用模拟提供商的回归测试，不能证明当前 Brave/Jina 的线上可用性，也不把平台路径与 SDK 路径当作相同实验条件。
+SDK Web 所需授权/登记端口缺失、TODO 缺快照或持久化失败、工具执行结果缺失均阻止正常完成。SDK TODO 变更独占一轮工具响应，避免多项并发修改导致检查与实际快照不一致；恢复后的列表需先通过 todo_list 取得活动项，再修改。计划清空/取消不撤销已登记任务义务。
 
-## 本次定向验证
+工具白名单及 Session Web 开关继续生效；选择 SDK Web 不会启用原本禁用的 Web。SDK 工具实际执行仍使用 SDK 提供商，不通过调用平台搜索来伪装 SDK 路径。平台路径也保持原提供商配置。本地测试使用模拟 SDK/提供商，不证明当前外部服务线上可用性。
+
+## 本轮解耦的定向验证
+
+- agent 路由与 gateway/事件边界：16 项通过，覆盖 Web×计划的四种独立组合、原 SDK 兼容路径、授权先于 SDK 执行、拒绝授权无执行、TODO 快照/持久化错误、原生委派明确拒绝及环境变量校验。
+- 策略、SDK 适配、共享 runner、真实权限存储：47 项通过，覆盖必需操作、最终计划门、子代理交付义务、未知执行及 SDK 出境授权等。
+- API 与测试类型检查通过。日志位于 `.tmp/r/routes-*.log`。没有启动产品服务、调用真实模型/提供商或执行完整测试层。
+- SDK 原生子代理的等价边界仍是明确未实现项；本轮没有通过放开原生委派削弱现有约束。
+
+## 前轮路由/错误修复的定向验证
 
 - 模块入口、真实本地图边/版本、图不可用：5 项通过。命令为 `.tmp/r/followup-python/bin/python -m pytest services/memory-graph/tests/test_citation_validation.py -q`（测试临时目录和缓存均指向 `.tmp/r/`）。
 - 发布、注册表结构化错误、引用契约：26 项通过，涵盖 404、503、网络失败、矛盾响应、非法 JSON、单文件与批量错误、停止探针、引用保留及修正后成功保存版本/引用。

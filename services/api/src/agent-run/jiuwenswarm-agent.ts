@@ -27,6 +27,7 @@ import { importSkillsToJiuwenSwarm, listJiuwenSwarmSkills, skillLoadedBy } from 
 import { sessionSkillSection, type SessionSkill } from "./jiuwenswarm-skill-catalog.js";
 import { compactNativeTool } from "./jiuwenswarm-tool-descriptions.js";
 import { seedHistoryText } from "./history-seed.js";
+import { SdkConstraints } from "./sdk-constraints.js";
 import { JiuwenSwarmTrajectory, stateProvider } from "./jiuwenswarm-trajectory.js";
 import { waitForRecording } from "./recording-wait.js";
 import { RunDeadlines } from "./run-deadlines.js";
@@ -72,6 +73,8 @@ export interface JiuwenSwarmAgentConfig {
    * becomes the run's plan. `update_plan`: the model calls ScienceDiscovery's own tool instead.
    */
   planning?: "todo" | "update_plan";
+  /** Web implementation, independent of constraint enforcement and other SDK tools. */
+  web?: "jiuwenswarm" | "platform";
   /**
    * What becomes of JiuwenSwarm's own system prompt. `prepend`: it stays whole (identity, safety,
    * tool rules, memory, context compression, installed skills); ScienceDiscovery's product prompt goes before
@@ -226,7 +229,10 @@ export function jiuwenSwarmConfigFromEnv(env: NodeJS.ProcessEnv = process.env): 
   if (subagents !== "task" && subagents !== "jiuwenswarm") {
     throw new Error("SCIENCE_AGENT_JIUWENSWARM_SUBAGENTS must be task or jiuwenswarm");
   }
+  const web = env.SCIENCE_AGENT_JIUWENSWARM_WEB?.trim();
+  if (web && web !== "platform" && web !== "jiuwenswarm") throw new Error("SCIENCE_AGENT_JIUWENSWARM_WEB must be platform or jiuwenswarm");
   return {
+    ...(web === "platform" || web === "jiuwenswarm" ? { web } : {}),
     adapterUrl: adapterUrl.replace(/\/+$/, ""),
     ...(env.SCIENCE_AGENT_ADAPTER_TOKEN?.trim() ? { adapterToken: env.SCIENCE_AGENT_ADAPTER_TOKEN.trim() } : {}),
     ...(env.SCIENCE_AGENT_JIUWENSWARM_PLANNING?.trim() === "update_plan" ? { planning: "update_plan" as const } : {}),
@@ -335,6 +341,9 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
   }
 
   async execute(text: string): Promise<{ finalMessages: Awaited<ReturnType<NativeAgentHandle["execute"]>>["finalMessages"] }> {
+    if (this.options.constraintPolicy && this.config.subagents === "jiuwenswarm") {
+      throw new Error("SDK_DELEGATION_CONSTRAINTS_UNAVAILABLE: native children do not yet inherit isolated run constraints, tool authorization and deliverable ownership. Select subagents=task explicitly.");
+    }
     if (this.executed) throw new Error("Agent handle has already been executed");
     this.executed = true;
     const durable = new DurableContextStore({
@@ -395,22 +404,23 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
     // With JiuwenSwarm's own todo tools the model does not also get ours. Only in place of ours: a run whose Plan
     // plugin is switched off has no update_plan, and then no planning tool of either kind.
     const governed = Boolean(this.options.constraintPolicy);
-    const jiuwenSwarmPlans = !governed && (this.config.planning ?? "todo") === "todo" && Boolean(this.options.planStore) && tools.has("update_plan");
+    const jiuwenSwarmPlans = (this.config.planning ?? "todo") === "todo" && Boolean(this.options.planStore) && tools.has("update_plan");
     if (jiuwenSwarmPlans) tools.delete("update_plan");
     // Web search and page fetching are JiuwenSwarm's own when its tools are in use, but only in place of ours: a run
     // without web_search or web_fetch (Web access unchecked for the Session) must not get JiuwenSwarm's either.
     const allJiuwenSwarmTools = (this.config.tools ?? "jiuwenswarm") === "jiuwenswarm";
     const webAvailable = Object.keys(JIUWENSWARM_WEB_TOOLS).some(name => tools.has(name));
-    const hiddenWebTools = governed ? Object.values(JIUWENSWARM_NATIVE_WEB_TOOLS).flat() : allJiuwenSwarmTools
-      ? Object.entries(JIUWENSWARM_NATIVE_WEB_TOOLS).flatMap(([ours, theirs]) => tools.has(ours) ? [] : theirs) : [];
-    if (allJiuwenSwarmTools && !governed) for (const name of Object.keys(JIUWENSWARM_WEB_TOOLS)) tools.delete(name);
+    const sdkWeb = (this.config.web ?? (allJiuwenSwarmTools ? "jiuwenswarm" : "platform")) === "jiuwenswarm";
+    const hiddenWebTools = sdkWeb
+      ? Object.entries(JIUWENSWARM_NATIVE_WEB_TOOLS).flatMap(([ours, theirs]) => tools.has(ours) ? [] : theirs) : Object.values(JIUWENSWARM_NATIVE_WEB_TOOLS).flat();
+    if (sdkWeb) for (const name of Object.keys(JIUWENSWARM_WEB_TOOLS)) tools.delete(name);
     // With JiuwenSwarm's own sub-agent tools the model does not also get ours: those sub-agents run inside
     // JiuwenSwarm, with none of ScienceDiscovery's tools, sandbox, handoff or provenance.
     // [windows-desktop] F6 (gap 1a, 0.B0 审查#5): on an unsandboxed provider those
     // native sub-agent tools are withheld entirely — a JiuwenSwarm-internal agent
     // would bypass ScienceDiscovery's approvals and audit. ScienceDiscovery's own
     // `task` bridge stays available.
-    const jiuwenSwarmSubagents = !governed && allJiuwenSwarmTools && this.options.unsandboxedExecution !== true
+    const jiuwenSwarmSubagents = allJiuwenSwarmTools && this.options.unsandboxedExecution !== true
       && (this.config.subagents ?? "task") === "jiuwenswarm" && tools.has("task");
     if (jiuwenSwarmSubagents) tools.delete("task");
     await this.installSkills(tools, allJiuwenSwarmTools);
@@ -419,6 +429,12 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       void registry.execute({ id: randomUUID(), name: "read_skill", args: { skillId: id } } as never, this.controller.signal)
         .catch(() => undefined);
     };
+    const sdkConstraints = this.options.constraintPolicy ? new SdkConstraints({
+      policy: this.options.constraintPolicy, planStore: this.options.planStore,
+      checkCompletion: this.options.planCompletionGate,
+      authorizeWebCall: this.options.authorizeWebCall, recordWebResult: this.options.recordWebResult,
+    }) : undefined;
+    this.sdkConstraints = sdkConstraints;
     const bridgeToken = randomUUID();
     const announcements = new ToolAnnouncements();
     const transcript = new Transcript();
@@ -434,11 +450,10 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       config: {
         planning: this.config.planning ?? "todo", prompt: this.config.prompt ?? "replace", tools: this.config.tools ?? "jiuwenswarm", skills: this.config.skills ?? "jiuwenswarm", subagents: this.config.subagents ?? "task",
         constraintMode: governed ? "enforced" : "legacy",
-        // Record effective routes separately from requested settings. Governed
-        // Web/plan/task must pass platform authorization and completion gates;
-        // this changes tool routing, never the JiuwenSwarm executor.
+        // Route selection is independent of enforcement. Both Web and plan
+        // implementations enter the same authorization/completion policy.
         effectiveTools: {
-          web: !webAvailable ? "disabled" : governed || !allJiuwenSwarmTools ? "platform" : "jiuwenswarm",
+          web: !webAvailable ? "disabled" : sdkWeb ? "jiuwenswarm" : "platform",
           planning: jiuwenSwarmPlans ? "todo" : tools.has("update_plan") ? "update_plan" : "disabled",
           subagents: jiuwenSwarmSubagents ? "jiuwenswarm" : tools.has("task") ? "task" : "disabled",
         },
@@ -452,12 +467,19 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
         completed: (turn, history, call) => trajectory.modelCompleted(turn, history, call),
       } : undefined,
       { beforeToolCalls: async (calls, signal) => {
-          for (const call of calls) {
-            if (tools.has(call.name)) continue;
-            if (governed && [...hiddenWebTools, ...JIUWENSWARM_TODO_TOOLS, ...JIUWENSWARM_SUBAGENT_LIFECYCLE_TOOLS, ...JIUWENSWARM_HOST_TOOLS].includes(call.name)) {
-              throw new Error("GOVERNED_TOOL_REQUIRED: use the platform capability so authorization, provenance and task completion are checked");
+          await this.sdkWork;
+          if (sdkConstraints && calls.some(call => call.name === "todo_create" || call.name === "todo_modify") && calls.length > 1) throw new Error("SDK_PLAN_SERIAL_REQUIRED: change the todo list once per response");
+          try {
+            for (const call of calls) {
+              if (tools.has(call.name)) continue;
+              if (governed && [...hiddenWebTools, ...(!jiuwenSwarmPlans ? JIUWENSWARM_TODO_TOOLS : []), ...JIUWENSWARM_SUBAGENT_LIFECYCLE_TOOLS, ...JIUWENSWARM_HOST_TOOLS].includes(call.name)) {
+                throw new Error("GOVERNED_TOOL_REQUIRED: use the selected capability so authorization, provenance and task completion are checked");
+              }
+              await sdkConstraints?.before(call, signal);
             }
-            await this.options.constraintPolicy?.before(call, signal);
+          } catch (error) {
+            sdkConstraints?.discard(calls);
+            throw error;
           }
         },
         exposeTools: (incoming, systemPrompt) => {
@@ -501,7 +523,9 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       ? setInterval(() => this.logGatewayProgress("heartbeat", modelGateway), 30_000) : undefined;
     progressTimer?.unref();
     try {
-      const finalText = await this.stream(text, tools, bridge.url, bridgeToken, announcements, transcript, modelGateway, jiuwenSwarmPlans, jiuwenSwarmSubagents, hiddenWebTools);
+      const finalText = await this.stream(text, tools, bridge.url, bridgeToken, announcements, transcript, modelGateway, jiuwenSwarmPlans, jiuwenSwarmSubagents, hiddenWebTools, sdkWeb);
+      await this.sdkWork;
+      sdkConstraints?.finish();
       await Promise.all(this.policyObservations);
       this.controller.signal.throwIfAborted();
       // An unrecovered partial answer must never be reported as completed.
@@ -518,6 +542,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       // Keep "timeout" in these errors: classifySubagentFailure matches /timeout/i for a sub-agent's timed_out status.
       if (deadlines.expired) throw deadlines.error();
       if (this.approvalDeliveryError) throw this.approvalDeliveryError;
+      if (this.sdkFailure) throw this.sdkFailure;
       if (this.controller.signal.aborted) throw new Error("Agent run cancelled");
       const modelFailure = modelGateway.lastFailure();
       if (modelFailure) throw new Error(
@@ -615,9 +640,19 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
 
   /** A JiuwenSwarm call that loaded one of the run's skills counts as loading it here. */
   private readonly policyObservations: Promise<void>[] = [];
+  private sdkConstraints?: SdkConstraints;
+  private sdkWork: Promise<void> = Promise.resolve();
+  private sdkFailure?: Error;
+  private queueSdk(work: () => Promise<void>): void {
+    this.sdkWork = this.sdkWork.then(work);
+    void this.sdkWork.catch(error => {
+      this.sdkFailure ??= error instanceof Error ? error : new Error("SDK result synchronization failed");
+      this.controller.abort();
+    });
+  }
 
   private recordSkillLoad(call: { args: unknown; name: string; failed: boolean }): void {
-    const observation = this.options.constraintPolicy?.observe({ id: "sdk-skill", name: call.name, args: typeof call.args === "object" && call.args !== null && !Array.isArray(call.args) ? call.args as Record<string, unknown> : {} }, { isError: call.failed, content: "" });
+    const observation = call.name === "skill_tool" ? this.options.constraintPolicy?.observe({ id: "sdk-skill", name: call.name, args: typeof call.args === "object" && call.args !== null && !Array.isArray(call.args) ? call.args as Record<string, unknown> : {} }, { isError: call.failed, content: "" }) : undefined;
     if (observation) { this.policyObservations.push(observation); void observation.catch(() => this.controller?.abort()); }
     if (call.failed || !this.loadSkill) return;
     const id = skillLoadedBy(call, this.skillIds);
@@ -695,7 +730,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
   }
 
   /** JiuwenSwarm's todo list, as the run's plan: what the plan panel and the API's plan events read. */
-  private async recordPlan(store: NonNullable<NativeAgentOptions["planStore"]>, items: Array<{ content: string; status: string }>, toolCallId: string): Promise<void> {
+  private async recordPlan(store: NonNullable<NativeAgentOptions["planStore"]>, items: Array<{ id: string; content: string; status: string }>, toolCallId: string): Promise<void> {
     const plan = items.flatMap(({ content, status }) => {
       const step = content.trim().slice(0, 1_000);
       // A cancelled todo is not part of the plan; the plan knows pending, in progress and completed.
@@ -727,7 +762,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
     const composed = composeSystemPrompt({ ...this.options, runContract: undefined }, toolNames,
       !this.usesJiuwenSwarmSkills() && toolNames.has("read_skill") ? (this.options.skills ?? []).filter((skill) => !this.skillNames.has(skill.id) && this.enabledSkillIds.has(skill.id)) : [],
       [], visibleToolNames).systemPrompt;
-    const prompt = (this.config.tools ?? "jiuwenswarm") === "jiuwenswarm"
+    const prompt = (this.config.web ?? ((this.config.tools ?? "jiuwenswarm") === "jiuwenswarm" ? "jiuwenswarm" : "platform")) === "jiuwenswarm"
       ? Object.entries(JIUWENSWARM_WEB_TOOLS).reduce((text, [mine, theirs]) => text.replaceAll(mine, theirs),
         composed.replace("Use only the registered workspace tools. ", "")) : composed;
     return [prompt,
@@ -739,7 +774,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
   private async stream(
     text: string, tools: Map<string, AgentTool>, bridgeUrl: string, bridgeToken: string,
     announcements: ToolAnnouncements, transcript: Transcript, modelGateway: { token: string; url: string },
-    jiuwenSwarmPlans = false, jiuwenSwarmSubagents = false, hiddenWebTools: readonly string[] = [],
+    jiuwenSwarmPlans = false, jiuwenSwarmSubagents = false, hiddenWebTools: readonly string[] = [], sdkWeb = (this.config.tools ?? "jiuwenswarm") === "jiuwenswarm",
   ): Promise<string> {
     const { config: model } = this.options;
     const toolNames = new Set(tools.keys());
@@ -790,7 +825,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
         cwd: this.options.workspaceRoot,
         // The adapter's proxy forwards to this loopback gateway, which speaks the model's own protocol.
         model: { model: model.model, baseUrl: modelGateway.url, apiKey: modelGateway.token, provider: "OpenAI" },
-        ...(nativeToolNames.length ? { nativeTools: nativeToolNames } : {}),
+        ...(nativeToolNames.length || (sdkWeb && !allJiuwenSwarmTools) ? { nativeTools: [...nativeToolNames, ...(sdkWeb && !allJiuwenSwarmTools ? Object.values(JIUWENSWARM_NATIVE_WEB_TOOLS).flat().filter(name => !hiddenWebTools.includes(name)) : [])] } : {}),
         jiuwenSwarmTools: allJiuwenSwarmTools ? "all" : "listed",
         hiddenJiuwenSwarmTools: [
           // JiuwenSwarm workswarm0.2.6 registers this name in ask_user_rail.py.
@@ -821,10 +856,24 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
     }
     const planStore = this.options.planStore;
     const translator = new EventTranslator((event) => this.emit(event), announcements, transcript,
-      new Set(nativeToolNames),
-      planStore ? (items, toolCallId) => this.recordPlan(planStore, items, toolCallId) : undefined,
+      new Set([...nativeToolNames, ...(sdkWeb ? Object.values(JIUWENSWARM_NATIVE_WEB_TOOLS).flat().filter(name => !hiddenWebTools.includes(name)) : [])]),
+      planStore ? (items, toolCallId, call) => {
+        const constraints = this.sdkConstraints;
+        if (constraints) this.queueSdk(async () => {
+          constraints.assertAdmitted({ id: toolCallId, name: call?.name ?? "", args: (call?.args ?? {}) as Record<string, unknown> });
+          await constraints.recordPlan(items, toolCallId, this.controller.signal);
+        });
+        else void this.recordPlan(planStore, items, toolCallId);
+      } : undefined,
       (call) => {
-        this.recordWeb(call);
+        if (this.sdkConstraints) this.queueSdk(async () => {
+          this.sdkConstraints?.assertAdmitted({ id: call.id, name: call.name, args: (call.args ?? {}) as Record<string, unknown> });
+          const web = jiuwenSwarmWebResult(call.name, (call.args ?? {}) as Record<string, unknown>, call.output);
+          const isWeb = Object.values(JIUWENSWARM_NATIVE_WEB_TOOLS).flat().includes(call.name);
+          if (web && !call.failed) await this.options.recordWebResult?.(call.id, web);
+          await this.sdkConstraints?.observe({ id: call.id, name: call.name, args: (call.args ?? {}) as Record<string, unknown> }, { content: call.output, isError: call.failed || (isWeb && !web) });
+        });
+        else this.recordWeb(call);
         this.recordSkillLoad(call);
         void this.trajectory?.observe({ call: { args: call.args ?? {}, id: call.id, name: call.name }, content: call.output, isError: call.failed }).catch(() => undefined);
       });
@@ -1054,7 +1103,7 @@ class EventTranslator {
     private readonly transcript: Transcript,
     /** JiuwenSwarm's own tools the model may call; they run there, so their events come from here. */
     private readonly nativeTools: ReadonlySet<string> = new Set(),
-    private readonly onPlan?: (items: Array<{ content: string; status: string }>, toolCallId: string) => void,
+    private readonly onPlan?: (items: Array<{ id: string; content: string; status: string }>, toolCallId: string, call?: { name: string; args: unknown }) => void,
     /** Called when one of JiuwenSwarm's own tools has finished (to record its web results). */
     private readonly onNativeResult?: (call: { args: unknown; id: string; name: string; output: string; failed: boolean }) => void,
   ) {}
@@ -1132,7 +1181,7 @@ class EventTranslator {
         break;
       }
       case "plan.updated":
-        this.onPlan?.(event.items as Array<{ content: string; status: string }>, this.lastNativeCall);
+        this.onPlan?.(event.items as Array<{ id: string; content: string; status: string }>, this.lastNativeCall, this.nativeCalls.get(this.lastNativeCall));
         break;
       case "assistant.response.settled":
         this.transcript.settled();
