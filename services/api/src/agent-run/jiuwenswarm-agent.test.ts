@@ -3259,8 +3259,11 @@ for (const stream of [false, true]) for (const scenario of ["exact", "descriptio
   });
 }
 
-test("a governed SDK run keeps platform web, delegation and plan tools and hides bypasses", async () => {
+test("a governed SDK run keeps platform web, delegation and plan tools and hides bypasses", async t => {
   const { RunConstraintPolicy } = await import("./constraint-policy.js");
+  const { JiuwenSwarmTrajectory } = await import("./jiuwenswarm-trajectory.js");
+  const starts: unknown[] = [];
+  t.mock.method(JiuwenSwarmTrajectory.prototype, "start", async (behavior: unknown) => { starts.push(behavior); });
   const policy = new RunConstraintPolicy({});
   let sent: { tools: Array<{ name: string }>; hiddenJiuwenSwarmTools: string[]; nativeTools?: string[] } | undefined;
   const adapter = await fakeAdapter(async ({ body }, response) => { sent = body; response.writeHead(200); response.end(line({ done: { finalText: "ok" } })); });
@@ -3275,5 +3278,11 @@ test("a governed SDK run keeps platform web, delegation and plan tools and hides
     for (const name of ["web_search", "web_fetch", "task", "update_plan", "register_task_requirements"]) assert.ok(sent.tools.some(tool => tool.name === name), name);
     for (const name of ["free_search", "paid_search", "fetch_webpage", "subagent_spawn", "todo_create"]) assert.ok(sent.hiddenJiuwenSwarmTools.includes(name), name);
     assert.equal(sent.nativeTools?.includes("subagent_spawn"), undefined);
+    assert.equal(starts.length, 1);
+    assert.ok(starts[0] && typeof starts[0] === "object" && "config" in starts[0] && "executor" in starts[0]);
+    assert.equal(starts[0].executor, "jiuwenswarm");
+    assert.ok(starts[0].config && typeof starts[0].config === "object" && "effectiveTools" in starts[0].config && "constraintMode" in starts[0].config);
+    assert.equal(starts[0].config.constraintMode, "enforced");
+    assert.deepEqual(starts[0].config.effectiveTools, { web: "platform", planning: "update_plan", subagents: "task" });
   } finally { await adapter.close(); }
 });

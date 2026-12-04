@@ -1,6 +1,6 @@
 # 约束边界改动撤出与后续问题
 
-状态：约束改动暂从 `perf/jiuwenswarm-tool-discovery` 撤出，待独立修复和验证后再决定合入。撤出用于恢复工具发现实验的对照条件，不代表放弃执行、引用和交付约束。
+状态：约束改动仍从 `perf/jiuwenswarm-tool-discovery` 撤出。本分支已修复下述入口注册及错误传递回归，并补充定向测试；未恢复合入，也未重跑研究实验。撤出用于恢复工具发现实验的对照条件，不代表放弃执行、引用和交付约束。
 
 ## 保留位置与撤出范围
 
@@ -24,7 +24,7 @@
 - 后端日志重复出现 `POST /query/validate-citations HTTP/1.1 404 Not Found`。
 - 离线将 `uvicorn.run` 替换为路由捕获函数，再以 `runpy.run_module(..., run_name="__main__")` 执行：启动时只有 37 个路由，没有校验接口；模拟服务器返回后才注册第 38 个路由。该复现没有启动监听端口或访问数据库。
 
-后续修复：将入口调用放到所有路由定义之后；补模块启动入口的回归测试。原测试直接 import 模块并调用校验函数，无法发现这个入口顺序错误。
+已修复：入口调用移到所有路由定义之后。新增测试以 `runpy.run_module(..., run_name="__main__", alter_sys=True)` 执行入口，在被替换的 `uvicorn.run` 中检查 OpenAPI 校验接口及认证依赖。未监听端口、运行 lifespan 或连接数据库。原测试仅 import 模块，确实无法发现入口顺序错误。
 
 ### 校验服务错误退化为不透明的工具错误
 
@@ -34,7 +34,9 @@
 
 `MemoryGraphClient.postJsonWithBody` 抛出 `{status, code, message}` 对象；发布工具只针对 `ArtifactPublicationError` 保留结构化信息，其他错误在 ToolRegistry 中被转换成字符串。模型收到 `TOOL_EXECUTION_FAILED` 和 `[object Object]`，无法判断需要修复服务，转而重复改文件、参数或尝试发布探针文件。
 
-后续修复：保留校验失败的状态、业务错误码与恢复提示；校验不可用时继续阻止报告发布，不能通过跳过引用检查来恢复成功状态。补 404、503、网络失败和非法响应的错误传递测试，并覆盖单文件与批量发布。
+已修复：底层请求抛出真正的 Error，引用客户端将基础设施故障转换为 `CitationValidationError`；原 declare_evidence/declare_claim 的 JSON 错误契约保持不变。发布边界输出 `ARTIFACT_CITATION_VALIDATION_UNAVAILABLE`，携带 HTTP 状态（如有）、原业务错误码、服务恢复提示，标记 `retryable: false` / `recovery: restore_service`。
+
+该错误要求停止当前 run 的发布尝试，保留报告与待登记引用，由操作者恢复配套 API/sidecar 及认证接口后新开 run。同一发布作用域一旦发生服务故障会保留阻断，换路径或批量发布探针不会重复请求故障服务；该策略不是全局封禁。文稿缺引用及真实图节点/边未登记仍是可修正文稿/登记的 `retryable: true` 错误，修正后可在当前 run 重试。全部路径继续 fail-closed，没有跳过引用校验。
 
 ## 实验中的其他问题与变化
 
@@ -47,11 +49,29 @@
 - 因此 v6 从 SDK 的 `free_search/fetch_webpage` 转向 Brave/Jina 平台路径，遭遇 HTTP 429/403 等外部服务问题。v5 到 v6 不只包含最后两项反馈修复，不能直接用它们的耗时、token 或成功率评价延迟发现。
 - 失败后改变参数仍可能反复调用发布，已有提醒没有让模型及时报告基础设施阻塞。恢复策略需区分可修正文稿的引用错误和无法通过修改文稿恢复的服务错误。
 
+## governed 工具路径的明确选择
+
+本次保留受治理运行使用平台 `web_search/web_fetch/update_plan/task` 的设计。SDK 原生 Web/TODO/委派不能绕开平台出境授权、来源登记、最终计划及任务交付检查；恢复 SDK 原生路径需要先提供等价边界，不能单纯取消隐藏。executor 仍为 JiuwenSwarm。
+
+轨迹的 `config` 现在同时记录请求配置、`constraintMode` 与 `effectiveTools`，区分实际 Web、计划和委派路径（不可用时记为 disabled）。实际提供商继续由平台 Web 设置选择，并记入每次 invocation。增加提供商故障定向测试，覆盖 Brave 限流、Jina 拒绝访问和超时：保留分类、可重试性、恢复提示及实际提供商记录；失败不登记成成功来源，不静默切换提供商。
+
+这些是使用模拟提供商的回归测试，不能证明当前 Brave/Jina 的线上可用性，也不把平台路径与 SDK 路径当作相同实验条件。
+
+## 本次定向验证
+
+- 模块入口、真实本地图边/版本、图不可用：5 项通过。命令为 `.tmp/r/followup-python/bin/python -m pytest services/memory-graph/tests/test_citation_validation.py -q`（测试临时目录和缓存均指向 `.tmp/r/`）。
+- 发布、注册表结构化错误、引用契约：26 项通过，涵盖 404、503、网络失败、矛盾响应、非法 JSON、单文件与批量错误、停止探针、引用保留及修正后成功保存版本/引用。
+- 引用客户端及原 declare 错误契约：13 项通过，定向筛选 `packages/memory/src/memory-graph.test.ts`。
+- governed 实际工具路由/轨迹及平台提供商故障：4 项通过；原 SDK Web/TODO 路由及禁用 Web 的兼容回归另 4 项通过，均定向筛选 SDK agent 与 WebBroker 测试。
+- API typecheck 及 `tsconfig.tests.json` 类型检查通过；相关包构建通过。Node 测试使用 `node --import tsx --test`，详细命令/输出保存在本工作区 `.tmp/r/followup-*.log`。
+
+仅做定向测试；未启动实际服务、调用真实提供商/模型、重跑三题或完整测试层。本次结果不等于整个约束提交的产品集成验收。
+
 ## 再次合入前的验证
 
-1. 修复模块入口和结构化错误传递，按实际启动方式验证接口存在。
-2. 覆盖有引用的报告成功发布、缺引用拒绝、校验服务不可用拒绝，检查版本与引用是否正确保存。
-3. 明确 governed 模式是否应改变 Web/计划工具路径；对实际选择的提供商单独验证可用性与失败恢复。
+1. 入口及错误传递的定向验证已完成；允许启动服务时，再按真实部署检查认证校验接口。
+2. 本次定向测试已覆盖报告成功发布、缺引用拒绝、服务不可用拒绝及版本/引用保存；实际运行栈上的验收仍待授权。
+3. governed 路径选择及故障回归已明确；实际所选提供商的线上可用性仍需单独验证。
 4. 独立跑三题，检查研究内容、来源、最终产物以及失败恢复，不能仅检查文件已写出。
 5. 比较时记录实际工具路径和约束模式，并匹配重复次数；不得把仅针对反馈修复的测试结果视作整个约束提交的集成验收。
 

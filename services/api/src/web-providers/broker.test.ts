@@ -675,3 +675,36 @@ test("a frozen private-task policy requires consent even for unmarked content", 
   assert.equal(JSON.stringify(descriptions).includes(query), false);
   assert.equal(broker.usage().searches, 0);
 });
+
+for (const failure of [
+  { provider: "brave", status: "rate-limited", code: "RATE_LIMITED", retryable: true, hint: /cooldown/u },
+  { provider: "jina", status: "unauthorized", code: "UNAUTHORIZED", retryable: false, hint: /Web settings/u },
+  { provider: "jina", status: "timeout", code: "TIMEOUT", retryable: true, hint: /timeout/u },
+] as const) {
+  test(`governed platform ${failure.provider} ${failure.code} is recorded without a successful source or silent provider switch`, async t => {
+    const root = resolve(process.cwd(), ".tmp/r", `platform-web-${randomUUID()}`);
+    await mkdir(root, { recursive: true }); t.after(() => rm(root, { recursive: true, force: true }));
+    const calls: string[] = [];
+    const { sink, emissions } = recordingSink();
+    const broker = new WebBroker(root, store({
+      freeSearchEngines: { bing: false, "brave-html": false, duckduckgo: false },
+      paidSearchProviders: ["brave"], keys: { brave: randomUUID() }, fetchProvider: "jina",
+    }), gateway(calls, { [failure.provider]: { content: "", durationMs: 1, errorCode: failure.status, errorMessage: failure.status, isError: true } }), { memoryGraphSink: sink });
+    const invoke = () => failure.provider === "brave"
+      ? broker.search("TP53", context, permission([]))
+      : broker.fetch("https://example.org/article", context, permission([]));
+    await assert.rejects(invoke, error => {
+      assert.ok(error instanceof WebInvocationError);
+      assert.equal(error.invocation.error?.code, failure.code);
+      assert.equal(error.invocation.error?.retryable, failure.retryable);
+      assert.match(error.invocation.error?.message ?? "", failure.hint);
+      assert.deepEqual(error.invocation.attempts.map(attempt => attempt.provider), [failure.provider]);
+      return true;
+    });
+    assert.deepEqual(calls, [failure.provider]);
+    assert.equal(emissions.length, 0, "failed retrieval is not registered as a successful source");
+    const recorded = broker.listInvocations(context.sessionId);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0]?.error?.code, failure.code);
+  });
+}

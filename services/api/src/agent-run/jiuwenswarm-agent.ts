@@ -400,6 +400,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
     // Web search and page fetching are JiuwenSwarm's own when its tools are in use, but only in place of ours: a run
     // without web_search or web_fetch (Web access unchecked for the Session) must not get JiuwenSwarm's either.
     const allJiuwenSwarmTools = (this.config.tools ?? "jiuwenswarm") === "jiuwenswarm";
+    const webAvailable = Object.keys(JIUWENSWARM_WEB_TOOLS).some(name => tools.has(name));
     const hiddenWebTools = governed ? Object.values(JIUWENSWARM_NATIVE_WEB_TOOLS).flat() : allJiuwenSwarmTools
       ? Object.entries(JIUWENSWARM_NATIVE_WEB_TOOLS).flatMap(([ours, theirs]) => tools.has(ours) ? [] : theirs) : [];
     if (allJiuwenSwarmTools && !governed) for (const name of Object.keys(JIUWENSWARM_WEB_TOOLS)) tools.delete(name);
@@ -430,7 +431,18 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       executor: "jiuwenswarm",
       model: { model: endpoint.model, apiProtocol: endpoint.apiProtocol, apiVariant: endpoint.apiVariant },
       tools: [...tools.values()].map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })),
-      config: { planning: this.config.planning ?? "todo", prompt: this.config.prompt ?? "replace", tools: this.config.tools ?? "jiuwenswarm", skills: this.config.skills ?? "jiuwenswarm", subagents: this.config.subagents ?? "task" },
+      config: {
+        planning: this.config.planning ?? "todo", prompt: this.config.prompt ?? "replace", tools: this.config.tools ?? "jiuwenswarm", skills: this.config.skills ?? "jiuwenswarm", subagents: this.config.subagents ?? "task",
+        constraintMode: governed ? "enforced" : "legacy",
+        // Record effective routes separately from requested settings. Governed
+        // Web/plan/task must pass platform authorization and completion gates;
+        // this changes tool routing, never the JiuwenSwarm executor.
+        effectiveTools: {
+          web: !webAvailable ? "disabled" : governed || !allJiuwenSwarmTools ? "platform" : "jiuwenswarm",
+          planning: jiuwenSwarmPlans ? "todo" : tools.has("update_plan") ? "update_plan" : "disabled",
+          subagents: jiuwenSwarmSubagents ? "jiuwenswarm" : tools.has("task") ? "task" : "disabled",
+        },
+      },
     }).catch((error: unknown) => console.warn(`[jiuwenswarm-agent] trajectory not recorded: ${error instanceof Error ? error.message : String(error)}`));
     const modelGateway = await startModelGateway(endpoint, policy, this.controller.signal, this.config.modelStreamer,
       trajectory.enabled ? {
