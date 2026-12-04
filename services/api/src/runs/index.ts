@@ -24,7 +24,7 @@ import { createNativeAgent } from "../native-agent/index.js";
 import { mainRuntimeConfigTool } from "../specialist-runtime/main-config.js";
 import { codexAgentFactory } from "../specialist-runtime/agent.js";
 import { createSessionTitleTool } from "./session-title-tool.js";
-import { assertReportCitationContract } from "./report-citations.js";
+import { createReportCitationValidator } from "./report-citation-validation.js";
 import { ReportReferenceBuffer } from "./report-references.js";
 import {
   childDeliverableRequirements,
@@ -1462,81 +1462,80 @@ async function executeAgentRun(
     sourcePathPrefix?: string,
     parentSubagentId?: string,
     citationChainEnabled = memoryGraphSink.enabled,
-  ): Pick<WorkspaceAgentOptions, "declareArtifact" | "getFileProvenance" | "listArtifacts" | "readArtifact" | "materializeArtifact"> => ({
-    materializeArtifact: (input, signal) => materializeArtifact(store, { ...input, signal, sessionId, workspaceRoot, sourcePathPrefix, subagentId: parentSubagentId }),
-    declareArtifact: async (input) => {
-      const targetArtifact = input.artifactId ? store.getProjectArtifact(session.projectId, input.artifactId) : undefined;
-      if (input.artifactId && (!targetArtifact || targetArtifact.deletedAt)) throw new Error("Artifact not found in this Project");
-      const defaultName = targetArtifact?.logicalName ?? normalizeWorkspaceRelativePath(workspaceRoot, input.path);
-      // `sourcePath` must match the artifact-derivation path stored by
-      // `recordGeneratedFiles` (which normalises via `assertWorkspacePath`).
-      // Passing `input.path` raw breaks that match when the LLM prefixes the
-      // path with `./` (e.g. `./report.md` vs the stored `report.md`), so
-      // `declareWorkspaceArtifact`'s derivation lookup at recorder.ts:228
-      // fails, the gated second observe never fires, and the Artifact node is
-      // never written to the memory graph (report.md in session 166856ed).
-      // Normalise `input.path` with the same helper `defaultName` already
-      // uses, on both branches; the subagent prefix then joins onto a
-      // normalised tail so a `./`-prefixed path inside a subagent also matches.
-      const normalizedInputPath = normalizeWorkspaceRelativePath(workspaceRoot, input.path);
-      const sourcePath = sourcePathPrefix ? `${sourcePathPrefix}/${normalizedInputPath}` : normalizedInputPath;
-      const result = await provenanceRecorder.declareWorkspaceArtifact({
-        ...artifactDeclarationBindingOptions(input, turnId),
-        ...(input.description ? { description: input.description } : {}),
-        name: input.name?.trim() || defaultName,
-        path: input.path,
-        parentSubagentId,
-        referenceSnapshot: turnId => reportReferences.snapshot(turnId),
-        validateStructuredResult: assertEvaluationArtifact,
-        validateReport: async ({ kind, body, references }) => {
-          const enabled = citationChainEnabled && memoryGraphSink.enabled && Boolean(memoryGraphClient);
-          assertReportCitationContract(kind, body, references, enabled);
-          if (enabled && memoryGraphClient && references.length) {
-            const used = references.filter(reference => body.includes(`[${reference.label}]`));
-            const missing = await memoryGraphClient.validateCitations(used, sessionId, store.listSessions(session.projectId, "all").map(session => session.id));
-            if (missing.length) throw new ArtifactPublicationError({ code: "ARTIFACT_CITATION_UNRESOLVED", retryable: true,
-              message: "Report references no longer resolve to registered source/Claim relationships in this Project.",
-              missingAliases: missing, guidance: "Re-register the source evidence and claims, update the report aliases, then retry publication." });
-          }
-        },
-        sessionId,
-        sourcePath,
-        turnId,
-        workspaceRoot,
-      }).catch(rethrowArtifactPublication);
-      await emit({ artifact: result.artifact, type: "artifact.upserted", version: result.version });
-      return result;
-    },
-    getFileProvenance: async (path) => {
-      const normalizedPath = normalizeWorkspaceRelativePath(workspaceRoot, path);
-      return await workspaceFileProvenance(
-        store,
-        sessionId,
-        sourcePathPrefix ? `${sourcePathPrefix}/${normalizedPath}` : normalizedPath,
-      );
-    },
-    listArtifacts: async () => store.listProjectArtifacts(session.projectId),
-    readArtifact: async (input) => {
-      const artifact = input.artifactId
-        ? store.getProjectArtifact(session.projectId, input.artifactId)
-        : input.name ? store.getArtifactByName(sessionId, input.name) : undefined;
-      if (!artifact) throw new Error("Artifact not found in this Project");
-      const versions = store.listProjectArtifactVersions(session.projectId, artifact.id);
-      const version = input.version === undefined
-        ? versions.at(-1)
-        : versions.find((candidate) => candidate.version === input.version);
-      if (!version) throw new Error("Artifact version not found");
-      const bytes = await provenanceRecorder.cas.read(version.content.hash);
-      return {
-        artifact,
-        ...projectArtifactContent(bytes, version.mediaType, {
-          ...(input.limit === undefined ? {} : { limit: input.limit }),
-          ...(input.offset === undefined ? {} : { offset: input.offset }),
-        }),
-        version,
-      };
-    },
-  });
+  ): Pick<WorkspaceAgentOptions, "declareArtifact" | "getFileProvenance" | "listArtifacts" | "readArtifact" | "materializeArtifact"> => {
+    const validateReport = createReportCitationValidator({
+      enabled: citationChainEnabled && memoryGraphSink.enabled && Boolean(memoryGraphClient),
+      validateReferences: references => {
+        if (!memoryGraphClient) throw new Error("Citation validation client is unavailable");
+        return memoryGraphClient.validateCitations(references, sessionId, store.listSessions(session.projectId, "all").map(session => session.id));
+      },
+    });
+    return {
+      materializeArtifact: (input, signal) => materializeArtifact(store, { ...input, signal, sessionId, workspaceRoot, sourcePathPrefix, subagentId: parentSubagentId }),
+      declareArtifact: async (input) => {
+        const targetArtifact = input.artifactId ? store.getProjectArtifact(session.projectId, input.artifactId) : undefined;
+        if (input.artifactId && (!targetArtifact || targetArtifact.deletedAt)) throw new Error("Artifact not found in this Project");
+        const defaultName = targetArtifact?.logicalName ?? normalizeWorkspaceRelativePath(workspaceRoot, input.path);
+        // `sourcePath` must match the artifact-derivation path stored by
+        // `recordGeneratedFiles` (which normalises via `assertWorkspacePath`).
+        // Passing `input.path` raw breaks that match when the LLM prefixes the
+        // path with `./` (e.g. `./report.md` vs the stored `report.md`), so
+        // `declareWorkspaceArtifact`'s derivation lookup at recorder.ts:228
+        // fails, the gated second observe never fires, and the Artifact node is
+        // never written to the memory graph (report.md in session 166856ed).
+        // Normalise `input.path` with the same helper `defaultName` already
+        // uses, on both branches; the subagent prefix then joins onto a
+        // normalised tail so a `./`-prefixed path inside a subagent also matches.
+        const normalizedInputPath = normalizeWorkspaceRelativePath(workspaceRoot, input.path);
+        const sourcePath = sourcePathPrefix ? `${sourcePathPrefix}/${normalizedInputPath}` : normalizedInputPath;
+        const result = await provenanceRecorder.declareWorkspaceArtifact({
+          ...artifactDeclarationBindingOptions(input, turnId),
+          ...(input.description ? { description: input.description } : {}),
+          name: input.name?.trim() || defaultName,
+          path: input.path,
+          parentSubagentId,
+          referenceSnapshot: turnId => reportReferences.snapshot(turnId),
+          validateStructuredResult: assertEvaluationArtifact,
+          validateReport,
+          sessionId,
+          sourcePath,
+          turnId,
+          workspaceRoot,
+        }).catch(rethrowArtifactPublication);
+        await emit({ artifact: result.artifact, type: "artifact.upserted", version: result.version });
+        return result;
+      },
+      getFileProvenance: async (path) => {
+        const normalizedPath = normalizeWorkspaceRelativePath(workspaceRoot, path);
+        return await workspaceFileProvenance(
+          store,
+          sessionId,
+          sourcePathPrefix ? `${sourcePathPrefix}/${normalizedPath}` : normalizedPath,
+        );
+      },
+      listArtifacts: async () => store.listProjectArtifacts(session.projectId),
+      readArtifact: async (input) => {
+        const artifact = input.artifactId
+          ? store.getProjectArtifact(session.projectId, input.artifactId)
+          : input.name ? store.getArtifactByName(sessionId, input.name) : undefined;
+        if (!artifact) throw new Error("Artifact not found in this Project");
+        const versions = store.listProjectArtifactVersions(session.projectId, artifact.id);
+        const version = input.version === undefined
+          ? versions.at(-1)
+          : versions.find((candidate) => candidate.version === input.version);
+        if (!version) throw new Error("Artifact version not found");
+        const bytes = await provenanceRecorder.cas.read(version.content.hash);
+        return {
+          artifact,
+          ...projectArtifactContent(bytes, version.mediaType, {
+            ...(input.limit === undefined ? {} : { limit: input.limit }),
+            ...(input.offset === undefined ? {} : { offset: input.offset }),
+          }),
+          version,
+        };
+      },
+    };
+  };
   // [windows-desktop] F6 (gap 1a, 0.B0 审查#5): under an unsandboxed provider
   // the JiuwenSwarm backend hides its native subagent tools. Fail closed: a
   // governance probe error is treated as unsandboxed.

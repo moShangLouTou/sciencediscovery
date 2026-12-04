@@ -12,10 +12,13 @@ import { SessionStore } from "../store.js";
 import { assertReportCitationContract } from "./report-citations.js";
 import { assertEvaluationArtifact } from "../agent-run/constraint-policy.js";
 import { ReportReferenceBuffer } from "./report-references.js";
+import { MemoryGraphClient } from "@sciencediscovery/memory";
+import { ToolRegistry } from "@sciencediscovery/tools";
+import { createReportCitationValidator } from "./report-citation-validation.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 
-async function fixture() {
+async function fixture(validateReferences?: (references: readonly import("@sciencediscovery/schema").ComposerReference[]) => Promise<string[]>) {
   const parent = resolve(process.cwd(), ".tmp/r");
   await mkdir(parent, { recursive: true });
   const dataDir = await mkdtemp(resolve(parent, "publication-"));
@@ -31,6 +34,8 @@ async function fixture() {
   let observed = 0;
   let emitted = 0;
   recorder.setArtifactRegisteredHandler(async () => { observed++; });
+  const validateReport = validateReferences ? createReportCitationValidator({ enabled: true, validateReferences })
+    : ({ kind, body, references }: { kind: string; body: string; references: readonly import("@sciencediscovery/schema").ComposerReference[] }) => assertReportCitationContract(kind, body, references, true);
   const tools = createWorkspaceTools(root, {
     enabledConnectorIds: [], executePython: async () => { throw new Error("unused"); },
     declareArtifact: async input => {
@@ -38,7 +43,7 @@ async function fixture() {
         sourcePath: input.path, sessionId: session.id, turnId: "main", workspaceRoot: root,
         referenceSnapshot: turnId => buffer.snapshot(turnId),
         validateStructuredResult: assertEvaluationArtifact,
-        validateReport: ({ kind, body, references }) => assertReportCitationContract(kind, body, references, true),
+        validateReport,
       });
       emitted++;
       return result;
@@ -225,4 +230,72 @@ test("a contradictory evaluation JSON is blocked before its version is created a
   assert.deepEqual(f.effects(), { observed: 0, emitted: 0 });
   await writeFile(resolve(f.root, "evaluation.json"), JSON.stringify({ ...assessment, verdict: "REVISE_AND_RETRY" }));
   assert.notEqual((await f.declare.execute("corrected", { path: "evaluation.json" })).isError, true);
+});
+
+for (const failure of [
+  { name: "missing endpoint", status: 404, body: { detail: "Not Found" }, code: "internal_error" },
+  { name: "unavailable graph", status: 503, body: { detail: { code: "citation_validation_unavailable", message: "Graph unavailable", instruction: "Restore graph connectivity." } }, code: "citation_validation_unavailable" },
+  { name: "network failure", code: "memory_graph_disabled" },
+  { name: "invalid response", status: 200, body: { valid: true, missing_aliases: ["evidence1"] }, code: "invalid_response" },
+  { name: "invalid JSON", status: 200, code: "invalid_response" },
+]) {
+  test(`citation service ${failure.name} stays structured through single/batch publication and stops probes`, async t => {
+    let requests = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      requests++;
+      if (failure.status === undefined) throw new Error("connection refused");
+      return new Response(failure.body ? JSON.stringify(failure.body) : "not JSON", { status: failure.status });
+    });
+    const client = new MemoryGraphClient({ url: "http://citation.test" });
+    const f = await fixture(references => client.validateCitations(references, "report", ["report"])); t.after(f.cleanup);
+    f.buffer.addReference("main", reference); f.buffer.addClaim("main", "claim-1");
+    const body = sourced + " [evidence1]";
+    for (const path of ["report.md", "probe.md", "another.md"]) await writeFile(resolve(f.root, path), body);
+    const registry = new ToolRegistry([f.declare], { createResultMessage: (call, content) => ({ role: "tool" as const, toolCallId: call.id, content }) });
+    const signal = new AbortController().signal;
+    const first = await registry.execute({ id: "publish", name: "declare_artifact", args: { path: "report.md" } }, signal);
+    assert.equal(first.isError, true);
+    const error = JSON.parse(first.content).error;
+    assert.equal(error.code, "ARTIFACT_CITATION_VALIDATION_UNAVAILABLE");
+    assert.equal(error.causeCode, failure.code);
+    assert.equal(error.httpStatus, failure.status && failure.status >= 400 ? failure.status : undefined);
+    assert.equal(error.retryable, false);
+    assert.equal(error.recovery, "restore_service");
+    assert.match(error.guidance, /Stop publication attempts.*operator must restore/su);
+    assert.doesNotMatch(first.content, /\[object Object\]/u);
+    if (failure.status === 503) assert.equal(error.serviceInstruction, "Restore graph connectivity.");
+    const batch = await registry.execute({ id: "probes", name: "declare_artifact", args: { paths: ["probe.md", "another.md"] } }, signal);
+    assert.equal(batch.isError, true);
+    const items = JSON.parse(batch.content).artifacts;
+    assert.equal(items.length, 2);
+    for (const item of items) { assert.equal(item.ok, false); assert.deepEqual(item.errorDetails, error); }
+    assert.equal(requests, 1, "renamed/batch probes do not retry a broken service in this run");
+    assert.deepEqual(f.store.listArtifacts(f.session.id), []);
+    assert.deepEqual(f.effects(), { observed: 0, emitted: 0 });
+    assert.deepEqual(f.buffer.snapshot("main").references, [reference]);
+    assert.deepEqual(f.buffer.snapshot("main").claimIds, ["claim-1"]);
+    assert.equal(await readFile(resolve(f.root, "report.md"), "utf8"), body);
+  });
+}
+
+test("live citation rejection remains repairable and successful validation saves the exact references", async t => {
+  let valid = false;
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ valid, missing_aliases: valid ? [] : ["evidence1"] })));
+  const client = new MemoryGraphClient({ url: "http://citation.test" });
+  const f = await fixture(references => client.validateCitations(references, "report", ["report"])); t.after(f.cleanup);
+  f.buffer.addReference("main", reference); f.buffer.addClaim("main", "claim-1");
+  await writeFile(resolve(f.root, "report.md"), sourced + " [evidence1]");
+  const rejected = await f.declare.execute("unresolved", { path: "report.md" });
+  const error = JSON.parse(rejected.content[0]?.text ?? "{}").error;
+  assert.equal(error.code, "ARTIFACT_CITATION_UNRESOLVED");
+  assert.equal(error.retryable, true);
+  assert.deepEqual(f.store.listArtifacts(f.session.id), []);
+  valid = true;
+  const published = await f.declare.execute("repaired", { path: "report.md" });
+  assert.notEqual(published.isError, true);
+  const artifact = f.store.listArtifacts(f.session.id)[0]; assert.ok(artifact);
+  const versions = f.store.listArtifactVersions(f.session.id, artifact.id);
+  assert.equal(versions.length, 1);
+  assert.deepEqual(versions[0]?.references, [reference]);
+  assert.deepEqual(f.buffer.snapshot("main").references, []);
 });

@@ -26,6 +26,21 @@
 
 import { Buffer } from "node:buffer";
 
+class MemoryGraphRequestError extends Error {
+  constructor(readonly code: string, message: string, readonly httpStatus?: number, readonly instruction?: string) {
+    super(message);
+    this.name = "MemoryGraphRequestError";
+  }
+}
+
+/** Infrastructure failure, distinct from a valid response with unresolved aliases. */
+export class CitationValidationError extends Error {
+  constructor(readonly code: string, message: string, readonly httpStatus?: number, readonly instruction?: string) {
+    super(message);
+    this.name = "CitationValidationError";
+  }
+}
+
 import type {
   ComposerReferenceKind,
   ComposerReference,
@@ -1207,23 +1222,34 @@ export class MemoryGraphClient {
 
   /** Read-only publication check. Unavailable or malformed responses fail closed. */
   async validateCitations(references: readonly ComposerReference[], sessionId: string, allowedSessionIds: string[]): Promise<string[]> {
-    const missing: string[] = [];
-    const allowed = new Set(allowedSessionIds);
-    for (let offset = 0; offset < references.length; offset += 200) {
-      const batch = references.slice(offset, offset + 200);
-      const scopes = [...new Set([sessionId, ...batch.map(reference => reference.sessionId ?? sessionId)])].filter(id => allowed.has(id));
-      const response = await this.postJsonWithBody("/query/validate-citations", {
-        allowed_session_ids: scopes,
-        references: batch.map(reference => ({ kind: reference.kind, id: reference.id, label: reference.label,
-          session_id: reference.sessionId ?? sessionId, ...(reference.version ? { version: reference.version } : {}) })),
-      }, AbortSignal.timeout(15_000));
-      if (!response || typeof response !== "object" || !("valid" in response) || !("missing_aliases" in response)
-        || typeof response.valid !== "boolean" || !Array.isArray(response.missing_aliases)
-        || response.missing_aliases.some(alias => typeof alias !== "string")
-        || response.valid !== (response.missing_aliases.length === 0)) throw new Error("Invalid citation validation response");
-      missing.push(...response.missing_aliases);
+    try {
+      const missing: string[] = [];
+      const allowed = new Set(allowedSessionIds);
+      for (let offset = 0; offset < references.length; offset += 200) {
+        const batch = references.slice(offset, offset + 200);
+        const scopes = [...new Set([sessionId, ...batch.map(reference => reference.sessionId ?? sessionId)])].filter(id => allowed.has(id));
+        const response = await this.postJsonWithBody("/query/validate-citations", {
+          allowed_session_ids: scopes,
+          references: batch.map(reference => ({ kind: reference.kind, id: reference.id, label: reference.label,
+            session_id: reference.sessionId ?? sessionId, ...(reference.version ? { version: reference.version } : {}) })),
+        }, AbortSignal.timeout(15_000));
+        if (!response || typeof response !== "object" || !("valid" in response) || !("missing_aliases" in response)
+          || typeof response.valid !== "boolean" || !Array.isArray(response.missing_aliases)
+          || response.missing_aliases.some(alias => typeof alias !== "string")
+          || response.valid !== (response.missing_aliases.length === 0)
+          || response.missing_aliases.some(alias => !batch.some(reference => reference.label === alias))) {
+          throw new CitationValidationError("invalid_response", "Invalid citation validation response");
+        }
+        missing.push(...response.missing_aliases);
+      }
+      return missing;
+    } catch (error) {
+      if (error instanceof CitationValidationError) throw error;
+      if (error instanceof MemoryGraphRequestError) {
+        throw new CitationValidationError(error.code, error.message, error.httpStatus, error.instruction);
+      }
+      throw new CitationValidationError("internal_error", "Citation validation could not be completed");
     }
-    return missing;
   }
 
   async declareEvidence(input: DeclareEvidenceInput, sessionId: string): Promise<DeclareResult> {
@@ -1323,24 +1349,29 @@ export class MemoryGraphClient {
     } catch (error) {
       mgLog.warn("postJsonWithBody %s error: cannot reach memory-graph service: %s",
         path, error instanceof Error ? error.message : String(error));
-      throw { status: "error", code: "memory_graph_disabled", message: "memory graph not available" } as DeclareError;
+      throw new MemoryGraphRequestError("memory_graph_disabled", "memory graph not available");
     }
-    const respBody = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    const parsed: unknown = await response.json().catch(() => null);
+    const respBody = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     if (!response.ok) {
       // FastAPI HTTPException detail is {code, message, instruction?} from the
       // sidecar's _error. instruction is an actionable next step for the LLM.
-      const detail = (respBody.detail ?? respBody) as Record<string, unknown>;
-      const code = (detail.code as string) ?? "internal_error";
-      const message = (detail.message as string) ?? `memory-graph ${path} failed: ${response.status}`;
-      const instruction = (detail.instruction as string) ?? undefined;
+      const rawDetail = "detail" in respBody ? respBody.detail : respBody;
+      const detail = rawDetail && typeof rawDetail === "object" ? rawDetail : {};
+      const code = "code" in detail && typeof detail.code === "string" ? detail.code : "internal_error";
+      const message = "message" in detail && typeof detail.message === "string" ? detail.message : `memory-graph ${path} failed: ${response.status}`;
+      const instruction = "instruction" in detail && typeof detail.instruction === "string" ? detail.instruction : undefined;
       mgLog.warn("postJsonWithBody %s not ok: HTTP %s code=%s", path, response.status, code);
-      throw { status: "error", code, message, ...(instruction ? { instruction } : {}) } as DeclareError;
+      throw new MemoryGraphRequestError(code, message, response.status, instruction);
     }
     this.recordSnapshotChange(body);
     return respBody;
   }
 
   private toDeclareError(error: unknown, path: string): DeclareError {
+    if (error instanceof MemoryGraphRequestError) {
+      return { status: "error", code: error.code, message: error.message, ...(error.instruction ? { instruction: error.instruction } : {}) };
+    }
     if (error && typeof error === "object" && "status" in error && (error as DeclareError).status === "error") {
       return error as DeclareError;
     }
