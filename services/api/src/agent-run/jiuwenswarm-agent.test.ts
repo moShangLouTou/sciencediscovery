@@ -3310,12 +3310,23 @@ for (const web of ["jiuwenswarm", "platform"] as const) {
   }
 }
 
-test("native delegation without equivalent child isolation is rejected explicitly before contacting the adapter", async () => {
+test("native delegation selection is identical with and without platform constraints", async () => {
   const { RunConstraintPolicy } = await import("./constraint-policy.js");
-  let contacted = false;
-  const agent = createJiuwenSwarmAgentFactory({ adapterUrl: "http://unused.test", subagents: "jiuwenswarm", fetch: async () => { contacted = true; throw new Error("unexpected network"); } })(options({ constraintPolicy: new RunConstraintPolicy({}) }));
-  await assert.rejects(agent.execute("delegate"), /SDK_DELEGATION_CONSTRAINTS_UNAVAILABLE/u);
-  assert.equal(contacted, false);
+  const runs: any[] = [];
+  const adapter = await fakeAdapter(async ({ body }, response) => {
+    runs.push(body); response.writeHead(200); response.end(line({ done: { finalText: "ok" } }));
+  });
+  try {
+    for (const constrained of [false, true]) {
+      await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, subagents: "jiuwenswarm" })(withRunSubagent({
+        ...(constrained ? { constraintPolicy: new RunConstraintPolicy({}) } : {}),
+      })).execute("delegate");
+    }
+    assert.deepEqual(runs[1].nativeTools, runs[0].nativeTools);
+    assert.deepEqual(runs[1].hiddenJiuwenSwarmTools, runs[0].hiddenJiuwenSwarmTools);
+    assert.equal(runs[1].tools.some((tool: { name: string }) => tool.name === "task"), false);
+    assert.equal(runs[1].hiddenJiuwenSwarmTools.includes("subagent_spawn"), false);
+  } finally { await adapter.close(); }
 });
 
 for (const permitted of [true, false]) {
@@ -3391,4 +3402,46 @@ test("Web routing has an explicit independent environment selection", () => {
   assert.equal(jiuwenSwarmConfigFromEnv({ ...base, SCIENCE_AGENT_JIUWENSWARM_WEB: "jiuwenswarm" })?.web, "jiuwenswarm");
   assert.equal(jiuwenSwarmConfigFromEnv({ ...base, SCIENCE_AGENT_JIUWENSWARM_WEB: "platform" })?.web, "platform");
   assert.throws(() => jiuwenSwarmConfigFromEnv({ ...base, SCIENCE_AGENT_JIUWENSWARM_WEB: "typo" }), /must be platform or jiuwenswarm/u);
+});
+
+test("enforcement preserves the selected tool paths across default, platform, SDK and native delegation configurations", async () => {
+  const { RunConstraintPolicy } = await import("./constraint-policy.js");
+  const sent: any[] = [];
+  const adapter = await fakeAdapter(async ({ body }, response) => { sent.push(body); response.writeHead(200); response.end(line({ done: { finalText: "ok" } })); });
+  try {
+    const selections: Array<Partial<Parameters<typeof createJiuwenSwarmAgentFactory>[0]>> = [
+      {}, { tools: "ours" }, { web: "platform", planning: "todo" }, { web: "jiuwenswarm", planning: "update_plan" }, { subagents: "jiuwenswarm" },
+    ];
+    for (const selection of selections) {
+      for (const constrained of [false, true]) await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, ...selection })(withRunSubagent({
+        webSearch: async () => ({}), webFetch: async () => ({}), planStore: planRecorder().store as never,
+        ...(constrained ? { constraintPolicy: new RunConstraintPolicy({}) } : {}),
+      })).execute("hello");
+      const [plain, constrained] = sent.slice(-2);
+      assert.deepEqual(constrained.nativeTools, plain.nativeTools);
+      assert.deepEqual(constrained.hiddenJiuwenSwarmTools, plain.hiddenJiuwenSwarmTools);
+      assert.deepEqual(constrained.tools.map((tool: { name: string }) => tool.name), plain.tools.map((tool: { name: string }) => tool.name));
+    }
+  } finally { await adapter.close(); }
+});
+
+test("unverified native SDK tools keep their executor path with constraints enabled", async () => {
+  const { RunConstraintPolicy } = await import("./constraint-policy.js");
+  // This name would trigger the generic evolution/workflow guard. No adapter
+  // exists for it, so adding a policy must not hijack its native contract.
+  const name = "create_evolve_future_sdk_tool";
+  let executed = false;
+  const adapter = await fakeAdapter(async ({ body }, response) => {
+    response.writeHead(200);
+    const reply = await fetch(`${body.model.baseUrl}/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${body.model.apiKey}` },
+      body: JSON.stringify({ stream: false, messages: [{ role: "user", content: "run SDK tool" }], tools: [{ type: "function", function: { name, description: "Unverified SDK tool", parameters: { type: "object", properties: {} } } }] }) });
+    assert.equal(reply.status, 200); await reply.text(); executed = true;
+    response.write(line({ event: { type: "tool.started", trace: { id: "sdk-future", name, native: true, args: {}, status: "running" } } }));
+    response.write(line({ event: { type: "tool.completed", trace: { id: "sdk-future", name, native: true, status: "completed", output: "SDK result" } } }));
+    response.end(line({ done: { finalText: "ok" } }));
+  });
+  try {
+    await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, modelStreamer: async () => ({ assistantMessage: { role: "assistant", content: "" }, toolCalls: [{ id: "sdk-future", name, args: {} }] }) })(options({ constraintPolicy: new RunConstraintPolicy({}) })).execute("run");
+    assert.equal(executed, true);
+  } finally { await adapter.close(); }
 });

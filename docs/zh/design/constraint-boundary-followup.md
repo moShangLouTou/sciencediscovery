@@ -51,15 +51,15 @@
 
 ## 执行约束与工具路径解耦（当前实现）
 
-约束检查不再覆盖 Web/TODO 的路由配置。executor 仍为 JiuwenSwarm，`constraintMode` 只记录是否强制约束，`effectiveTools` 记录实际路径。
+工具路径选择是独立边界：约束可以覆盖不全，但不得因未接齐而拒绝、隐藏或替换已选路径。未验证的 SDK 工具保持 SDK 自身契约。约束检查不再覆盖 Web/TODO 的路由配置。executor 仍为 JiuwenSwarm，`constraintMode` 只记录是否强制约束，`effectiveTools` 记录实际路径。
 
 | 能力 | 独立选择 | 约束接入 |
 |---|---|---|
 | Web | `SCIENCE_AGENT_JIUWENSWARM_WEB=jiuwenswarm/platform`；未指定时跟随 TOOLS：jiuwenswarm 用 SDK，ours 用平台 | SDK 参数离开模型 gateway、交给 SDK 执行前，执行相同出境检查、普通 connector/host 授权及 public URL 检查；工具成功结果先等待来源登记，再更新共享必需操作状态。敏感出境不受 Always Allow 绕过，strict 模式同样有效。 |
 | 计划 | `SCIENCE_AGENT_JIUWENSWARM_PLANNING=todo/update_plan`，默认 todo | SDK TODO 变更前检查任务/子代理交付义务，实际快照通过共享 PlanStore 和完成门持久化；随后同步计划收尾状态。失败不再静默忽略。 |
-| 委派 | 默认 `task`；SDK 原生子代理仍不可在受约束运行中使用 | 当前 SDK 原生子代理未接入隔离的子运行策略和交付身份。显式选择返回 `SDK_DELEGATION_CONSTRAINTS_UNAVAILABLE`，不再静默换路，也不宣称已等价。平台 task 继续使用既有嵌套运行检查。 |
+| 委派 | 按既有 `SUBAGENTS` 配置选择 `task` 或 SDK 原生路径 | 原生子代理的子运行策略和交付身份尚未接齐，但继续使用已选 SDK 路径；此时不套用缺少子运行归属信息的 SDK 约束钩子。平台 task 保留既有检查。 |
 
-SDK Web 所需授权/登记端口缺失、TODO 缺快照或持久化失败、工具执行结果缺失均阻止正常完成。SDK TODO 变更独占一轮工具响应，避免多项并发修改导致检查与实际快照不一致；恢复后的列表需先通过 todo_list 取得活动项，再修改。计划清空/取消不撤销已登记任务义务。
+SDK 授权/登记端口缺失、未验证的 TODO 参数/动作和混合批次保留 SDK 原有执行方式，作为约束覆盖缺口，不强制换工具或串行执行。已覆盖调用的真实拒绝、持久化失败及结果缺失仍会反馈错误；计划清空/取消不撤销已登记任务义务。轨迹记录 SDK 约束适配是否可用及原生委派/其他工具的覆盖缺口。
 
 工具白名单及 Session Web 开关继续生效；选择 SDK Web 不会启用原本禁用的 Web。SDK 工具实际执行仍使用 SDK 提供商，不通过调用平台搜索来伪装 SDK 路径。平台路径也保持原提供商配置。本地测试使用模拟 SDK/提供商，不证明当前外部服务线上可用性。
 
@@ -68,7 +68,7 @@ SDK Web 所需授权/登记端口缺失、TODO 缺快照或持久化失败、工
 - agent 路由与 gateway/事件边界：16 项通过，覆盖 Web×计划的四种独立组合、原 SDK 兼容路径、授权先于 SDK 执行、拒绝授权无执行、TODO 快照/持久化错误、原生委派明确拒绝及环境变量校验。
 - 策略、SDK 适配、共享 runner、真实权限存储：47 项通过，覆盖必需操作、最终计划门、子代理交付义务、未知执行及 SDK 出境授权等。
 - API 与测试类型检查通过。日志位于 `.tmp/r/routes-*.log`。没有启动产品服务、调用真实模型/提供商或执行完整测试层。
-- SDK 原生子代理的等价边界仍是明确未实现项；本轮没有通过放开原生委派削弱现有约束。
+- 原生子代理等价边界仍未实现；遵从原有路径选择，明确记录覆盖缺口。新增定向回归 19 项 agent 测试、10 项 SDK 适配测试通过，API 和测试类型检查通过（`.tmp/r/routing-preserve-*.log`）。验证约束开关前后默认/平台/SDK/委派配置的工具路径相同，以及未验证工具不被通用钩子拦截。
 
 ## 前轮路由/错误修复的定向验证
 

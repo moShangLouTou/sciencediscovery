@@ -341,9 +341,6 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
   }
 
   async execute(text: string): Promise<{ finalMessages: Awaited<ReturnType<NativeAgentHandle["execute"]>>["finalMessages"] }> {
-    if (this.options.constraintPolicy && this.config.subagents === "jiuwenswarm") {
-      throw new Error("SDK_DELEGATION_CONSTRAINTS_UNAVAILABLE: native children do not yet inherit isolated run constraints, tool authorization and deliverable ownership. Select subagents=task explicitly.");
-    }
     if (this.executed) throw new Error("Agent handle has already been executed");
     this.executed = true;
     const durable = new DurableContextStore({
@@ -429,7 +426,9 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       void registry.execute({ id: randomUUID(), name: "read_skill", args: { skillId: id } } as never, this.controller.signal)
         .catch(() => undefined);
     };
-    const sdkConstraints = this.options.constraintPolicy ? new SdkConstraints({
+    // Native children do not provide isolated result scopes. Keep the selected
+    // route and leave SDK-only constraints uncovered rather than reject/fallback.
+    const sdkConstraints = this.options.constraintPolicy && !jiuwenSwarmSubagents ? new SdkConstraints({
       policy: this.options.constraintPolicy, planStore: this.options.planStore,
       checkCompletion: this.options.planCompletionGate,
       authorizeWebCall: this.options.authorizeWebCall, recordWebResult: this.options.recordWebResult,
@@ -450,6 +449,11 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       config: {
         planning: this.config.planning ?? "todo", prompt: this.config.prompt ?? "replace", tools: this.config.tools ?? "jiuwenswarm", skills: this.config.skills ?? "jiuwenswarm", subagents: this.config.subagents ?? "task",
         constraintMode: governed ? "enforced" : "legacy",
+        sdkConstraintCoverage: {
+          web: Boolean(sdkConstraints && this.options.authorizeWebCall && this.options.recordWebResult),
+          planning: Boolean(sdkConstraints && this.options.planStore),
+          nativeDelegation: false, otherNativeTools: false,
+        },
         // Route selection is independent of enforcement. Both Web and plan
         // implementations enter the same authorization/completion policy.
         effectiveTools: {
@@ -468,11 +472,13 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       } : undefined,
       { beforeToolCalls: async (calls, signal) => {
           await this.sdkWork;
-          if (sdkConstraints && calls.some(call => call.name === "todo_create" || call.name === "todo_modify") && calls.length > 1) throw new Error("SDK_PLAN_SERIAL_REQUIRED: change the todo list once per response");
+          // Mixed/concurrent TODO batches have no reliable snapshot-to-call
+          // attribution. Preserve SDK scheduling instead of serializing it.
+          if (calls.length > 1) sdkConstraints?.leaveUncovered(calls.filter(call => ["todo_create", "todo_modify"].includes(call.name)));
           try {
             for (const call of calls) {
               if (tools.has(call.name)) continue;
-              if (governed && [...hiddenWebTools, ...(!jiuwenSwarmPlans ? JIUWENSWARM_TODO_TOOLS : []), ...JIUWENSWARM_SUBAGENT_LIFECYCLE_TOOLS, ...JIUWENSWARM_HOST_TOOLS].includes(call.name)) {
+              if (governed && [...hiddenWebTools, ...(!jiuwenSwarmPlans ? JIUWENSWARM_TODO_TOOLS : []), ...(!jiuwenSwarmSubagents ? JIUWENSWARM_SUBAGENT_LIFECYCLE_TOOLS : []), ...JIUWENSWARM_HOST_TOOLS].includes(call.name)) {
                 throw new Error("GOVERNED_TOOL_REQUIRED: use the selected capability so authorization, provenance and task completion are checked");
               }
               await sdkConstraints?.before(call, signal);
@@ -652,7 +658,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
   }
 
   private recordSkillLoad(call: { args: unknown; name: string; failed: boolean }): void {
-    const observation = call.name === "skill_tool" ? this.options.constraintPolicy?.observe({ id: "sdk-skill", name: call.name, args: typeof call.args === "object" && call.args !== null && !Array.isArray(call.args) ? call.args as Record<string, unknown> : {} }, { isError: call.failed, content: "" }) : undefined;
+    const observation = this.sdkConstraints && call.name === "skill_tool" ? this.options.constraintPolicy?.observe({ id: "sdk-skill", name: call.name, args: typeof call.args === "object" && call.args !== null && !Array.isArray(call.args) ? call.args as Record<string, unknown> : {} }, { isError: call.failed, content: "" }) : undefined;
     if (observation) { this.policyObservations.push(observation); void observation.catch(() => this.controller?.abort()); }
     if (call.failed || !this.loadSkill) return;
     const id = skillLoadedBy(call, this.skillIds);
@@ -859,14 +865,14 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       new Set([...nativeToolNames, ...(sdkWeb ? Object.values(JIUWENSWARM_NATIVE_WEB_TOOLS).flat().filter(name => !hiddenWebTools.includes(name)) : [])]),
       planStore ? (items, toolCallId, call) => {
         const constraints = this.sdkConstraints;
-        if (constraints) this.queueSdk(async () => {
+        if (constraints?.covers({ id: toolCallId, name: call?.name ?? "" })) this.queueSdk(async () => {
           constraints.assertAdmitted({ id: toolCallId, name: call?.name ?? "", args: (call?.args ?? {}) as Record<string, unknown> });
           await constraints.recordPlan(items, toolCallId, this.controller.signal);
         });
         else void this.recordPlan(planStore, items, toolCallId);
       } : undefined,
       (call) => {
-        if (this.sdkConstraints) this.queueSdk(async () => {
+        if (this.sdkConstraints?.covers(call)) this.queueSdk(async () => {
           this.sdkConstraints?.assertAdmitted({ id: call.id, name: call.name, args: (call.args ?? {}) as Record<string, unknown> });
           const web = jiuwenSwarmWebResult(call.name, (call.args ?? {}) as Record<string, unknown>, call.output);
           const isWeb = Object.values(JIUWENSWARM_NATIVE_WEB_TOOLS).flat().includes(call.name);

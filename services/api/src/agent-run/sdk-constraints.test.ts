@@ -32,11 +32,12 @@ test("SDK search and fetch use the same preflight and fulfill canonical required
   }
 });
 
-test("denied or unavailable SDK Web guards never admit execution or fulfill required retrieval", async () => {
+test("SDK Web denial blocks execution while absent adapters remain an explicit coverage gap", async () => {
   const p = await policy([{ tool: "web_search", arguments: { query: "private" } }]);
   const c = call("denied", "free_search", { query: "private" });
   const missing = new SdkConstraints({ policy: p });
-  await assert.rejects(missing.before(c, signal), /SDK_WEB_CONSTRAINTS_UNAVAILABLE/u);
+  await missing.before(c, signal);
+  assert.equal(missing.handles(c.name), false, "missing adapters leave SDK Web available with an explicit coverage gap");
   const denied = new SdkConstraints({ policy: p, recordWebResult: async () => undefined, authorizeWebCall: async () => { throw new Error("denied"); } });
   await assert.rejects(denied.before(c, signal), /denied/u);
   await assert.rejects(denied.observe(c, result), /SDK_TOOL_NOT_ADMITTED/u);
@@ -72,9 +73,11 @@ test("SDK plan persistence failures and missing mutation snapshots fail closed",
   await assert.rejects(sdk.recordPlan(items, "unadmitted", signal), /SDK_PLAN_NOT_ADMITTED/u);
 });
 
-test("SDK completion requires results and a restored TODO list needs a snapshot before modification", async () => {
+test("covered SDK calls require results while unverified restored TODO mutations stay executor-owned", async () => {
   const sdk = new SdkConstraints({ policy: await policy(), planStore: { latest: async () => undefined, update: async () => { throw new Error("unused"); } } });
-  await assert.rejects(sdk.before(call("update", "todo_modify", { action: "delete", ids: ["a"] }), signal), /SDK_PLAN_SNAPSHOT_REQUIRED/u);
+  const unsupported = call("unknown-snapshot", "todo_modify", { action: "delete", ids: ["a"] });
+  await sdk.before(unsupported, signal);
+  assert.equal(sdk.covers(unsupported), false);
   const list = call("list", "todo_list", {}); await sdk.before(list, signal);
   assert.throws(() => sdk.finish(), /SDK_TOOL_RESULT_MISSING/u);
   await sdk.observe(list, { isError: false, content: JSON.stringify({ tasks: [{ id: "a", content: "Step", status: "pending" }] }) });
@@ -93,8 +96,8 @@ test("SDK plan completion consults host-owned child deliverable obligations befo
 });
 
 test("a withheld tool batch discards its admissions without inventing results", async () => {
-  const sdk = new SdkConstraints({ policy: await policy() });
-  const c = call("first", "skill_tool", { skill_name: "example" });
+  const sdk = new SdkConstraints({ policy: await policy(), authorizeWebCall: async () => undefined, recordWebResult: async () => undefined });
+  const c = call("first", "free_search", { query: "example" });
   await sdk.before(c, signal); sdk.discard([c]); sdk.finish();
   await assert.rejects(sdk.observe(c, result), /SDK_TOOL_NOT_ADMITTED/u);
 });
@@ -117,4 +120,14 @@ test("duplicate SDK TODO updates cannot hide a final completed status behind an 
   const create = call("create", "todo_create", { tasks: items });
   await sdk.before(create, signal); await sdk.recordPlan(items, create.id, signal); await sdk.observe(create, result);
   await assert.rejects(sdk.before(call("update", "todo_modify", { action: "update", todos: [{ id: "a", status: "pending" }, { id: "a", status: "completed" }] }), signal), /REQUIRED_OPERATION_UNRESOLVED/u);
+});
+
+test("unverified SDK tools and future TODO actions are passed through without speculative constraints", async () => {
+  const sdk = new SdkConstraints({ policy: new RunConstraintPolicy({}), planStore: { latest: async () => undefined, update: async () => { throw new Error("must not touch platform state"); } } });
+  const unknown = call("future", "create_evolve_future_sdk_tool", {});
+  await sdk.before(unknown, signal);
+  assert.equal(sdk.handles(unknown.name), false);
+  const todo = call("future-todo", "todo_modify", { action: "future-sdk-action" });
+  await sdk.before(todo, signal); assert.equal(sdk.covers(todo), false);
+  await sdk.observe(unknown, result); await sdk.observe(todo, result); sdk.finish();
 });

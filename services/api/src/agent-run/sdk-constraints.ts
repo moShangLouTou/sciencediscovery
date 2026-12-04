@@ -31,6 +31,7 @@ export class SdkConstraints {
   private plan?: SdkTodo[];
   private savedPlan?: PlanSnapshot;
   private readonly admitted = new Map<string, RuntimeToolCall>();
+  private readonly uncovered = new Set<string>();
   constructor(private readonly options: {
     policy: RunConstraintPolicy;
     authorizeWebCall?: WorkspaceAgentOptions["authorizeWebCall"];
@@ -39,17 +40,33 @@ export class SdkConstraints {
     checkCompletion?: () => Promise<ConstraintFailure | undefined>;
   }) {}
 
+  /** Unsupported native tools stay entirely under the executor's own contract. */
+  handles(name: string): boolean {
+    if (["free_search", "paid_search", "fetch_webpage"].includes(name)) return Boolean(this.options.authorizeWebCall && this.options.recordWebResult);
+    return ["todo_create", "todo_modify", "todo_list", "todo_get"].includes(name) && Boolean(this.options.planStore);
+  }
+
+  covers(call: Pick<RuntimeToolCall, "id" | "name">): boolean {
+    return this.handles(call.name) && !this.uncovered.has(call.id);
+  }
+
   async before(call: RuntimeToolCall, signal: AbortSignal): Promise<void> {
+    if (!this.covers(call)) return;
     await this.options.policy.before(call, signal);
     const normalized = normalizedSdkCall(call);
     if (normalized) {
-      if (!this.options.authorizeWebCall || !this.options.recordWebResult) throw new Error("SDK_WEB_CONSTRAINTS_UNAVAILABLE: SDK web requires authorization and provenance ports");
+      if (!this.options.authorizeWebCall || !this.options.recordWebResult) return;
       await this.options.policy.before(normalized, signal);
       await this.options.authorizeWebCall(call.id, normalized.name === "web_search" ? "search" : "fetch", String(normalized.args.query ?? normalized.args.url), signal);
     } else if (["free_search", "paid_search", "fetch_webpage"].includes(call.name)) throw new Error("SDK_WEB_ARGUMENTS_INVALID");
     if (call.name === "todo_create" || call.name === "todo_modify") {
       if (!this.options.planStore) throw new Error("SDK_PLAN_CONSTRAINTS_UNAVAILABLE");
-      const next = this.project(call);
+      let next: SdkTodo[];
+      try { next = this.project(call); }
+      catch {
+        this.uncovered.add(call.id);
+        return; // Unknown SDK shapes/actions keep their original execution contract.
+      }
       const active = next.filter(item => item.status !== "cancelled");
       if (active.length && active.every(item => item.status === "completed")) {
         const failure = await (this.options.checkCompletion?.() ?? this.options.policy.check({ ignorePlan: true }));
@@ -115,6 +132,7 @@ export class SdkConstraints {
   }
 
   assertAdmitted(call: RuntimeToolCall): void {
+    if (!this.covers(call)) return;
     const admitted = this.admitted.get(call.id);
     if (!admitted || admitted.name !== call.name || Object.entries(admitted.args).some(([key, value]) => {
       // SDK validation may drop empty containers and fill schema defaults.
@@ -127,6 +145,7 @@ export class SdkConstraints {
   }
 
   async observe(call: RuntimeToolCall, result: { content: string; isError: boolean }): Promise<void> {
+    if (!this.covers(call)) return;
     this.assertAdmitted(call);
     this.admitted.delete(call.id);
     await this.options.policy.observe(call, result);
@@ -154,5 +173,9 @@ export class SdkConstraints {
 
   discard(calls: readonly RuntimeToolCall[]): void {
     for (const call of calls) this.admitted.delete(call.id);
+  }
+
+  leaveUncovered(calls: readonly RuntimeToolCall[]): void {
+    for (const call of calls) this.uncovered.add(call.id);
   }
 }

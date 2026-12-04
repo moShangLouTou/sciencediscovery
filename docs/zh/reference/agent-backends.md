@@ -63,4 +63,4 @@ adapter 把运行请求转给 JiuwenSwarm，其余 HTTP 路由代理到 API。Pr
 
 字节数在模型客户端调用前按最终可见 `tools[]` 的紧凑 JSON 和系统提示 UTF-8 计量，不是字符数、provider token 数或特定协议的完整 HTTP 请求体积。deferred 数只统计本次允许且尚未暴露的工具，技能包数按当前运行允许目录计数。Swarm 网关流重试逐次产生独立 requestId；native 在模型客户端 invoke 边界计量，客户端内部的传输重试不另计。SDK 压缩和会话命名等辅助调用不计入任务输入。provider usage 沿用独立的用量记录；此实现未设置硬预算。
 
-受约束运行中，Web 路径和计划路径分别按 `WEB`、`PLANNING` 选择，SDK TODO 接入同一任务完成门。SDK 原生子代理尚缺隔离的子运行约束及交付身份；显式选择会返回 `SDK_DELEGATION_CONSTRAINTS_UNAVAILABLE`，不会暗中切成平台 `task`。
+受约束运行中，Web 路径和计划路径分别按 `WEB`、`PLANNING` 选择，SDK TODO 接入同一任务完成门。SDK 原生子代理仍按配置使用原生路径；尚未接齐的子运行约束及交付身份作为覆盖缺口保留，不因此拒绝或切换路径。未验证的原生工具保持 SDK 自身契约。
