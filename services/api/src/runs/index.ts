@@ -39,6 +39,7 @@ import { versioningAuthorities } from "../agent-run/versioning-authorities.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 
 import type { EvolveToolRuntime } from "@sciencediscovery/evolve";
 import { RefStore, VersionStore, type TrajectoryStep } from "@sciencediscovery/cas";
@@ -203,6 +204,13 @@ import { RemoteComputeClient } from "@sciencediscovery/executor";
 import { effectiveModelTurns } from "@sciencediscovery/runtime-core";
 import { classifySubagentFailure } from "@sciencediscovery/specialist";
 import { jiuwenSwarmConfigFromEnv } from "../agent-run/jiuwenswarm-agent.js";
+import {
+  endChatTiming,
+  finishChatTiming,
+  markChatTiming,
+  spanChatTiming,
+  startChatTiming,
+} from "../agent-run/chat-timing.js";
 import { createConfigurationAgentTools } from "../configuration/agent-tools.js";
 import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestrators.js";
 import { createAgentPermissionRuntime } from "@sciencediscovery/governance";
@@ -971,6 +979,7 @@ async function executeAgentRun(
   } catch (error) {
     throw new ApiStatusError(400, error instanceof Error ? error.message : "Composer references are invalid");
   }
+  markChatTiming(runId, "prep.history", "code");
   let activeSkills: RuntimeSkillSnapshot[];
   const librarySkillIds = new Set<string>();
   try {
@@ -2590,6 +2599,12 @@ async function executeAgentRun(
     ...(sessionSpecialist ? { specialistId: sessionSpecialist.id } : {}),
     workspaceRoot: store.workspacePath(sessionId),
   });
+  // Chat-timing locals for the model leg: `turn_start` marks when the request is
+  // about to be sent, the first `text_delta` the first token, and
+  // `response_settled` the end of this turn's reply. Reset each turn so
+  // multi-turn runs stay accurate.
+  let modelTurnStartMs: number | undefined;
+  let modelFirstTextMs: number | undefined;
   const observeMainEvent: NonNullable<import("../agent-run/create-agent-run.js").AgentRunBindings["observer"]> = (event) => {
     const publish = (value: RunStreamEvent) => emit({ ...value, ...(event.evidence ? { evidence: event.evidence } : {}) });
     const active = activeSessions.get(sessionId);
@@ -2610,12 +2625,17 @@ async function executeAgentRun(
     }
     if (event.type === "turn_start") {
       turnNumber += 1;
+      modelTurnStartMs = performance.now();
+      modelFirstTextMs = undefined;
       void publish({ phase: "thinking", turn: turnNumber, type: "agent.phase" });
     }
     if (event.type === "response_start") {
       void publish({ responseId: event.responseId, turn: turnNumber, type: "assistant.response.started" });
     }
     if (event.type === "response_settled") {
+      if (modelFirstTextMs !== undefined) {
+        spanChatTiming(runId, "model.reply_stream", "model", modelFirstTextMs);
+      }
       void publish({ responseId: event.responseId, turn: turnNumber, type: "assistant.response.settled" });
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_delta") {
@@ -2631,6 +2651,10 @@ async function executeAgentRun(
       void publish({ type: "turn.continued", ...(event.stalled ? { stalled: true } : {}) });
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      if (modelFirstTextMs === undefined && modelTurnStartMs !== undefined) {
+        modelFirstTextMs = performance.now();
+        spanChatTiming(runId, "model.first_token", "model", modelTurnStartMs);
+      }
       assistantText += event.assistantMessageEvent.delta;
       void publish({
         delta: event.assistantMessageEvent.delta,
@@ -2726,11 +2750,13 @@ async function executeAgentRun(
     }
     lastAgentUsage = unreportedModelUsage();
     taskInvocationAttempted = true;
+    markChatTiming(runId, "prep.prompt", "code");
     const initialResult = await mainExecution.executeAgentRun({
       history: promptHistory,
       prompt: promptUserMessage.content,
       purpose: "initial",
     });
+    markChatTiming(runId, "agent.execute", "model");
     if (initialResult.suspended) {
       const request = listConfigurationInteractions(store, sessionId).find((item) =>
         item.runId === runId && CONFIGURATION_PENDING_STATES.has(item.state));
@@ -2840,6 +2866,8 @@ async function executeAgentRun(
     await persistObservedTimeouts();
     await flushWorkspaceRefresh();
     await store.updateSessionRun(sessionId, runId, { assistantMessageId: message.id });
+    markChatTiming(runId, "finalize", "code");
+    finishChatTiming(runId, "completed");
     await emit({
       files: await listWorkspaceFiles(store, sessionId),
       // Re-read so the streamed run.completed carries the chip references
@@ -3904,6 +3932,7 @@ export function scheduleSessionRuns(
           continue;
         }
         currentRun = started;
+        markChatTiming(next.id, "queue.wait", "queue");
         runLog.info("run_started", { runId: next.id, sessionId });
         let eventQueue = Promise.resolve();
         const publish: RunEventSink = (event, delivery) => {
@@ -4024,6 +4053,7 @@ export function scheduleSessionRuns(
               sessionId,
             });
           }
+          endChatTiming(next.id);
           currentRun = undefined;
           failures = 0;
         }
@@ -4302,6 +4332,7 @@ export async function streamAgentRun(
   evolve: EvolveRuntimeFactory | undefined,
   executionGovernance?: ExecutionGovernance,
 ): Promise<void> {
+  const chatTimingEntryMs = performance.now();
   const run = await createQueuedRun(
     store,
     skillCatalog,
@@ -4311,6 +4342,8 @@ export async function streamAgentRun(
     body,
     ideaTreeRepository,
   );
+  startChatTiming(run.id, sessionId, chatTimingEntryMs);
+  markChatTiming(run.id, "queue.create", "code");
   scheduleSessionRuns(
     store,
     runnerClient,
