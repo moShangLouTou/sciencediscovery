@@ -1802,10 +1802,6 @@ def main() -> None:
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 
-if __name__ == "__main__":
-    main()
-
-
 class CitationReference(BaseModel):
     kind: Literal["evidence", "artifact", "sourcefile", "dbrecord"]
     id: str = Field(min_length=1, max_length=2000)
@@ -1855,3 +1851,7 @@ def validate_citations(req: ValidateCitationsRequest) -> dict[str, Any]:
             if not result or not result["c"]:
                 missing.append(ref.label)
     return {"valid": not missing, "missing_aliases": missing}
+
+
+if __name__ == "__main__":
+    main()

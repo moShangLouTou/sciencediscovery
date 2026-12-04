@@ -82,3 +82,25 @@ def test_real_local_graph_checks_live_support_edges_and_versions(tmp_path, monke
     with driver.session() as session:
         session.run("MATCH (:Evidence)-[r:supports]->(:Claim) DELETE r")
     assert not server.validate_citations(request([reference()]))["valid"]
+
+
+@pytest.mark.science_tags(category="ut", os="linux", arch=("amd64", "arm64"))
+def test_module_entrypoint_registers_citation_route_before_serving(monkeypatch):
+    """Exercise python -m without a socket, startup lifespan or database."""
+    import runpy
+    import sys
+    import uvicorn
+
+    observed = []
+
+    def capture(app, **kwargs):
+        operation = app.openapi()["paths"]["/query/validate-citations"]["post"]
+        assert operation["requestBody"]["required"]
+        route = next(route for route in app.routes if getattr(route, "path", None) == "/query/validate-citations")
+        assert route.dependant.dependencies, "internal authentication must remain attached"
+        observed.append(kwargs)
+
+    monkeypatch.setattr(uvicorn, "run", capture)
+    monkeypatch.delitem(sys.modules, server.__name__)
+    runpy.run_module(server.__name__, run_name="__main__", alter_sys=True)
+    assert len(observed) == 1
