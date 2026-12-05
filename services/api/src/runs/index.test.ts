@@ -25,6 +25,7 @@ import { installApiTestModelCatalog } from "../model-catalog.fixture.js";
 import { SessionStore } from "../store.js";
 import {
   appendToolProgress,
+  artifactDeclarationBindingOptions,
   publishResolvedPermissions,
   publishRunEvent,
   buildCompletedToolTrace,
@@ -92,6 +93,39 @@ test("an id that merely contains #v mid-string is not split", () => {
   assert.deepEqual(
     splitArtifactVersionSuffix("name#v1/segment"),
     { id: "name#v1/segment", version: undefined },
+  );
+});
+
+// #1660: `declare_artifact` advertises `force_new_version` for a single path as
+// well as for an explicit revision, but the run binding forwarded it only when
+// an artifact_id was present. A path-only declaration could therefore never
+// override the store's unchanged-bytes no-op, which made the documented opt-out
+// a silent no-op itself.
+test("a path-only declaration forwards force_new_version to the recorder", () => {
+  assert.deepEqual(
+    artifactDeclarationBindingOptions({ forceNewVersion: true }, "run-1"),
+    { forceNewVersion: true },
+    "the path-only opt-out reaches the recorder without an artifact id",
+  );
+  // Without the flag nothing changes: the no-op stays the default.
+  assert.deepEqual(artifactDeclarationBindingOptions({}, "run-1"), {});
+  // An explicit revision keeps its identity, publication id and CAS base.
+  assert.deepEqual(
+    artifactDeclarationBindingOptions(
+      { artifactId: "artifact-1", baseVersionId: "version-1", forceNewVersion: true, toolCallId: "call-1" },
+      "run-1",
+    ),
+    {
+      artifactId: "artifact-1",
+      baseVersionId: "version-1",
+      forceNewVersion: true,
+      publicationId: "run-1:call-1",
+    },
+  );
+  // A path-only declaration never gets a publication id (nothing to dedupe).
+  assert.deepEqual(
+    artifactDeclarationBindingOptions({ toolCallId: "call-1", forceNewArtifact: true }, "run-1"),
+    { forceNewArtifact: true },
   );
 });
 
@@ -628,4 +662,30 @@ test("a request with no run to own it is skipped rather than failing the decisio
   const { published, store } = permissionStreamStore([]);
   await publishResolvedPermissions(store, "session-f", [permissionRequest("request-6", "nothing")]);
   assert.deepEqual(published, []);
+});
+
+test("default all mode inherits skills without changing explicit backend selections or expert scope", async context => {
+  installApiTestModelCatalog();
+  const { randomUUID } = await import("node:crypto");
+  const root = resolve(process.cwd(), ".tmp", "r", `sdk-inherit-${randomUUID().slice(0, 8)}`);
+  await mkdir(root, { recursive: true });
+  const store = new SessionStore(root);
+  context.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  await store.load();
+  store.setAvailableSkillIds(["code-engineer", "report-writer"]);
+  const provider = await store.createProvider({ apiToken: randomUUID(), presetId: "openai" });
+  const model = await store.materializeProviderModel(provider.id, "gpt-5.5");
+  const project = await store.createProject("Default Desktop selection");
+  const session = await store.createSession(project.id, "Global inheritance", model.id);
+  assert.deepEqual(computeSettingsSnapshot(store, session.id).enabledSkillIds, ["code-engineer", "report-writer"]);
+  assert.equal(computeSettingsSnapshot(store, session.id).skillSelectionMode, "all");
+  await store.updateSession(session.id, { skillSelectionMode: "selected", enabledSkillIds: ["code-engineer"] });
+  assert.deepEqual(computeSettingsSnapshot(store, session.id).enabledSkillIds, ["code-engineer"]);
+  assert.equal(computeSettingsSnapshot(store, session.id).skillSelectionMode, "selected");
+  const expert = await store.createSpecialist({ capabilityAccess: "specific", connectorIds: [],
+    enabledSkillIds: ["code-engineer"], name: "Restricted expert", description: "One skill", instructions: "Use selected skills only." });
+  await store.updateSession(session.id, { specialistId: expert.id });
+  assert.deepEqual(computeSettingsSnapshot(store, session.id).enabledSkillIds, ["code-engineer"]);
+  await store.updateSpecialist(expert.id, { enabledSkillIds: [] });
+  assert.deepEqual(computeSettingsSnapshot(store, session.id).enabledSkillIds, []);
 });

@@ -74,6 +74,14 @@ export interface ResearchSnapshot {
   storagePath?: string;
   snapshotChecksum?: string;
   continuationAvailable?: boolean;
+  /**
+   * The package declared an immutable payload it did not carry (a version or CAS
+   * object). The copy stays continuable, but it is not whole: results produced on
+   * it are not reproducible (#1532).
+   */
+  continuationDowngraded?: boolean;
+  /** The declared omissions that make the copy degraded, verbatim. */
+  missingImmutableEvidence?: string[];
   /** Original package scope; copying does not recover omitted history. */
   exportLevel?: "necessary" | "complete";
   historyLimited?: boolean;
@@ -517,7 +525,27 @@ export interface AgentEventEvidence {
   stateRef?: { pool: "agent-state"; digest: `sha256:${string}`; size: number; mediaType: string };
 }
 
+/** Counts at the model-client boundary; UTF-8 bytes are not provider tokens. */
+export interface ModelInputMetrics {
+  requestId: string;
+  responseId?: string;
+  toolsSchemaBytes: number;
+  systemPromptBytes: number;
+  deferredToolCount: number;
+  selectedSkillCount: number;
+  visibleToolCount: number;
+}
+
+export interface SkillFallbackObservation {
+  skillId: string;
+  stage: "available" | "used";
+  reason: "import-failed" | "missing-import-result" | "compatibility-reader";
+  toolName?: "read_skill" | "read_skill_resource";
+}
+
 export type RunStreamEvent = { evidence?: AgentEventEvidence } & (
+  | { type: "model.input"; agentId: string; metrics: ModelInputMetrics }
+  | { type: "skill.fallback"; agentId: string; fallback: SkillFallbackObservation }
   | { type: "mcp.readiness"; summary: string; agentId?: string }
   /** Evidence with no chat equivalent. Bodies remain in immutable CAS objects. */
   | { type: "agent.record"; name: "context.captured" | "state.committed" | "model.completed" | "context_recovery" | "preamble_continuation";

@@ -130,7 +130,7 @@ export const ZH = {
     waitRun: "请等待当前任务到达安全暂停点后再决定。", failed: "未能确认本次操作的结果。请刷新状态后再试。", refresh: "刷新状态",
   },
   researchPackage: {
-    continueUnavailable: "此导入记录尚未完整恢复，暂不能继续聊天。请恢复缺失的服务后重新导入。", sourceUnavailable: "会话或所属项目已不存在。请刷新会话列表后重试。",
+    continueUnavailable: "此导入记录尚未完整恢复，暂不能继续聊天。请恢复缺失的服务后重新导入。", continuationDowngraded: (count: number) => `缺少 ${count} 项不可恢复的证据：这份副本仍可继续研究，但结果无法复现。`, sourceUnavailable: "会话或所属项目已不存在。请刷新会话列表后重试。",
     projectDestination: "项目归属", noProject: "无项目", projectDestinationHint: "默认放入「会话」，也可以选择一个已有项目。",
     projectImport: (name: string) => `在「${name}」中导入会话`, messageMenu: "回复菜单", packageContents: "包含会话、工作区文件、产物及相关研究证据。",
     title: "科研证据包", import: "导入会话", export: "导出会话", continue: "继续聊天", branch: "创建新分支聊天", source: "返回来源会话",
@@ -141,7 +141,7 @@ export const ZH = {
     omissionsSummary: (count: number) => `未包含 ${count} 个工作区文件`, download: "下载", preparing: "正在后台准备证据包…", close: "关闭", copyMissing: "复制任务对应的会话或操作记录已不存在，已停止等待。请重新创建续聊。", copyPollingFailed: "暂时无法读取复制进度，已停止重试。请稍后刷新或重新操作。", legacyUnavailable: "本地服务暂时不可用，正在重试…", exportPollingFailed: "暂时无法读取导出进度，已停止重试。请稍后重新导出。", exportMissing: "导出任务已不存在，请重新导出。",
     exportDownloadStartTimeout: "等待证据包开始下载超时。请检查网络连接后重试。",
     exportDownloadStalled: "证据包下载长时间没有收到数据。请检查网络连接后重试。",
-    necessary: "必要导出", recordsBytes: "记录数据", retryPreview: "重新计算大小", previewRetrying: "仍在计算大小…", pendingLong: "大小预览迟迟没有完成，可以重新计算，或先取消稍后再试。", detailsRaw: "技术细节", taskMissing: "导出任务已不存在，请重新导出。", taskExpired: "导出文件已过期，请重新导出。", taskRestarted: "服务重启时导出尚未完成，请重新导出。", taskRevisionChanged: "会话内容已更新，请先重新计算大小预览，再重新导出。", complete: "完整导出", exportTypes: "选择导出类型", badgeConversation: "会话记录", badgeCurrentFiles: "当前文件与产物", badgeDependencies: "依赖证据", badgeFileVersions: "文件与产物版本", badgeHistory: "已有研究历史", selectAll: "全选", filesWithCount: (count: number) => `工作区文件（${count}）`, otherContent: "选择其他内容", readOnlyTitle: "当前为只读快照", readOnlyBadge: "只读", contextFrom: "上下文来自", dropHint: "拖拽或选择需导入的研究包", necessaryHint: "保留会话记录、当前文件与必要依赖", completeHint: "包含所有文件、历史版本和研究资料", graph: "包含完整科学记忆", estimate: "预计大小", estimateDownload: "预计下载", downloadNote: "下载的 .sdresearch 为 gzip 压缩包：预计大小为下载后的文件大小，未压缩估算为其解压后的归档大小。", estimateFailed: "预估大小失败", estimateUncompressed: "未压缩估算", calculating: "正在计算范围与大小…", sizeLimit: (size: string) => `未压缩上限：${size}`, overLimit: (size: string, limit: string) => `当前选择未压缩为 ${size}，超过上限 ${limit}。请改用必要导出，或取消勾选最大的工作区文件。`, overLimitNecessaryOnly: "必要导出已经是最小范围：只有「仍要导出」或取消勾选工作区文件才能让它放下。", overLimitRisk: "仍要导出会把整个范围读入内存并压缩：可能耗时很久，也可能耗尽本机内存。", exportAnyway: "仍要导出", overLimitConfirmed: "已确认超限导出。该证据包会超过已标注的上限。", packageTooLarge: "该证据包超过此版本接受的体积上限。若由你导出，请用更小的范围重新导出；若由他人发送，请让对方用小一些的范围重新导出。", evidenceOnly: "证据包用于检查和继续研究；导入不会执行代码或恢复历史授权。", choose: "选择 .sdresearch 研究包", objects: "个内容对象", importOmissions: (count: number) => `未包含 ${count} 项`, omissionText: {
+    necessary: "必要导出", recordsBytes: "记录数据", retryPreview: "重新计算大小", previewRetrying: "仍在计算大小…", pendingLong: "大小预览迟迟没有完成，可以重新计算，或先取消稍后再试。", detailsRaw: "技术细节", taskMissing: "导出任务已不存在，请重新导出。", taskExpired: "导出文件已过期，请重新导出。", taskRestarted: "服务重启时导出尚未完成，请重新导出。", taskRevisionChanged: "会话内容已更新，请先重新计算大小预览，再重新导出。", complete: "完整导出", exportTypes: "选择导出类型", badgeConversation: "会话记录", badgeCurrentFiles: "当前文件与产物", badgeDependencies: "依赖证据", badgeFileVersions: "文件与产物版本", badgeHistory: "已有研究历史", selectAll: "全选", filesWithCount: (count: number) => `工作区文件（${count}）`, otherContent: "选择其他内容", readOnlyTitle: "当前为只读快照", readOnlyBadge: "只读", contextFrom: "上下文来自", dropHint: "拖拽或选择需导入的研究包", necessaryHint: "保留会话记录、当前文件与必要依赖", completeHint: "包含所有文件、历史版本和研究资料", graph: "包含完整科学记忆", estimate: "预计大小", estimateDownload: "预计下载", downloadNote: "下载的 .sdresearch 为 gzip 压缩包：预计大小为下载后的文件大小，未压缩估算为其解压后的归档大小。", estimateFailed: "预估大小失败", estimateUncompressed: "未压缩估算", calculating: "正在计算范围与大小…", sizeLimit: (size: string) => `未压缩上限：${size}`, overLimit: (size: string, limit: string) => `当前选择未压缩为 ${size}，超过上限 ${limit}。请改用必要导出，或取消勾选最大的工作区文件。`, overLimitNecessaryOnly: "必要导出已经是最小范围：只有「仍要导出」或取消勾选工作区文件才能让它放下。", overLimitRisk: "仍要导出会把整个范围读入内存并压缩：可能耗时很久，也可能耗尽本机内存。", exportAnyway: "仍要导出", overLimitConfirmed: "已确认超限导出。该证据包会超过已标注的上限。", packageTooLarge: "该证据包超过此版本接受的体积上限。若由你导出，请用更小的范围重新导出；若由他人发送，请让对方用小一些的范围重新导出。", packageMetadataTooLarge: "记录数据超过此版本可读取的 64 MiB 上限。若由你导出，最常见的原因是勾选了「包含完整轨迹」：取消勾选后重新导出，或改用必要导出；若是他人发来的包，请让对方用小一些的范围重新导出。", evidenceOnly: "证据包用于检查和继续研究；导入不会执行代码或恢复历史授权。", choose: "选择 .sdresearch 研究包", objects: "个内容对象", importOmissions: (count: number) => `未包含 ${count} 项`, omissionText: {
           family: { artifact: "产物", cas: "包内对象", evolve: "演化检索", review: "审阅记录", run: "任务运行", trajectory: "轨迹记录", version: "文件版本", workspace: "工作区文件" },
           hint: { artifact: "这个产物的某个版本没有随包携带。", cas: "包里引用的对象内容缺失。", evolve: "演化检索的候选树、评分或预算没有随包携带。", review: "审阅记录在打包时无法写入或读取。", run: "这次任务运行的记录不完整。", trajectory: "这次会话的轨迹条目读不出。", version: "文件历史版本的原始内容缺失。", workspace: "工作区文件的内容读不出或缺失。", unparsed: "包的清单里有这一条，但它不是可读文本。" },
           unrepresentable: "无法表示的值",
@@ -265,7 +265,7 @@ export const ZH = {
     biz: {
       REGISTER: "注册赠送",
       CHECKIN: "每日签到",
-      BONUS: "累计签到奖励",
+      BONUS: "连续 7 天签到奖励",
       LLM_USAGE: "模型调用",
       ADMIN: "人工调整",
       REFUND: "退还",
@@ -308,7 +308,7 @@ export const ZH = {
     saved: "昵称已保存",
     saveFailed: "保存失败，请重试",
     rulesTitle: "积分规则",
-    rulesBody: "首次登录赠送 500 积分，每日首次登录赠送 100 积分，累计签到每满 7 天额外赠送 50 积分。1 积分约合 4 万 token 的展示估值，实际消耗以模型用量结算为准。",
+    rulesBody: "首次登录赠送 500 积分，每日首次登录赠送 100 积分，连续签到每满 7 天额外赠送 50 积分。1 积分约合 4 万 token 的展示估值，实际消耗以模型用量结算为准。",
     signOut: "退出登录",
     signOutTitle: "确认退出华为账号",
     signOutBody: "退出后，华为账号积分模型将不可用",
@@ -1177,6 +1177,10 @@ export const ZH = {
 
   settings: {
     close: "关闭设置",
+    /** The "!" beside a row's label. Its name says what pressing it does: the
+     *  glyph alone reads as punctuation, and "研究模板 !" tells a screen-reade
+     *  user nothing about what the button is for. */
+    hintAffordance: (title: string) => `显示“${title}”的说明`,
     /** 设置 › 通用: preferences that belong to this browser rather than to the
      *  service. */
     general: {
@@ -2686,7 +2690,12 @@ export const ZH = {
       unavailable: "源码不可用（可能已被清理）。",
       unchanged: "与父代相同。",
       noParent: "这是起点，没有父代。",
-      error: "失败原因",
+      evaluatedFailure: "评估失败",
+      violated: "触发否决项",
+      cancelled: "未评估（被停止）",
+      notEvaluatedShort: "未评估",
+      cancelledDetail: "搜索停止时这个候选还没有参与评估，因此没有分数。",
+      raw: "原始信息",
       hidden: (count: number) => `已折叠 ${count} 行未改动内容`,
     },
 
@@ -2720,12 +2729,22 @@ export const ZH = {
       ended: "已结束",
       budget_exhausted: "已结束（预算用尽）",
     },
-    phase: {
-      preflight_research: "准备研究",
-      building_tree: "构建假设树",
-      executing_leaf: "执行叶子",
-      aggregating_score: "汇总评分",
-      propagating_insight: "传播洞见",
+    /** 已排队结束：引擎正在丢弃在途模型调用，结算后的状态是“已结束”。 */
+    ending: "正在结束",
+    /** 已排队的停止动作、结算时限与轮次。 */
+    pending: {
+      pause: (intervalMs: number, round: number, total: number) =>
+        `正在暂停：在途模型调用将在 ${intervalMs} 毫秒内被放弃（已发出的请求仍可能计费）· 第 ${round}/${total} 轮。`,
+      end: (intervalMs: number, round: number, total: number) =>
+        `正在结束：在途模型调用将在 ${intervalMs} 毫秒内被放弃（已发出的请求仍可能计费）· 第 ${round}/${total} 轮。`,
+    },
+    role: {
+      ideate: "构思方向与改进",
+      select_directions: "选择研究方向",
+      design: "设计候选",
+      aggregate: "聚合评估",
+      propagate: "汇总研究发现",
+      complete: "已完成",
     },
     round: (round: number) => `第 ${round} 轮`,
     batch: (done: number, total: number) => `本轮 ${done}/${total}`,
@@ -2827,7 +2846,7 @@ export const ZH = {
     "semantic-error": "运行中遇到了意外问题，任务未能完成。建议重试；若持续出现，请展开技术详情排查原因。",
     "server-error": "模型服务返回服务器错误，运行已停止。建议稍后重试；若持续出现，请检查服务状态或更换模型。",
     "transport-error": "无法连接模型服务，运行已停止。建议检查网络、代理设置及模型服务地址后重试。",
-    unauthorized: "模型服务拒绝了当前凭据，运行已停止。建议在系统设置的模型注册表中检查 API Key 及访问权限后重试。",
+    unauthorized: "模型服务拒绝了当前凭据，运行已停止。建议在系统设置的模型注册表中检查 API Key 及访问权限后重试。如果使用的是华为账号积分模型，请先在账号页重新登录。",
     "invalid-tool-call": "模型生成的工具调用参数无法解析，该调用未执行，运行已停止。建议重试；若反复出现，可更换模型。",
     "model-credential-missing": "这个模型在设置里没有保存 API Key，运行无法开始。到 设置 › 模型 补上后重试。",
     unknown: "任务未能完成，运行已停止。建议重试；若再次失败，请展开技术详情排查原因。",
@@ -2873,6 +2892,7 @@ export const ZH = {
     deleteWarning: (title: string) => `删除「${title}」会连同它的工作区数据一起清掉，且无法恢复。`,
     archivedBanner: "这条会话已归档，处于只读状态。恢复后可以继续发消息与运行。",
     archivedComposer: "已归档的会话不能发消息，恢复后即可继续。",
+    draftNotSent: "这条消息没有发送：会话已切换，当前输入框里已有内容，未被覆盖。",
     archiveBlockedByRun: "会话正在运行，等它结束后再归档或恢复。",
     archiveTearsDownKernel: "归档会停掉它在运行的科研内核，尚未落盘的内存不会随之恢复。",
     /** A Project takes its Sessions with it, so the sentence has to say so —

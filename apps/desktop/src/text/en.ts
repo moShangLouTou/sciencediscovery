@@ -133,7 +133,7 @@ export const EN: Text = {
     waitRun: "Wait for the current task to reach a safe pause before deciding.", failed: "The decision could not be confirmed. Refresh its status before trying again.", refresh: "Refresh status",
   },
   researchPackage: {
-    continueUnavailable: "This imported record is not fully restored and cannot be continued. Restore the missing services and import again.", sourceUnavailable: "The conversation or its project no longer exists. Refresh the session list and try again.",
+    continueUnavailable: "This imported record is not fully restored and cannot be continued. Restore the missing services and import again.", continuationDowngraded: (count: number) => `Some immutable evidence is missing (${count} item${count === 1 ? "" : "s"}): this copy can still be continued, but results are not reproducible.`, sourceUnavailable: "The conversation or its project no longer exists. Refresh the session list and try again.",
     projectDestination: "Project", noProject: "No project", projectDestinationHint: "Added to Sessions by default. You may choose an existing project.",
     projectImport: (name: string) => `Import conversation into ${name}`, messageMenu: "Reply menu", packageContents: "Conversation, workspace files, artifacts and related research evidence.",
     title: "Research package", import: "Import conversation", export: "Export conversation", continue: "Continue chatting", branch: "Create branch chat", source: "Return to source",
@@ -144,7 +144,7 @@ export const EN: Text = {
     omissionsSummary: (count: number) => `Not included: ${count} workspace file${count === 1 ? "" : "s"}`, download: "Download", preparing: "Preparing the package in the background…", close: "Close", copyMissing: "The conversation or operation record for this copy no longer exists; waiting has stopped. Create a new continuation.", copyPollingFailed: "Unable to read copy progress; retries have stopped. Refresh or try again later.", legacyUnavailable: "The local service is temporarily unavailable, retrying…", exportPollingFailed: "Unable to read export progress; retries have stopped. Export again later.", exportMissing: "The export task no longer exists. Export again.",
     exportDownloadStartTimeout: "Timed out waiting for the evidence package download to start. Check your connection and try again.",
     exportDownloadStalled: "The evidence package download stalled. Check your connection and try again.",
-    necessary: "Necessary", recordsBytes: "Record data", retryPreview: "Recalculate size", previewRetrying: "Still calculating the size…", pendingLong: "The size preview is taking unusually long. Recalculate it, or cancel and try again later.", detailsRaw: "Technical details", taskMissing: "That export task no longer exists. Export again.", taskExpired: "The exported file has expired. Export again.", taskRestarted: "The export was still running when the service restarted. Export again.", taskRevisionChanged: "The conversation has changed. Recalculate the size preview, then export again.", complete: "Complete", exportTypes: "Export type", badgeConversation: "Conversation", badgeCurrentFiles: "Current files", badgeDependencies: "Dependencies", badgeFileVersions: "File versions", badgeHistory: "Existing history", selectAll: "Select all", filesWithCount: (count: number) => `Workspace files (${count})`, otherContent: "Also include", readOnlyTitle: "Read-only snapshot", readOnlyBadge: "Read only", contextFrom: "Context from", dropHint: "Drop or choose a research package", necessaryHint: "Keeps the conversation, the current files and the required dependencies", completeHint: "Includes every file, historical version and research record", graph: "Include the full scientific memory", estimate: "Estimated size", estimateDownload: "Estimated download", downloadNote: "The downloaded .sdresearch file is gzip-compressed: the estimate is the size of that download, and the uncompressed estimate is the archive it unpacks to.", estimateFailed: "Could not estimate the size", estimateUncompressed: "Uncompressed estimate", calculating: "Calculating scope and size…", sizeLimit: (size: string) => `Uncompressed limit: ${size}`, overLimit: (size: string, limit: string) => `This selection is ${size} uncompressed, over the ${limit} limit. Switch to the necessary export, or deselect the largest workspace files.`, overLimitNecessaryOnly: "The necessary export is already the smallest scope: only exporting anyway, or deselecting workspace files, can make it fit.", overLimitRisk: "Exporting anyway reads the whole scope and compresses it in memory: it can take a long time and may exhaust this machine's memory.", exportAnyway: "Export anyway", overLimitConfirmed: "Over-limit export confirmed. The package will exceed the documented limit.", packageTooLarge: "This research package is over the size limit this build accepts. If you exported it, export again with a smaller scope; if someone sent it to you, ask them for a smaller export.", evidenceOnly: "Packages support inspection and continuation. Import does not execute code or restore permission grants.", choose: "Select a .sdresearch package", objects: "content objects", importOmissions: (count: number) => `Not included: ${count} item${count === 1 ? "" : "s"}`, omissionText: {
+    necessary: "Necessary", recordsBytes: "Record data", retryPreview: "Recalculate size", previewRetrying: "Still calculating the size…", pendingLong: "The size preview is taking unusually long. Recalculate it, or cancel and try again later.", detailsRaw: "Technical details", taskMissing: "That export task no longer exists. Export again.", taskExpired: "The exported file has expired. Export again.", taskRestarted: "The export was still running when the service restarted. Export again.", taskRevisionChanged: "The conversation has changed. Recalculate the size preview, then export again.", complete: "Complete", exportTypes: "Export type", badgeConversation: "Conversation", badgeCurrentFiles: "Current files", badgeDependencies: "Dependencies", badgeFileVersions: "File versions", badgeHistory: "Existing history", selectAll: "Select all", filesWithCount: (count: number) => `Workspace files (${count})`, otherContent: "Also include", readOnlyTitle: "Read-only snapshot", readOnlyBadge: "Read only", contextFrom: "Context from", dropHint: "Drop or choose a research package", necessaryHint: "Keeps the conversation, the current files and the required dependencies", completeHint: "Includes every file, historical version and research record", graph: "Include the full scientific memory", estimate: "Estimated size", estimateDownload: "Estimated download", downloadNote: "The downloaded .sdresearch file is gzip-compressed: the estimate is the size of that download, and the uncompressed estimate is the archive it unpacks to.", estimateFailed: "Could not estimate the size", estimateUncompressed: "Uncompressed estimate", calculating: "Calculating scope and size…", sizeLimit: (size: string) => `Uncompressed limit: ${size}`, overLimit: (size: string, limit: string) => `This selection is ${size} uncompressed, over the ${limit} limit. Switch to the necessary export, or deselect the largest workspace files.`, overLimitNecessaryOnly: "The necessary export is already the smallest scope: only exporting anyway, or deselecting workspace files, can make it fit.", overLimitRisk: "Exporting anyway reads the whole scope and compresses it in memory: it can take a long time and may exhaust this machine's memory.", exportAnyway: "Export anyway", overLimitConfirmed: "Over-limit export confirmed. The package will exceed the documented limit.", packageTooLarge: "This research package is over the size limit this build accepts. If you exported it, export again with a smaller scope; if someone sent it to you, ask them for a smaller export.", packageMetadataTooLarge: "The record data is over the 64 MiB limit this build can read. If you exported it, including the full trajectory is what most often pushes it over: uncheck it and export again, or use the necessary export. If someone sent it to you, ask them for a smaller export.", evidenceOnly: "Packages support inspection and continuation. Import does not execute code or restore permission grants.", choose: "Select a .sdresearch package", objects: "content objects", importOmissions: (count: number) => `Not included: ${count} item${count === 1 ? "" : "s"}`, omissionText: {
           family: { artifact: "Artifact", cas: "Package object", evolve: "Evolution search", review: "Review record", run: "Run", trajectory: "Trajectory entry", version: "File version", workspace: "Workspace file" },
           hint: { artifact: "A version of this artifact was not carried in the package.", cas: "The package references object content that is missing.", evolve: "The evolution search's candidate trees, scores or budgets were not carried.", review: "A review record could not be written or read while packaging.", run: "The record of this run is incomplete.", trajectory: "A trajectory entry of this session could not be read.", version: "The original content of a file version is missing.", workspace: "A workspace file's content could not be read or is missing.", unparsed: "The package manifest carries this entry, but it is not readable text." },
           unrepresentable: "unrepresentable value",
@@ -311,7 +311,7 @@ export const EN: Text = {
     saved: "Display name saved",
     saveFailed: "Could not save. Try again.",
     rulesTitle: "Credit rules",
-    rulesBody: "The first sign-in grants 500 credits; each day's first sign-in grants 100; every 7 accumulated check-ins adds 50. The token estimate is illustrative; actual usage is settled from model usage.",
+    rulesBody: "The first sign-in grants 500 credits; each day's first sign-in grants 100; every 7 consecutive check-ins adds 50. The token estimate is illustrative; actual usage is settled from model usage.",
     signOut: "Sign out",
     signOutTitle: "Confirm signing out of your HUAWEI account",
     signOutBody: "The HUAWEI credit model becomes unavailable after signing out.",
@@ -1146,6 +1146,8 @@ export const EN: Text = {
 
   settings: {
     close: "Close settings",
+    /** See the zh dictionary: the mark's accessible name names the action. */
+    hintAffordance: (title: string) => `Show the explanation for “${title}”`,
     general: {
       language: {
         heading: "Language",
@@ -2634,7 +2636,12 @@ export const EN: Text = {
       unavailable: "Source unavailable (it may have been pruned).",
       unchanged: "Identical to the parent.",
       noParent: "This is the baseline; it has no parent.",
-      error: "Failure",
+      evaluatedFailure: "Evaluation failed",
+      violated: "Constraint violated",
+      cancelled: "Not evaluated (search stopped)",
+      notEvaluatedShort: "Not evaluated",
+      cancelledDetail: "The search stopped before this candidate was evaluated, so it has no score.",
+      raw: "Raw message",
       hidden: (count: number) => `${count} unchanged lines folded`,
     },
 
@@ -2668,12 +2675,23 @@ export const EN: Text = {
       ended: "Ended",
       budget_exhausted: "Ended (budget used up)",
     },
-    phase: {
-      preflight_research: "Preparing",
-      building_tree: "Building the tree",
-      executing_leaf: "Executing a leaf",
-      aggregating_score: "Aggregating scores",
-      propagating_insight: "Propagating insight",
+    /** A queued end: the engine is abandoning the in-flight model call; the
+     *  settled status is 已结束. */
+    ending: "Ending",
+    /** The queued stop and the bound it settles within, including the round. */
+    pending: {
+      pause: (intervalMs: number, round: number, total: number) =>
+        `Pausing now: the in-flight model call is abandoned within ${intervalMs} ms (its request may still be billed) · round ${round}/${total}.`,
+      end: (intervalMs: number, round: number, total: number) =>
+        `Ending now: the in-flight model call is abandoned within ${intervalMs} ms (its request may still be billed) · round ${round}/${total}.`,
+    },
+    role: {
+      ideate: "Ideating directions and improvements",
+      select_directions: "Selecting research directions",
+      design: "Designing candidates",
+      aggregate: "Aggregating assessments",
+      propagate: "Summarizing findings",
+      complete: "Completed",
     },
     round: (round: number) => `Round ${round}`,
     batch: (done: number, total: number) => `${done}/${total} this round`,
@@ -2775,7 +2793,7 @@ export const EN: Text = {
     "semantic-error": "An unexpected issue prevented the task from completing. Retry; if this persists, open the technical details to investigate.",
     "server-error": "The model service returned a server error and the run has stopped. Retry later; if this persists, check the service status or switch models.",
     "transport-error": "The model service could not be reached and the run has stopped. Check your network, proxy settings and model service URL, then retry.",
-    unauthorized: "The model service rejected the credentials and the run has stopped. Check the API key and access permissions in System settings' model registry, then retry.",
+    unauthorized: "The model service rejected the credentials and the run has stopped. Check the API key and access permissions in System settings' model registry, then retry. If you use the HUAWEI ID credits model, sign in again from the account page first.",
     "invalid-tool-call": "The model's tool call arguments could not be parsed. That call was not executed and the run has stopped. Retry; if this persists, switch models.",
     "model-credential-missing": "This model has no saved API key, so the run cannot start. Add one in Settings › Models and try again.",
     unknown: "The task stopped before it could finish. Retry; if it fails again, open the technical details to investigate.",
@@ -2818,6 +2836,7 @@ export const EN: Text = {
       `Deleting "${title}" also removes its workspace data, and cannot be undone.`,
     archivedBanner: "This session is archived and read-only. Restore it to send messages and run again.",
     archivedComposer: "An archived session cannot send messages. Restore it to continue.",
+    draftNotSent: "The message was not sent: the conversation changed, and the text already in the composer was left untouched.",
     archiveBlockedByRun: "This session is running. Wait for it to finish before archiving or restoring.",
     archiveTearsDownKernel: "Archiving stops the scientific kernels it is running, and memory not yet on disk does not come back with it.",
     deleteProjectWarning: (name: string) =>

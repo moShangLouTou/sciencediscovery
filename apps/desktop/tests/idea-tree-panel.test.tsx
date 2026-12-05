@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
@@ -19,7 +20,7 @@ function view(
 ) {
   return {
     research: {
-      id: "research-1", objective, status, phase: "building_tree", round: 1,
+      id: "research-1", objective, status, phase: "ideate", round: 1,
       batch: [], batchCompleted: 0, tokens: 0, usageKnown: false, reason: null, modelId: "m",
       currentNodeId: null,
       settings: { maxRounds: 3, candidatesPerRound: 2, maxSearchRounds: 2, maxNodes: 20, maxDepth: 3, maxActiveDirections: 2, pruneThreshold: 0.2, maxTokens: null },
@@ -62,9 +63,36 @@ test("the panel renders the persisted research it was opened on", async () => {
   await act(async () => { await flush(); });
   const text = JSON.stringify(panel.toJSON());
   assert.match(text, /提升膜通量/);
-  assert.match(text, /构建假设树/);
+  assert.match(text, /构思方向与改进/);
   assert.match(text, /token 用量未上报/);
   panel.unmount();
+});
+
+test("the progress line localizes every engine phase and assessor id, never the raw token", async () => {
+  const template = {
+    id: "scientific-hypothesis-general/v1",
+    label: "通用科研假设探索",
+    assessors: [{ id: "scientificValidity", label: "科学合理性" }],
+  };
+  const cases: Array<[string, string]> = [
+    ["ideate", "构思方向与改进"],
+    ["select_directions", "选择研究方向"],
+    ["design", "设计候选"],
+    ["aggregate", "聚合评估"],
+    ["propagate", "汇总研究发现"],
+    ["complete", "已完成"],
+    ["scientificValidity", "科学合理性"],
+  ];
+  for (const [phase, label] of cases) {
+    const api = fakeClient({ researchPatch: { phase, template } });
+    let panel!: ReactTestRenderer;
+    await act(async () => { panel = create(React.createElement(IdeaResearchPanel, { client: api, sessionId: "s1", researchId: "research-1" })); });
+    await act(async () => { await flush(); });
+    const text = JSON.stringify(panel.toJSON());
+    assert.ok(text.includes(label), `${phase} is localized in the progress line`);
+    assert.equal(text.includes(phase), false, `${phase} is not printed raw`);
+    panel.unmount();
+  }
 });
 
 test("the panel header shows the whole objective the transcript card shortened", async () => {
@@ -414,4 +442,45 @@ test("重试 after a refused control clears the error bar on a successful read",
   assert.equal(JSON.stringify(panel.toJSON()).includes("the engine refused to pause"), false);
   assert.ok(api.calls.filter((call) => call.operation === "get").length > before, "重试 reads the research again");
   panel.unmount();
+});
+
+test("the panel explains a queued stop with its bound and the round", async () => {
+  // #1625: a queued end behind a pause used to leave the panel on "Pausing" with
+  // no statement of what it is waiting for or for how long.
+  const api = fakeClient({ status: "pausing", researchPatch: { pendingStop: "end", stopPollMs: 250 } });
+  let panel!: ReactTestRenderer;
+  await act(async () => { panel = create(React.createElement(IdeaResearchPanel, { client: api, sessionId: "s1", researchId: "research-1" })); });
+  await act(async () => { await flush(); });
+  const text = JSON.stringify(panel.toJSON());
+  assert.ok(text.includes(t.ending), "the queued end is named");
+  assert.ok(text.includes(t.pending.end(250, 1, 3)), "the bound and the round are stated");
+  assert.equal(text.includes(t.pending.pause(250, 1, 3)), false, "the queued end is not reported as a pause");
+  panel.unmount();
+});
+
+/** One selector's declarations, top-level rules only (at-rule bodies skipped). */
+function ruleBody(selector: string): string {
+  const sheet = readFileSync(new URL("../src/styles/idea-tree.css", import.meta.url), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
+  const bodies: string[] = [];
+  for (const match of sheet.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (match[1].split(",").map((part) => part.trim()).includes(selector)) bodies.push(match[2]);
+  }
+  return bodies.join("\n");
+}
+
+test("a long objective scrolls the panel instead of collapsing the drawing", () => {
+  // The panel is a column of the shell. It used to refuse to scroll while its
+  // flex body was allowed to shrink to nothing, so a long objective pushed the
+  // drawing and the actions out of reach.
+  const panel = ruleBody(".idea-panel");
+  assert.match(panel, /display:\s*flex/u, "the panel is still a column");
+  assert.match(panel, /flex-direction:\s*column/u, "the panel is still a column");
+  assert.match(panel, /overflow-y:\s*(auto|scroll)/u, "the panel scrolls as a whole");
+  assert.doesNotMatch(panel, /overflow:\s*hidden/u, "a hidden panel is what lost the drawing");
+
+  const body = ruleBody(".idea-panel-body");
+  const floor = /min-height:\s*([0-9.]+)px/u.exec(body);
+  assert.ok(floor, "the drawing's column declares a floor");
+  assert.ok(Number(floor![1]) >= 200, `the floor is at least 200px, saw ${floor![1]}px`);
 });

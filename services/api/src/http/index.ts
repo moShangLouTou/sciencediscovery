@@ -29,7 +29,7 @@ import { filterEnabledMcpSources } from "@sciencediscovery/mcp-sources";
 import { explicitConnectorEnableTarget } from "../configuration/explicit-connector.js";
 import { handlePluginRequest } from "../plugins/http.js";
 import { researchPackagePlugin } from "@sciencediscovery/research-package/plugin";
-import { RESEARCH_PACKAGE_MAX_BYTES, RESEARCH_PACKAGE_MAX_MAX_BYTES, RESEARCH_PACKAGE_TOO_LARGE_CODE, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, createResearchPackageAsync, RESEARCH_PACKAGE_UNPACK_BUDGET_CODE, importResearchPackageStreamed, researchPackageUploadBytes, writeResearchPackage, type ImportedResearchPackage } from "@sciencediscovery/research-package";
+import { RESEARCH_PACKAGE_MAX_BYTES, RESEARCH_PACKAGE_MAX_MAX_BYTES, RESEARCH_PACKAGE_MAX_METADATA_BYTES, RESEARCH_PACKAGE_METADATA_TOO_LARGE_CODE, RESEARCH_PACKAGE_TOO_LARGE_CODE, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, createResearchPackageAsync, RESEARCH_PACKAGE_UNPACK_BUDGET_CODE, importResearchPackageStreamed, researchPackageMetadataTooLargeMessage, researchPackageUploadBytes, writeResearchPackage, type ImportedResearchPackage } from "@sciencediscovery/research-package";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -136,14 +136,16 @@ import {
   type CreateProviderModelRequest,
   type ModelFactOverrides,
   type ModelProvider,
+  type ModelProfile,
   type ProviderModelEntry,
   type ProviderModelList,
   type ProviderModelPreview,
   type RemoteModelFacts,
+  type TestModelConnectionRequest,
   type UpdateModelProviderRequest,
 } from "@sciencediscovery/schema";
 import { createMainAgentProfile, createSubagentProfile, resolveSubagentConfig } from "@sciencediscovery/orchestration";
-import { findWindowsReservedDeviceSegment, resolveWorkspaceFile } from "@sciencediscovery/workspace";
+import { findWindowsReservedDeviceSegment, normalizeWorkspaceRelativePath, resolveWorkspaceFile } from "@sciencediscovery/workspace";
 import { handleEvolveCompletion } from "../evolution/llm-proxy.js";
 import { handleEvolveRunner } from "../evolution/runner-proxy.js";
 import {
@@ -305,7 +307,10 @@ import {
 } from "@sciencediscovery/specialist";
 import { SkillLibraryCatalog, SkillLibraryCatalogError } from "../skill-library-catalog.js";
 import { ModelCatalogStore } from "../model-catalog.js";
+import { SkillHubClient } from "../skill-marketplace/hub-client.js";
+import { SkillMarketplace, SkillMarketplaceError, skillMarketplaceErrorStatus } from "../skill-marketplace/service.js";
 import { handleSkillLibraryRequest, skillLibraryErrorStatus } from "./skill-libraries.js";
+import { handleSkillMarketplaceRequest } from "./skill-marketplace.js";
 import {
   createEvidenceReferenceTracer,
   isReviewerReportCandidate,
@@ -390,7 +395,7 @@ import {
 import { syncScientificEnvironmentCatalog } from "../scientific-environment-catalog.js";
 import { NotificationDispatcher } from "../notification-dispatch.js";
 import { manageRunnerEnvironment, runnerWorkspaceBindings, runnerTarget } from "../runner-management.js";
-import { ModelConnectivityTestCoordinator, modelConnectivityTimeoutMs, testModelConnectivity } from "../model-connectivity.js";
+import { ModelConnectivityTestCoordinator, draftModelVariant, modelConnectivityTimeoutMs, testModelConnectivity } from "../model-connectivity.js";
 import { modelDestination } from "../configuration/model-destination.js";
 import { configurationConnectorReadinessReason } from "../configuration/connector-directory.js";
 import { configurationFramework } from "../configuration/framework.js";
@@ -697,6 +702,20 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   /** How much room a package operation has. The test seam lets a case report a
    *  short volume without filling one; production measures `dataDir`'s. */
   const skillLibraryCatalog = new SkillLibraryCatalog(config.dataDir);
+  /** The Skill marketplace reads the hub and keeps the last good catalog under
+   *  the data directory. Its proxy policy is read per request, like every other
+   *  outbound caller's, so a setting changed in between applies to the next one. */
+  const skillHubBaseUrl = config.skillHubBaseUrl ?? "";
+  const skillMarketplace = new SkillMarketplace({
+    baseUrl: skillHubBaseUrl,
+    cachePath: resolve(config.dataDir, "skill-marketplace", "catalog.json"),
+    client: new SkillHubClient({ baseUrl: skillHubBaseUrl, resolveProxy: () => store.resolveProxy() }),
+    installedSkills: () => skillCatalog.list(),
+    installPackage: async (bytes, options) => {
+      const { detail, status } = await skillCatalog.installPackage(bytes, options);
+      return { skill: detail, status };
+    },
+  });
   const modelConnectivityTests = new ModelConnectivityTestCoordinator();
   /** Availability plus the isolation a run would actually get.
    *
@@ -1612,6 +1631,13 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
               body.filePaths ? new Set(body.filePaths as string[]) : undefined,
               body.level === "complete" && body.includeFullTrajectory === true,
               body.level === "complete" && body.includeFullMemoryGraph === true);
+            // Refused before a byte is written: `records.json` over the importer's
+            // metadata bound makes a package this build cannot reopen, and no cap
+            // acknowledgement can make it readable (#1539).
+            if ((sized.recordsBytes ?? 0) > RESEARCH_PACKAGE_MAX_METADATA_BYTES)
+              return sendError(response, 413, researchPackageMetadataTooLargeMessage(sized.recordsBytes ?? 0,
+                body.level === "complete" && body.includeFullTrajectory === true),
+                RESEARCH_PACKAGE_METADATA_TOO_LARGE_CODE);
             if ((sized.archiveBytes ?? 0) > sizeCap)
               return sendError(response, 413, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, "RESEARCH_PACKAGE_TOO_LARGE");
             try {
@@ -1726,6 +1752,13 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           try {
             sized = await previewResearchPackage(projectId, sessionId, level, selectedFiles,
               includeFullTrajectory, includeFullMemoryGraph);
+            // Refused before a byte is written: `records.json` over the importer's
+            // metadata bound makes a package this build cannot reopen, and no cap
+            // acknowledgement can make it readable (#1539).
+            if ((sized.recordsBytes ?? 0) > RESEARCH_PACKAGE_MAX_METADATA_BYTES)
+              return sendError(response, 413, researchPackageMetadataTooLargeMessage(sized.recordsBytes ?? 0,
+                level === "complete" && includeFullTrajectory),
+                RESEARCH_PACKAGE_METADATA_TOO_LARGE_CODE);
             if ((sized.archiveBytes ?? 0) > sizeCap)
               return sendError(response, 413, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, "RESEARCH_PACKAGE_TOO_LARGE");
             // The archive streams straight into the response: with the 5 GiB default the old
@@ -2738,6 +2771,14 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       if (url.pathname.startsWith("/api/skill-libraries") || url.pathname.startsWith("/api/skill-library-proposals")) {
         if (await handleSkillLibraryRequest({ catalog: skillLibraryCatalog, request, response, url })) return;
       }
+      if (url.pathname.startsWith("/api/skill-marketplace/")) {
+        if (await handleSkillMarketplaceRequest({
+          marketplace: skillMarketplace, request, response, url,
+          // The same step every other import takes: a Skill the catalog did not
+          // hold a moment ago becomes one a Project can select.
+          onInstalled: () => store.setAvailableSkillIds(skillCatalog.ids()),
+        })) return;
+      }
       if (request.method === "GET" && url.pathname === "/api/skill-review-drafts") {
         sendJson(response, 200, skillCatalog.listReviewDrafts());
         return;
@@ -2915,9 +2956,23 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         }
       }
       if (request.method === "POST" && url.pathname === "/api/skills/import-git/inspect") {
-        sendJson(response, 200, await skillCatalog.inspectGitRepository(
-          await readJson<InspectGitSkillRepositoryRequest>(request),
-        ));
+        // The dialog's 取消 closes this request; the clone and the fetches
+        // behind it stop with it rather than running to completion for a
+        // reader who is no longer there.
+        const stop = new AbortController();
+        response.once("close", () => {
+          if (!response.writableEnded) stop.abort();
+        });
+        try {
+          sendJson(response, 200, await skillCatalog.inspectGitRepository(
+            await readJson<InspectGitSkillRepositoryRequest>(request),
+            { signal: stop.signal },
+          ));
+        } catch (error) {
+          // Nobody is waiting for an answer to a request they closed.
+          if ((error as { name?: unknown } | undefined)?.name === "AbortError") return;
+          throw error;
+        }
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/skills/import-git/review") {
@@ -3279,6 +3334,72 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       if (request.method === "POST" && url.pathname === "/api/providers") {
         const body = await readJson<CreateModelProviderRequest>(request);
         sendJson(response, 201, await store.createProvider(body));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/providers/test-connection") {
+        // 测试连接 in the add-model form and the first-run wizard probes the
+        // values typed there. Build the candidate profile in memory and ask the
+        // endpoint directly: unlike `POST /api/models/:id/test` this route has
+        // no saved profile and never creates one, so closing the dialog (取消,
+        // X, Escape, 返回上一步) cannot leave a provider or a model behind or
+        // rotate the key of a provider the reader never saved.
+        const body = await readJson<TestModelConnectionRequest>(request);
+        if (body.consent !== true) return sendError(response, 400, "Explicit consent is required: model checks may consume paid tokens");
+        // This is public API surface, so a malformed body is the caller's error,
+        // not an unclassified runtime fault. Check every field the route (or the
+        // validator and token normalizer it calls) reads before using it: a
+        // non-string `name` used to reach `cleanLabel(...).trim()` and a
+        // non-string `model` used to reach `body.model.trim()`, both answering
+        // 500 for input that the save path rejects as a client error.
+        const stringFields = ["apiProtocol", "apiToken", "apiVariant", "baseUrl", "modelDiscovery", "name", "presetId", "proxyPolicy"] as const;
+        if (stringFields.some((field) => body[field] !== undefined && typeof body[field] !== "string")
+          || (body.tokenOptional !== undefined && typeof body.tokenOptional !== "boolean")) {
+          throw new ApiStatusError(400, "The draft connection fields are malformed");
+        }
+        if (typeof body.model !== "string") throw new ApiStatusError(400, "The model ID must be a string");
+        const model = body.model.trim();
+        if (model === "") return sendError(response, 400, "Enter a model ID before testing the connection");
+        // The same bound the save path enforces (`materializeProviderModel`): a
+        // draft the reader could never save must not be probed.
+        if (model.length > 512) throw new ApiStatusError(400, "The model ID is too long");
+        let candidate: ReturnType<typeof validateLiveProvider>;
+        let apiToken: ReturnType<typeof normalizeApiToken>;
+        try {
+          candidate = validateLiveProvider(body);
+          apiToken = normalizeApiToken(body.apiToken);
+        } catch (error) {
+          // Everything `validateLiveProvider` rejects here is a caller field
+          // (unknown preset, invalid URL or protocol, unknown discovery), as is
+          // an empty or over-long token. Keep that a 400 with its reason.
+          throw new ApiStatusError(400, error instanceof Error ? error.message : "The draft connection is invalid");
+        }
+        const proxyPolicy = body.proxyPolicy ?? "inherit";
+        // A saved profile takes its wire variant from the model catalog when
+        // that catalog declares one for this model (`materializeProviderModel`),
+        // not from the provider/preset. Resolve the probe the same way, or a
+        // passing probe could describe a different request than the profile the
+        // 保存 shortcut then trusts it to verify.
+        const apiVariant = draftModelVariant(candidate.apiProtocol, candidate.apiVariant, model, candidate.presetId);
+        const profile: ModelProfile = {
+          apiProtocol: candidate.apiProtocol,
+          apiVariant,
+          baseUrl: candidate.baseUrl,
+          createdAt: "",
+          hasApiToken: apiToken !== undefined,
+          id: "draft-model-connection",
+          model,
+          name: candidate.name,
+          proxyPolicy,
+          updatedAt: "",
+          vision: false,
+        };
+        sendJson(response, 200, await testModelConnectivity({
+          ...(apiToken ? { apiToken } : {}),
+          allowMissingToken: body.tokenOptional === true,
+          profile,
+          resolveProxy: () => resolveProxyForUrl(store.resolveProxy(proxyPolicy), candidate.baseUrl),
+          timeoutMs: modelConnectivityTimeoutMs(),
+        }));
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/providers/preview-models") {
@@ -4215,6 +4336,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         };
         const parts = await readMultipartUploads(request, uploadLimits.maxRequestBytes);
         const result: WorkspaceUploadResult = await withWorkspaceMutation(new VersionStore(store.dataDir), store.workspacePath(sessionId), () => uploadWorkspaceParts({
+          assertArtifactPath: (path) => store.assertArtifactNameAvailable(sessionId, path),
           conflict,
           limits: uploadLimits,
           listFiles: () => listWorkspaceFiles(store, sessionId),
@@ -5106,6 +5228,9 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         }
         if (Buffer.byteLength(body.content ?? "") > 1_000_000) return sendError(response, 413, "File exceeds 1 MB");
         await withWorkspaceMutation(new VersionStore(store.dataDir), workspaceRoot, async () => {
+          // This route writes the target directly (no upload allocation step),
+          // so refuse a case-only Artifact name before the write as well.
+          store.assertArtifactNameAvailable(filesMatch[1]!, normalizeWorkspaceRelativePath(workspaceRoot, body.path ?? ""));
           await mkdir(dirname(target), { recursive: true });
           await writeFile(target, body.content ?? "", "utf8");
           await provenanceRecorder.registerWorkspaceArtifact({
@@ -5225,6 +5350,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       const code = (error as NodeJS.ErrnoException).code;
       const message = error instanceof Error ? error.message : "Request failed";
       const skillLibraryStatus = skillLibraryErrorStatus(error);
+      const skillMarketplaceFailure = error instanceof SkillMarketplaceError ? error : undefined;
       // A `.sdresearch` upload the parser refused is the caller's file: the
       // status and the sentence the dialog shows follow that file, not the
       // generic 500 an unclassified fault gets (#1540).
@@ -5272,12 +5398,24 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       else if (code === RESEARCH_PACKAGE_TOO_LARGE_CODE || message === RESEARCH_PACKAGE_TOO_LARGE_MESSAGE)
         sendError(response, 413, RESEARCH_PACKAGE_TOO_LARGE_MESSAGE, RESEARCH_PACKAGE_TOO_LARGE_CODE);
+      else if (code === RESEARCH_PACKAGE_METADATA_TOO_LARGE_CODE)
+        // The message already names the bound and both ways under it, so it is
+        // passed through rather than replaced with a generic sentence.
+        sendError(response, 413, message, RESEARCH_PACKAGE_METADATA_TOO_LARGE_CODE);
       else if (packageRefusal !== undefined)
         sendError(response, packageRefusal.status, packageRefusal.message, packageRefusal.code);
       else if (code === "CONFLICT") sendError(response, 409, message);
       else if (code === "UNSUPPORTED_MEDIA_TYPE") sendError(response, 415, message);
       else if (code === "SKILL_NOT_FOUND") sendError(response, 404, message);
+      // The marketplace's own refusals carry their status and their code: the
+      // client shows a different remedy for each one.
+      else if (skillMarketplaceFailure) sendError(response, skillMarketplaceErrorStatus(skillMarketplaceFailure)!, message, skillMarketplaceFailure.code);
       else if (code === "SKILL_CONFLICT" || code === "SKILL_READ_ONLY") sendError(response, 409, message);
+      // A package that is not the hub release it claims means the hub changed
+      // what it serves under the same listing. The reader's remedy is to
+      // refresh and look again, which is the conflict answer; the code lets a
+      // client offer that remedy rather than reading the prose.
+      else if (code === "SKILL_HUB_CONTENT_CHANGED") sendError(response, 409, message, "SKILL_HUB_CONTENT_CHANGED");
       // A package the caller handed over is wrong, whatever wording the
       // validator chose: the code is the stable signal, not its prose.
       else if (code === "SKILL_VALIDATION") sendError(response, 400, message);

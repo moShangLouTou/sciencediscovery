@@ -169,6 +169,11 @@ export function taskErrorMessage(error?: string): string | undefined {
   const t = TEXT.researchPackage;
   const trimmed = error.trim();
   if (/exceeds the archive size limit/i.test(error)) return t.packageTooLarge;
+  // The two sentences that reach here: the upload refusal from `inspect`/`import`
+  // ("This file is not a valid research package: one of its metadata entries is over
+  // the size limit.") and the export task's writer refusal ("A research package
+  // cannot carry records.json larger than 64 MiB ...").
+  if (/one of its metadata entries is over the size limit|cannot carry records\.json larger than/i.test(error)) return t.packageMetadataTooLarge;
   if (/^(Export task not found|Completed export not found)$/i.test(trimmed)) return t.taskMissing;
   if (/导出文件已过期|export (file )?(has )?expired/i.test(error)) return t.taskExpired;
   if (/服务重启时导出尚未完成/i.test(error)) return t.taskRestarted;
@@ -558,7 +563,11 @@ export function ResearchPackage({ client, request, projects, detail: activeDetai
       const message = reason instanceof Error ? reason.message : String(reason);
       const tooLarge = code === "RESEARCH_PACKAGE_TOO_LARGE" || code === "PAYLOAD_TOO_LARGE"
         || message === "Research package exceeds the archive size limit";
-      setError(tooLarge ? t.packageTooLarge : message);
+      // The code is the branch key for both reachable paths; the sentence test
+      // only covers a caller that lost the code on the way.
+      const metadataTooLarge = code === "RESEARCH_PACKAGE_METADATA_TOO_LARGE"
+        || /one of its metadata entries is over the size limit|cannot carry records\.json larger than/i.test(message);
+      setError(metadataTooLarge ? t.packageMetadataTooLarge : tooLarge ? t.packageTooLarge : message);
     }
     finally { busyRef.current = false; setBusy(false); }
   }
@@ -658,8 +667,14 @@ export function ResearchPackage({ client, request, projects, detail: activeDetai
   const importOmissions = inspection
     ? omissionRows(inspection.manifest.omissions, t.omissionText)
     : [];
+  // A copy whose package declared an immutable payload it did not carry may still
+  // be continued, so `canContinue` stays true — but the panel must not read as a
+  // clean import: it names what is missing instead (#1532).
+  const missingEvidence = activeDetail?.researchSnapshot?.continuationDowngraded === true
+    ? omissionRows(activeDetail.researchSnapshot.missingImmutableEvidence ?? [], t.omissionText)
+    : [];
   return <>
-    {readOnly ? <div className="research-package-resume"><div><strong>{t.readOnlyTitle}</strong><p className="research-package-notice">{canContinue ? t.readOnly : t.continueUnavailable}</p></div><button className="primary-button" disabled={!canContinue || busy || copy?.state === "copying"} onClick={() => void copyResearch()} type="button">{t.continue}</button></div> : null}
+    {readOnly ? <div className="research-package-resume"><div><strong>{t.readOnlyTitle}</strong><p className="research-package-notice">{canContinue ? t.readOnly : t.continueUnavailable}</p>{missingEvidence.length ? <div className="research-package-degraded" role="status"><p className="research-package-notice">{t.continuationDowngraded(missingEvidence.length)}</p><ul aria-label={t.continuationDowngraded(missingEvidence.length)} className="research-package-degraded-list" tabIndex={0}>{missingEvidence.map((row) => <li key={row.key} title={row.hint}>{row.label}</li>)}</ul></div> : null}</div><button className="primary-button" disabled={!canContinue || busy || copy?.state === "copying"} onClick={() => void copyResearch()} type="button">{t.continue}</button></div> : null}
     {branch ? <div className="research-package-source">{t.contextFrom} <button aria-label={t.source} onClick={() => onOpen(branch.sourceSessionId)} type="button">{sourceTitle ?? t.source}</button></div> : null}
     {copyStatusLine(copy, t) !== undefined ? <div className="research-package-status" role="status">{copyStatusLine(copy, t)}</div> : null}
     {activeExports.length > 0 || flashQueue.length ? <div className="research-toast-stack">

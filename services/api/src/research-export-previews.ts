@@ -21,6 +21,10 @@ export type ResearchExportPreview = {
    * (#1347). Additive, so an older client keeps showing what it always did.
    */
   downloadBytes?: number;
+  /** The serialized `records.json` this selection would write. The importer reads
+   *  that entry whole under its own bound, so an export over it is refused before
+   *  anything is written (#1539). */
+  recordsBytes?: number;
 };
 export type DefaultExportPreviews = {
   revision: string;
@@ -95,6 +99,9 @@ class PreviewRevisionScope {
 
 /** Scope key the package builder sets when its reconcile actually wrote evidence. */
 export const PREVIEW_EVIDENCE_MUTATED = "previewEvidenceMutated";
+
+/** Scope key set when an Idea Tree research read failed during the build. */
+export const PREVIEW_RESEARCH_UNREADABLE = "previewResearchUnreadable";
 
 const serviceClosed = () => new ApiStatusError(503, "Export preview service is closed", "EXPORT_PREVIEW_SERVICE_CLOSED");
 
@@ -252,6 +259,7 @@ export class ResearchExportPreviews {
           return ready;
         }
         requestScope.delete(PREVIEW_EVIDENCE_MUTATED);
+        requestScope.delete(PREVIEW_RESEARCH_UNREADABLE);
         const result = await this.calculate(options, current, signal, requestScope);
         signal.throwIfAborted();
         await this.assertCanCalculate(options, deferWhileRunning, undefined, request);
@@ -270,6 +278,15 @@ export class ResearchExportPreviews {
           request.adopt(latest);
           await setImmediate();
           continue;
+        }
+        if (requestScope.get(PREVIEW_RESEARCH_UNREADABLE) === true) {
+          // The engine answered `revisions` but `list`/`get` failed, so this
+          // preview declares an omission it may not need. Returning it is honest
+          // for this request, but caching it under the unchanged revision would
+          // keep serving the false omission after a transient recovers.
+          if (this.entries.get(key) === work) this.entries.delete(key);
+          if (this.entries.get(currentKey) === work) this.entries.delete(currentKey);
+          return result;
         }
         // The snapshot and the result agree: no post-build walk is needed. An
         // external change during the build is picked up by the next poll, which

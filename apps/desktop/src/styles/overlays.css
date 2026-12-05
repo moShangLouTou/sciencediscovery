@@ -504,6 +504,90 @@
 }
 .settings-section .settings-row .row-title strong { color: var(--text-heading); font-size: 13px; font-weight: 650; }
 .settings-section .settings-row .row-title small { color: var(--muted); font-size: 11px; }
+/* The mark that replaced the always-visible explanation (#1638). It sits on the
+   label's baseline so the title still reads as one line, and it is a button —
+   hover and focus are the same affordance, not two different mechanisms. */
+.settings-row .row-hint {
+  display: inline-flex;
+  margin-left: 6px;
+  position: relative;
+  vertical-align: middle;
+}
+.settings-row .row-hint-affordance {
+  align-items: center;
+  background: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  color: var(--muted);
+  cursor: help;
+  display: inline-flex;
+  font-size: 10px;
+  font-weight: 700;
+  height: 15px;
+  justify-content: center;
+  line-height: 1;
+  padding: 0;
+  position: relative;
+  width: 15px;
+  /* Above the text's strip, which now covers the mark's own 15px: the mark
+     keeps its hover colour, its pointer cursor and its own clicks. */
+  z-index: 31;
+}
+.settings-row .row-hint-affordance:hover,
+.settings-row .row-hint-affordance:focus-visible {
+  border-color: var(--primary);
+  color: var(--text-heading);
+  outline: none;
+}
+/* Over the page instead of in the flow: opening it must not move the rows
+   below, which is exactly the jump the always-visible hint used to cost. */
+/* A mark near the bottom of a scrollable pane opened its text outside the
+   clipped area, so pressing it showed nothing. It flips up instead. */
+.settings-row .row-hint-text.is-above {
+  bottom: calc(100% + 6px);
+  top: auto;
+}
+/* The pointer has to be able to travel from the mark onto the open text - to
+   read it, select a URL out of it, copy it - so the mark, the 6px gap and the
+   text are one hover region. The strip hangs off the text, spans its width and
+   reaches back across the whole 15px mark on the mark's own side only: a strip
+   that merely met the button left an uncovered band beside the mark, where a
+   pointer leaving the round button diagonally was over neither, and one that
+   ran past the text's far side covered the row below it (#1646 review:
+   WCAG 2.2 SC 1.4.13 wants hover content hoverable).
+   It stops at the text's border - only the gap and the mark, never the
+   sentence's own box - because a strip over that box takes the press that
+   starts a drag-selection, and being able to select the sentence is the whole
+   reason the pointer is allowed to reach it (#1646 review F5). 23px is the
+   6px gap plus the 15px mark, reaching 1px past the mark's far edge. */
+.settings-row .row-hint-text::before {
+  content: "";
+  bottom: 100%;
+  height: 23px;
+  left: -2px;
+  position: absolute;
+  right: 0;
+}
+.settings-row .row-hint-text.is-above::before {
+  bottom: auto;
+  top: 100%;
+}
+.settings-row .row-hint-text {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  box-shadow: var(--shadow-3);
+  color: var(--text-secondary);
+  font-size: 11px;
+  left: 0;
+  line-height: 1.55;
+  max-width: min(360px, 60vw);
+  padding: 6px 8px;
+  position: absolute;
+  top: calc(100% + 6px);
+  width: max-content;
+  z-index: 30;
+}
 .settings-section .settings-row .row-control {
   display: flex;
   justify-content: flex-end;
