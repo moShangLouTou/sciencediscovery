@@ -50,6 +50,7 @@ import { resumeGitSkillImport } from "./app/git-skill-import-job.js";
 import type { GuideStep } from "./app/guide.js";
 import { isEmptyTranscript, landingKey } from "./app/landing.js";
 import { canExportSession } from "./app/session-export.js";
+import { type ChatTiming, startChatTiming } from "./app/chat-timing.js";
 import { sessionReadOnly, writableAction } from "./app/session-read-only.js";
 import { useIdeaResearches } from "./app/use-idea-researches.js";
 import { useJiuwenReadiness, jwReadyFromBridge, wizardIntroHandled } from "./app/shell-bridge.js";
@@ -1097,7 +1098,7 @@ export function App({ initialToken }: Props) {
     content: string,
     command: string | undefined,
     direction: EvolveDirectionInput | undefined,
-    send: () => Promise<unknown>,
+    send: (timing?: ChatTiming) => Promise<unknown>,
   ): boolean | Promise<boolean> => {
     const targetSessionId = state.sessionId;
     const surfaceKey = landingKey(state);
@@ -1107,6 +1108,10 @@ export function App({ initialToken }: Props) {
     const startedPromise = needsWait
       ? new Promise<boolean>((resolve) => { started = resolve; })
       : undefined;
+    // The press. Every surface's send reaches here in the task that handled
+    // the key or the click, so this is where a turn's clock starts — before
+    // the account refresh below, which can hold a credits send for a request.
+    const timing = startChatTiming();
     const run = sendWithFreshSession({
       session: accountSession,
       needsAccountSession: accountsConfigured() && selectedModelUsesCredits(),
@@ -1121,7 +1126,7 @@ export function App({ initialToken }: Props) {
       // owns the turn, so this resolves at the start, not at its end.
       onSendStarted: () => started?.(true),
       syncProvider: syncCreditsModel,
-      send,
+      send: () => send(timing),
     });
     if (!needsWait || startedPromise === undefined) {
       // A send that does not read the account token keeps the composer's
@@ -1166,7 +1171,7 @@ export function App({ initialToken }: Props) {
     if (command !== undefined && isIdeaTreeCommand(command)) {
       setSeededCommand(undefined);
       rememberAwaitingIdea();
-      return sendAfterRefresh(content, command, undefined, () => actions.send(composeIdeaMessage(command, content)));
+      return sendAfterRefresh(content, command, undefined, (timing) => actions.send(composeIdeaMessage(command, content), timing));
     }
     // The token came from the design dialog, which collected the goal, the
     // search and the no-sandbox consent before placing it. Sending it is a
@@ -1177,7 +1182,7 @@ export function App({ initialToken }: Props) {
       awaitingSince.current = Date.now();
       setAwaitingRun(true);
       const message = composeEvolveMessage(command, content);
-      return sendAfterRefresh(content, command, direction, () => actions.send(direction ? appendEvolveDirection(message, direction) : message));
+      return sendAfterRefresh(content, command, direction, (timing) => actions.send(direction ? appendEvolveDirection(message, direction) : message, timing));
     }
     const goal = evolveCommandGoal(content);
     if (goal !== undefined) {
@@ -1204,7 +1209,7 @@ export function App({ initialToken }: Props) {
     if (isIdeaTreeCommand(content)) {
       rememberAwaitingIdea();
     }
-    return sendAfterRefresh(content, undefined, undefined, () => actions.send(content));
+    return sendAfterRefresh(content, undefined, undefined, (timing) => actions.send(content, timing));
   };
 
   /** The current `sendMessage`, read at press time. Holding it in a ref is
