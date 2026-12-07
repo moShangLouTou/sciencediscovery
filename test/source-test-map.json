@@ -5264,6 +5264,18 @@
           "complexity": "C2"
         }
       ]
+    },
+    {
+      "source": "services/api/src/agent-run/first-turn-warmup.ts",
+      "risk": "P2",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/agent-run/first-turn-warmup.test.ts",
+          "layer": "ut",
+          "complexity": "C1"
+        }
+      ]
     }
   ]
 }
