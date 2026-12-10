@@ -18,8 +18,11 @@ import assert from "node:assert/strict";
 
 
 import {
+  ARTIFACT_DESCRIPTION_GUIDANCE,
   BASE_WORKSPACE_SYSTEM_PROMPT,
+  MAIN_AGENT_FILE_REFERENCE_GUIDANCE,
   WORKSPACE_SYSTEM_PROMPT,
+  WORKSPACE_SYSTEM_PROMPT_VERSION,
   buildSkillSystemSection,
   buildWorkspacePromptParts,
   buildWorkspaceSystemPrompt,
@@ -45,6 +48,36 @@ test("system prompt steers Python/R through run_shell, not retired run_python/ru
   assert.match(prompt, /There is no run_python or run_r tool/);
   assert.match(prompt, /exactly one of command or scriptPath/);
   assert.match(prompt, /Prefer run_shell/);
+});
+
+test("system prompt shows produced images by path and links produced files", () => {
+  const prompt = buildWorkspaceSystemPrompt([], true);
+  assert.match(prompt, /!\[description\]\(figures\/result\.png\)/);
+  assert.match(prompt, /\[results\.csv\]\(results\/results\.csv\)/);
+  assert.match(prompt, /fill description with one sentence/);
+  assert.match(prompt, /save it as an image file such as PNG/);
+  assert.match(prompt, /Declare the useful ones as artifacts/);
+  assert.ok(prompt.includes(MAIN_AGENT_FILE_REFERENCE_GUIDANCE));
+  assert.equal(WORKSPACE_SYSTEM_PROMPT_VERSION, "m8.9.3");
+});
+
+test("the file-reference guidance reaches the main agent, not a subagent", () => {
+  const main = buildWorkspaceSystemPrompt();
+  const subagent = buildWorkspaceSystemPrompt([], false, {
+    subagent: { instructions: "Complete the delegated task autonomously.", name: "general-purpose" },
+  });
+  const specialist = buildWorkspaceSystemPrompt([], false, {
+    specialist: { description: "Checks supplied data.", instructions: "Check the data.", name: "Data quality reviewer" },
+  });
+  assert.ok(main.includes(MAIN_AGENT_FILE_REFERENCE_GUIDANCE));
+  assert.ok(specialist.includes(MAIN_AGENT_FILE_REFERENCE_GUIDANCE));
+  assert.equal(subagent.includes(MAIN_AGENT_FILE_REFERENCE_GUIDANCE), false,
+    "a subagent's answer is read without the Session workspace, so a relative path there opens nothing");
+  assert.ok(subagent.includes(BASE_WORKSPACE_SYSTEM_PROMPT), "the platform rules still apply");
+  // The declaration guidance is about what the subagent itself declares, and
+  // its artifacts are read in the parent, so it stays.
+  assert.ok(subagent.includes(ARTIFACT_DESCRIPTION_GUIDANCE));
+  assert.ok(main.includes(ARTIFACT_DESCRIPTION_GUIDANCE));
 });
 
 test("managed environment prompt directs mutations through governed tools", () => {
@@ -170,7 +203,8 @@ test("a selected Specialist replaces the default role while retaining platform r
   assert.match(prompt, /Citation chain/);
 
   const parts = buildWorkspacePromptParts([skill("data-checks", "Check supplied data")], true, governance);
-  assert.equal(parts.find((part) => part.id === "workspace.identity")?.content, BASE_WORKSPACE_SYSTEM_PROMPT);
+  assert.equal(parts.find((part) => part.id === "workspace.identity")?.content,
+    `${BASE_WORKSPACE_SYSTEM_PROMPT} ${MAIN_AGENT_FILE_REFERENCE_GUIDANCE}`);
   assert.equal(parts.find((part) => part.id === "workspace.identity")?.protected, true);
   assert.match(parts.find((part) => part.id === "specialist.identity")?.content ?? "",
     /Only check the supplied data and explain each anomaly/);
@@ -299,7 +333,8 @@ test("system prompt preserves MCP importance and separate direct execution conse
   assert.match(prompt, /even while the sandbox is ready/);
   assert.match(prompt, /Chat text alone is not consent/);
   assert.match(prompt, /Only a NEW run_direct_shell call with the returned scope can submit that operation/);
-  assert.match(prompt, /Direct consent never inherits sandbox Always Allow/);
+  assert.match(prompt, /Always Allow authorizes a direct host command like any other action/);
+  assert.match(prompt, /covers later runs and child Agents of the same Session until revoked/);
 });
 
 test("network consent guidance prevents alternating single-host retries without accumulating grants", () => {
@@ -350,7 +385,7 @@ test("runner, transfer and timer rules follow their own tools while execution sa
   for (const name of ["request_direct_execution", "run_direct_shell"]) {
     const direct = promptFor(name);
     assert.match(direct, /Only a NEW run_direct_shell call with the returned scope/);
-    assert.match(direct, /Direct consent never inherits sandbox Always Allow/);
+    assert.match(direct, /Always Allow authorizes a direct host command like any other action/);
   }
 });
 

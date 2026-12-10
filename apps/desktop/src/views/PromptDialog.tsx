@@ -18,14 +18,16 @@ import { createPortal } from "react-dom";
 import { commitsOnEnter } from "../app/ime-enter.js";
 import { TEXT } from "../text.js";
 import { useTopmostEscape } from "./use-dialog-escape.js";
+import { useRestoreFocus } from "./use-restore-focus.js";
 
 interface Props {
   accept: string;
   fieldLabel: string;
-  eyebrow: string;
   onCancel: () => void;
   onSubmit: (value: string) => void;
   placeholder?: string;
+  /** Where the focus goes when what opened this is gone. */
+  restoreFocus?: () => HTMLElement | null | undefined;
   title: string;
   /** A reason the value cannot be submitted, returned for a value the dialog
    *  should refuse. The dialog stays open and prints it under the field; the
@@ -51,11 +53,11 @@ interface Props {
  */
 export function PromptDialog({
   accept,
-  eyebrow,
   fieldLabel,
   onCancel,
   onSubmit,
   placeholder,
+  restoreFocus,
   title,
   validate,
   value = "",
@@ -66,6 +68,7 @@ export function PromptDialog({
   // Escape cancels, and only the topmost dialog answers it: a field opened
   // over a settings page leaves that page open behind it.
   useTopmostEscape(onCancel);
+  useRestoreFocus(restoreFocus);
 
   const submit = () => {
     const trimmed = text.trim();
@@ -82,14 +85,14 @@ export function PromptDialog({
     <div className="modal-backdrop" onPointerDown={onCancel}>
       <div
         aria-labelledby="prompt-title"
+        aria-modal="true"
         className="modal-panel modal-panel-narrow"
         onPointerDown={(event) => event.stopPropagation()}
         role="dialog"
       >
         <header className="modal-header">
-          <span className="modal-eyebrow">{eyebrow}</span>
           <h2 id="prompt-title">{title}</h2>
-          <button aria-label={TEXT.menu.cancel} className="modal-close" onClick={onCancel} type="button">
+          <button aria-label={TEXT.dialog.close} className="modal-close" onClick={onCancel} type="button">
             ×
           </button>
         </header>

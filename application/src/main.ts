@@ -12,7 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { stat } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { dirname, join, basename } from "node:path";
-import { bootstrapPackaged, needsUnpack, packagedEnv, packagedPaths, type PackagedPaths } from "./bootstrap.ts";
+import { bootstrapPackaged, buildIdentity, needsUnpack, packagedEnv, packagedPaths, type PackagedPaths } from "./bootstrap.ts";
 import { healthUrl, resolveDataDir, resolveRepoRoot, tokenFilePath, uiUrl } from "./config.ts";
 import {
   darwinRoleMenu, IS_DARWIN, shellLogDirFor, shouldInstallRoleMenu, shouldQuitOnAllWindowsClosed, wantsTray,
@@ -27,6 +27,8 @@ import { parseRegDword, parseRegQueryValue, parseScutilProxy, proxyEnvFromSystem
 import { uninstallFootprints, type DataFootprint } from "./uninstall-data.ts";
 import { COLD_BACKEND_TIMEOUT_MS, killStackTree, spawnStack, startupBudgetMs, stopExternalStack, summarizeStackFailure, waitHealthy, waitHealthyOrExited, type StackHandle } from "./stack.ts";
 import { shouldRetryUiLoad, UI_LOAD_RETRY_LIMIT, uiLoadRetryDelayMs, waitForUiOrigin } from "./ui-retry.ts";
+import { installShellNavigation, openExternalUrl } from "./navigation-guard.ts";
+import { parseHttpUrl } from "./navigation-policy.ts";
 import { loadWindowState, saveWindowState } from "./window-state.ts";
 import { loadExportState, saveExportState } from "./export-state.ts";
 import { ExportSinks } from "./export-sink.ts";
@@ -358,7 +360,15 @@ async function loadUi(endpoints: Endpoints, token: string | null): Promise<void>
   const reachable = await waitForUiOrigin(endpoints.ui, 30_000, fetch, (ms) => new Promise((r) => setTimeout(r, ms)), Date.now);
   if (!reachable) log(`loadUi: ui origin not answering within 30s; loading anyway (did-fail-load retry is the backstop)`);
   if (!mainWindow || quitConfirmed) return;
-  log(`[perf] loadUi elapsed=${Date.now() - appStartAt}ms`);
+  // [perf base fix] elapsed used appStartAt (module-load clock), so a wizard
+  // session parked on the data-dir step for hours inflated "loadUi" into a
+  // meaningless number (34216661ms observed) and made fresh installs look
+  // "slow" by the user-wait seconds the wizard itself added. The startup
+  // clock starts when the user CONFIRMS the data dir (startupFlow entry) —
+  // that is the moment the machine starts working. appStartAt stays as the
+  // session-wide anchor for non-loadUi lines.
+  const perfBase = startupFlowEnteredAt ?? appStartAt;
+  log(`[perf] loadUi elapsed=${Date.now() - perfBase}ms${startupFlowEnteredAt ? " base=startupFlow" : ""}`);
   SD_PERF("loadUi-loadURL", `ui=${endpoints.ui}`);
   attachAuthFallback(endpoints);
   // Preload consumes the fragment before page JS runs.
@@ -431,9 +441,10 @@ function watchAgentReady(endpoints: Endpoints, dataDir: string | null): void {
           // catalog load (stdio spawn + tools/list) overlaps the ready screen
           // instead of the first chat run. Best-effort, off the critical path;
           // failures are logged only and never surface to the user.
+          const warmupStartedAt = Date.now();
           void runFirstChatWarmup(endpoints.ui, token).then(
-            (status) => logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} -> ${status}`),
-            (err: unknown) => logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} failed: ${String(err)}`),
+            (status) => logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} -> ${status} elapsed=${Date.now() - warmupStartedAt}ms`),
+            (err: unknown) => logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} failed after ${Date.now() - warmupStartedAt}ms: ${String(err)}`),
           );
           send({ ready: true });
           clearAgentWatch();
@@ -448,7 +459,20 @@ function watchAgentReady(endpoints: Endpoints, dataDir: string | null): void {
     send({ ready: false, elapsed, attempt, message: "智能体集群正在启动中…" });
     agentWatchTimer = setTimeout(poll, Date.now() - start < 10_000 ? 250 : 1000);
   };
-  void poll();
+  // [W39-L1'②] Do not race the UI-origin probe. On a fresh first boot both
+  // this watch and loadUi's waitForUiOrigin fire at HEALTH against the SAME
+  // ui origin; each /agent/info then waits ~2s on a dead-gateway RPC while the
+  // adapter's port is only just bound, and the interleaved probes starved the
+  // GET / behind them (r21 field account: first UI-origin answer came 4.6s
+  // after bind, exactly one agent-info RPC behind). The gateway cannot become
+  // reachable before the adapter answers HTTP at all, so probing early buys
+  // nothing: gate the first poll on the ui origin answering once. The
+  // renderer already holds the initial "starting" state pushed above, so the
+  // UI message is unchanged. Timeout: probe anyway after 30s (waitForUiOrigin's
+  // own budget) so a dead adapter still surfaces reachable=false errors.
+  void waitForUiOrigin(endpoints.ui, 30_000, fetch, (ms) => new Promise((r) => setTimeout(r, ms)), Date.now)
+    .then(() => { void poll(); })
+    .catch(() => { void poll(); });
 }
 
 function showFallback(): void {
@@ -760,10 +784,14 @@ function stopConsoleSweep(): void {
 async function ensureBackend(
   endpoints: Endpoints, proxyEnv: NodeJS.ProcessEnv | null, dataDir: string | null,
 ): Promise<boolean> {
-  // 1s first probe — ECONNREFUSED returns instantly anyway, the poll
-  // interval means a 3s budget wasted ~2s before spawning the stack.
+  // 250ms first probe — a live loopback backend answers /api/health in
+  // single-digit ms; a dead port fails with ECONNREFUSED instantly. The old
+  // 1s budget only ever burned time on the "not up yet" path (W31-③: the
+  // comment's "ECONNREFUSED returns instantly" was true per fetch, but the
+  // poll loop then idled out the whole budget — measured 1.05s on every
+  // cold start before the stack was even spawned).
   SD_PERF("ensureBackend-enter");
-  if (await waitHealthy(endpoints.health, 1_000, fetch)) {
+  if (await waitHealthy(endpoints.health, 250, fetch)) {
     log("backend already healthy; reusing running stack");
     SD_PERF("backend-reused-healthy");
     // F9: a reused stack is a LIVE backend this shell did not spawn, but
@@ -824,7 +852,7 @@ async function ensureBackend(
     Object.assign(process.env, inplaceEnv);
     const extraEnv: NodeJS.ProcessEnv = {
       ...(dataDir ? { SCIENCE_DISCOVERY_DATA_DIR: dataDir } : {}),
-      ...stackEnvForPorts(ports),
+      ...stackEnvForPorts(ports, process.env.SCIENCE_AGENT_RUNNER_HOST),
       ...loopbackGuard,
       ...(proxyEnv ?? {}),
       ...inplaceEnv,
@@ -1010,8 +1038,15 @@ async function surfaceBackendDead(code: number | null): Promise<void> {
 
 let startupProxyEnv: NodeJS.ProcessEnv | null = null;
 let startupFlowInFlight = false;
+// [perf base fix] the wall-clock moment the user confirmed the data dir (or
+// the non-wizard boot reached startupFlow). loadUi reports against this when
+// set so wizard think-time never counts as "startup time" (see loadUi).
+let startupFlowEnteredAt: number | null = null;
 
 async function startupFlow(proxyEnv: NodeJS.ProcessEnv | null): Promise<void> {
+  // [perf base fix] stamp the moment the startup work actually begins; the
+  // wizard park-time before this moment is user think-time, not startup.
+  startupFlowEnteredAt ??= Date.now();
   SD_PERF("startupFlow-enter");
   // The window shows the local loading page while we probe and (if needed)
   // cold-start the stack; loadUi replaces it once healthy.
@@ -1047,6 +1082,15 @@ async function startupFlow(proxyEnv: NodeJS.ProcessEnv | null): Promise<void> {
   // already surfaced on the loading page by ensureBackend: "slow" keeps
   // watching in the background and "error" offers a retry.
 }
+
+/** [About] The packaged build's identity, for the SPA's 设置 › 关于 page.
+ *  The manifest wins; a dev checkout (no packaged resources) still answers
+ *  `app.getVersion()` and the host platform, which are real values rather
+ *  than a placeholder. */
+ipcMain.handle("sd-shell:build-identity", () => buildIdentity(
+  packaged?.resourcesPath ?? null,
+  { appVersion: app.getVersion(), platform: process.platform },
+));
 
 ipcMain.handle("sd-shell:retry-backend", () => {
   if (startupFlowInFlight || wizardMode) return;
@@ -1166,7 +1210,7 @@ async function startWizardBackend(dataDir: string, proxyEnv: NodeJS.ProcessEnv |
     Object.assign(process.env, inplaceEnv);
     const extraEnv: NodeJS.ProcessEnv = {
       SCIENCE_DISCOVERY_DATA_DIR: dataDir,
-      ...stackEnvForPorts(ports),
+      ...stackEnvForPorts(ports, process.env.SCIENCE_AGENT_RUNNER_HOST),
       ...loopbackGuard,
       ...(proxyEnv ?? {}),
       ...inplaceEnv,
@@ -1520,6 +1564,15 @@ function createWindow(): void {
       sandbox: true,
     },
   });
+  // Every http(s) link outside the app leaves for the system browser; the
+  // app's own origin and the shell pages keep navigating in this window.
+  // Installed before the first load so no entry point can be missed.
+  installShellNavigation(mainWindow.webContents, {
+    distDir,
+    uiUrl: () => currentEndpoints?.ui ?? null,
+    openExternal: (url) => electronShell.openExternal(url),
+    log: logToDisk,
+  });
   // Renderer console errors → shell.log. An e2e run caught a renderer crash
   // (null deref in enterStep2 froze the wizard) while every backend log
   // looked healthy — off the dev machine that failure mode is invisible in
@@ -1537,6 +1590,27 @@ function createWindow(): void {
     exportStreams.abortAll();
   });
   mainWindow.webContents.on("destroyed", () => { exportStreams.abortAll(); });
+  // [W27] window.open from the SPA: MCP OAuth (McpServers.tsx opens a sized
+  // popup and navigates it to the provider) and the feedback dialog
+  // (about:blank tab, then location.replace) both depend on the call returning
+  // a real window — a blanket deny would break them. Allow the popup but
+  // confine it to a plain browser window (no node integration), and send
+  // everything that is not the popup-placeholder itself to the system
+  // browser. Note the main window's own full-page navigations are
+  // deliberately NOT guarded: the HUAWEI sign-in flow navigates the main
+  // window to the accounts service and back via returnUrl — that is the
+  // product design, and the W27 reload loop (a mis-built bundle navigating
+  // to a same-origin path the SPA fallback swallowed) is caught one layer
+  // up, by the App's /v1 misroute guard + the assemble-time bundle check.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url === "about:blank") {
+      const options: Electron.BrowserWindowConstructorOptions = { webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true } };
+      return { action: "allow", overrideBrowserWindowOptions: options };
+    }
+    log(`[nav-guard] refusing window.open to ${url}; opening externally`);
+    void electronShell.openExternal(url).catch(() => undefined);
+    return { action: "deny" };
+  });
   // First-run race: the health gate watches the control API (4410), but the
   // ui origin (4310 adapter) binds several seconds later on cold machines —
   // the first loadURL died with ERR_CONNECTION_REFUSED and the window sat
@@ -1791,13 +1865,19 @@ async function beginSignInCallback(): Promise<{ callbackUrl: string }> {
   return { callbackUrl: server.callbackUrl };
 }
 
+/** The renderer bridge's only opener: parse, re-stringify, and hand the OS
+ *  http(s) only. Returns false when the URL is rejected or the OS refuses,
+ *  so the caller can keep its copyable-URL fallback. */
+function openExternalHttp(value: unknown): Promise<boolean> {
+  return openExternalUrl(value, (url) => electronShell.openExternal(url), log);
+}
+
+ipcMain.handle("sd-shell:open-external", (_event, url: unknown) => openExternalHttp(url));
+
 ipcMain.handle("sd-shell:account-signin-begin", () => beginSignInCallback());
 ipcMain.handle("sd-shell:account-signin-open", async (_event, url: unknown) => {
-  if (typeof url !== "string") throw new Error("account sign-in URL must be a string");
-  const target = new URL(url);
-  if (target.protocol !== "https:" && target.protocol !== "http:") {
-    throw new Error("account sign-in URL must be http or https");
-  }
+  const target = parseHttpUrl(url);
+  if (!target) throw new Error("account sign-in URL must be http or https");
   await electronShell.openExternal(target.toString());
 });
 ipcMain.handle("sd-shell:account-signin-cancel", () => { stopSignInCallback(); });

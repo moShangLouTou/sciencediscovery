@@ -17,10 +17,13 @@ const { describe, it } = createTest(import.meta.url, {
   tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"],
 });
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 // The test runner compiles JSX with the classic runtime, so React has to be in
 // scope even though the app itself uses the automatic one.
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+
+import { act, create } from "./support/dom-renderer.js";
 
 import type { ConfirmRequest, Toast } from "../src/app/use-workspace.js";
 import { TEXT } from "../src/text.js";
@@ -37,8 +40,8 @@ describe("toasts", () => {
 
   it("keeps the order it was given and marks the tone on each row", () => {
     const toasts: Toast[] = [
-      { id: 1, message: "上传成功", tone: "info" },
-      { id: 2, message: "上传失败", tone: "error" },
+      { id: 1, message: "上传成功", tone: "info", count: 1 },
+      { id: 2, message: "上传失败", tone: "error", count: 1 },
     ];
     const markup = renderToStaticMarkup(<Toasts onDismiss={noop} toasts={toasts} />);
 
@@ -47,8 +50,18 @@ describe("toasts", () => {
     assert.ok(markup.indexOf("上传成功") < markup.indexOf("上传失败"));
     assert.ok(markup.includes("toast-info"));
     assert.ok(markup.includes("toast-error"));
-    // Each row can be dismissed on its own, not just collectively.
-    assert.equal(markup.split(`aria-label="${TEXT.menu.cancel}"`).length - 1, 2);
+    // The stylesheet keeps `.toast` at opacity 0 until `.visible` is present;
+    // a row that never carries it is in the DOM but unreadable on screen.
+    // `visible` is added by `ToastRow` on the frame after it mounts (Toasts.tsx),
+    // so it is not in the static markup; the tone class is what this renders.
+    assert.ok(markup.includes("toast toast-info"));
+    assert.ok(markup.includes("toast toast-error"));
+    // Each row can be dismissed on its own, not just collectively — and its
+    // control says what it does: it closes this notification, it cancels
+    // nothing (#1790).
+    assert.equal(markup.split(`aria-label="${TEXT.toast.dismiss}"`).length - 1, 2);
+    assert.doesNotMatch(markup, new RegExp(`aria-label="${TEXT.menu.cancel}"`, "u"),
+      "a toast is not an action to cancel");
   });
 });
 
@@ -67,8 +80,10 @@ describe("the confirmation dialog", () => {
     assert.ok(markup.includes("删除会话？"));
     assert.ok(markup.includes("删除后无法恢复"));
     assert.ok(markup.includes(request.accept));
-    // Both the footer and the close button cancel the same way.
-    assert.ok(markup.split(TEXT.menu.cancel).length - 1 >= 2);
+    // One 取消 (the footer), and the top-right × answers to the shared close
+    // name instead: two controls with one name was the defect (#1790).
+    assert.equal(markup.split(TEXT.menu.cancel).length - 1, 1);
+    assert.match(markup, new RegExp(`aria-label="${TEXT.dialog.close}"`, "u"));
     assert.ok(markup.includes(TEXT.menu.confirm));
   });
 
@@ -106,7 +121,6 @@ describe("the one-field prompt", () => {
     const markup = renderToStaticMarkup(
       <PromptDialog
         accept={TEXT.menu.confirm}
-        eyebrow={TEXT.menu.rename}
         fieldLabel={TEXT.sessionBar.sessionTitle}
         onCancel={noop}
         onSubmit={noop}
@@ -116,6 +130,9 @@ describe("the one-field prompt", () => {
     );
 
     assert.match(markup, /role="dialog"/);
+    // The dialog's title already says what it is; the chip above it only repeated
+    // the same word (#1710), so the header draws no eyebrow at all.
+    assert.equal(markup.includes("modal-eyebrow"), false, "no eyebrow chip above the title");
     assert.ok(markup.includes('value="旧名字"'));
     assert.ok(markup.includes(TEXT.sessionBar.sessionTitle));
     assert.doesNotMatch(markup, /disabled=""/);
@@ -125,7 +142,6 @@ describe("the one-field prompt", () => {
     const markup = renderToStaticMarkup(
       <PromptDialog
         accept={TEXT.menu.confirm}
-        eyebrow={TEXT.menu.rename}
         fieldLabel={TEXT.sessionBar.sessionTitle}
         onCancel={noop}
         onSubmit={noop}
@@ -174,5 +190,142 @@ describe("confirm dialog eyebrow", () => {
 
   it("still shows the default chip when a dialog passes none", () => {
     assert.match(markup({ accept: TEXT.menu.confirm, eyebrow: undefined }), /modal-eyebrow/u);
+  });
+});
+
+describe("the typed-name gate in front of a Project", () => {
+  const guarded: ConfirmRequest = {
+    accept: TEXT.menu.delete,
+    body: TEXT.errors.deleteProjectWarning("膜分离项目"),
+    onAccept: noop,
+    requireTypedName: "膜分离项目",
+    title: "膜分离项目",
+  };
+
+  it("stays disabled until the name is typed exactly", async (t) => {
+    // The dialog registers its Escape handler on `document`; this file renders
+    // to a string elsewhere, so give the hook the object it expects.
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+    Object.defineProperty(globalThis, "document", { configurable: true, writable: true, value: new EventTarget() });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, "document", previous);
+      else Reflect.deleteProperty(globalThis, "document");
+    });
+    let view: any;
+    await act(async () => { view = create(<ConfirmDialog onDismiss={noop} request={guarded} />); });
+    try {
+      const acceptButton = () => view.root.find((node: any) => node.type === "button" && node.props.className === "primary-button");
+      const field = () => view.root.find((node: any) => node.type === "input" && node.props.className === "field-input");
+      assert.equal(acceptButton().props.disabled, true, "an empty field keeps 删除 disabled");
+      await act(async () => { field().props.onChange({ target: { value: "膜分离" } }); });
+      assert.equal(acceptButton().props.disabled, true, "a partial name is not enough");
+      await act(async () => { field().props.onChange({ target: { value: "膜分离项目 " } }); });
+      assert.equal(acceptButton().props.disabled, true, "a trailing space is not the name either");
+      await act(async () => { field().props.onChange({ target: { value: "膜分离项目" } }); });
+      assert.equal(acceptButton().props.disabled, false, "the exact name enables it");
+    } finally {
+      await act(async () => { view.unmount(); });
+    }
+  });
+
+  it("accepts from the keyboard once the name matches", async (t) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+    Object.defineProperty(globalThis, "document", { configurable: true, writable: true, value: new EventTarget() });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, "document", previous);
+      else Reflect.deleteProperty(globalThis, "document");
+    });
+    let accepted = 0;
+    let dismissed = 0;
+    const request: ConfirmRequest = {
+      ...guarded,
+      onAccept: () => {
+        accepted += 1;
+      },
+    };
+    let view: any;
+    await act(async () => {
+      view = create(<ConfirmDialog onDismiss={() => { dismissed += 1; }} request={request} />);
+    });
+    try {
+      const field = () => view.root.find((node: any) => node.type === "input" && node.props.className === "field-input");
+      // The field takes the focus: the reader's hands are already on the
+      // keyboard, so typing the name starts without reaching for the pointer.
+      assert.equal(field().props.autoFocus, true, "the name field takes the focus");
+
+      // Enter before the name matches does nothing. The dialog exists to make
+      // the reader state what they are destroying, so a stray key must not
+      // confirm it.
+      await act(async () => { field().props.onKeyDown({ key: "Enter" }); });
+      assert.equal(accepted, 0, "an empty field does not confirm on Enter");
+
+      await act(async () => { field().props.onChange({ target: { value: "膜分离项目" } }); });
+      // An IME's candidate-confirming Enter belongs to the IME, not to us.
+      await act(async () => { field().props.onKeyDown({ isComposing: true, key: "Enter" }); });
+      assert.equal(accepted, 0, "an IME Enter is not this dialog's");
+
+      await act(async () => { field().props.onKeyDown({ key: "Enter" }); });
+      assert.equal(accepted, 1, "the exact name plus Enter accepts");
+      assert.equal(dismissed, 1, "and it dismisses the dialog the way the button does");
+    } finally {
+      await act(async () => { view.unmount(); });
+    }
+  });
+
+  it("draws no field when the caller requires no name", () => {
+    const markup = renderToStaticMarkup(
+      <ConfirmDialog onDismiss={noop} request={{ ...guarded, requireTypedName: undefined }} />,
+    );
+    assert.doesNotMatch(markup, /field-input/u, "the prompt dialog's field is not borrowed here");
+    assert.doesNotMatch(markup, /输入项目名称/u);
+  });
+});
+
+describe("the close control of a dialog", () => {
+  const request: ConfirmRequest = {
+    accept: TEXT.menu.delete,
+    body: "删除后无法恢复。",
+    onAccept: noop,
+    title: "删除会话？",
+  };
+
+  it("is named 关闭, so the footer keeps the only 取消", () => {
+    const markup = renderToStaticMarkup(<ConfirmDialog onDismiss={noop} request={request} />);
+    // The accessible name of a control is its `aria-label`, or its text when it
+    // has none — the footer's 取消 is text, so both have to be read.
+    const names = [...markup.matchAll(/<button([^>]*)>(.*?)<\/button>/gsu)].map(([, attrs, inner]) =>
+      /aria-label="([^"]*)"/u.exec(attrs ?? "")?.[1] ?? (inner ?? "").replace(/<[^>]*>/gu, "").trim());
+    // The × is not a second 取消: that is where this started (#1790).
+    assert.ok(names.includes(TEXT.dialog.close), "the × carries the shared close name");
+    assert.equal(names.filter((name) => name === TEXT.menu.cancel).length, 1, "one 取消, the footer's");
+    // And no two controls in one dialog answer to the same name.
+    assert.equal(new Set(names).size, names.length, "every control has its own name");
+  });
+
+  it("uses that one key in every dialog, and never 取消 for a ×", () => {
+    // A source-level guard, because the point is consistency across twelve
+    // components: one that drifts back to 取消 would still render fine. Split
+    // on `<button` so a multi-line tag is still read as one control.
+    const files: URL[] = [];
+    const walk = (dir: URL): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const child = new URL(entry.name + (entry.isDirectory() ? "/" : ""), dir);
+        if (entry.isDirectory()) walk(child);
+        else if (entry.name.endsWith(".tsx")) files.push(child);
+      }
+    };
+    // `src/` rather than `src/views/`: FeedbackDialog is a modal × that lives
+    // under `src/feedback/`, and the class filter is what narrows the walk to
+    // close controls (F2 on #1792).
+    walk(new URL("../src/", import.meta.url));
+    const offenders: string[] = [];
+    for (const file of files) {
+      const source = readFileSync(file, "utf8");
+      for (const chunk of source.split("<button").slice(1)) {
+        if (!/className="(?:settings-)?modal-close"/u.test(chunk)) continue;
+        if (!chunk.includes("aria-label={TEXT.dialog.close}")) offenders.push(file.pathname);
+      }
+    }
+    assert.deepEqual(offenders, [], "every modal × is named by TEXT.dialog.close");
   });
 });

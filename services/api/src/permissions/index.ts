@@ -15,10 +15,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 
 import { RemoteComputeClient } from "@sciencediscovery/executor";
+import { shortErrorMessage } from "@sciencediscovery/operational-logging";
+import { PermissionWaitExpiredError } from "@sciencediscovery/schema";
 import type { PermissionRequest, RemoteJob, RunStreamEvent } from "@sciencediscovery/schema";
 
 import { GovernedDownloadManager } from "@sciencediscovery/artifact-manager";
 import { ProvenanceRecorder } from "@sciencediscovery/provenance";
+import { runLog } from "../logging.js";
 import { SessionStore } from "../store.js";
 
 type RunEventSink = (event: RunStreamEvent) => void | Promise<void>;
@@ -47,11 +50,59 @@ export async function waitForPermissionDecision(
     if (running) await runWait.emit({ reason, run: running, status: "running", type: "run.status" });
     blocked = false;
   };
+  /**
+   * The cleanup publishes on the same store that just failed, so its own
+   * failure is a second, less informative error. Reporting it and carrying on
+   * keeps the reason the wait ended: incident B in #2127 was exactly this —
+   * the permission wait's real cause replaced by a `Run not found` raised by
+   * the publication inside its own `catch`.
+   */
+  const reportCleanupFailure = (error: unknown) => {
+    runLog.warn("permission_wait_cleanup_unpublished", {
+      errorMessage: shortErrorMessage(error instanceof Error ? error.message : String(error)),
+      requestId: request.id,
+    });
+  };
   const cancelAbandonedWait = async (reason: string) => {
     const cancelled = await store.cancelPendingPermissionRequest(request.id);
     if (cancelled && runWait) await runWait.emit({ request: cancelled, type: "permission.resolved" });
     await resumeBlockedRun(reason);
   };
+  /**
+   * The wait ran out with nobody answering (#1765).
+   *
+   * Retires the request as `expired`, not `cancelled`: the user never decided
+   * anything, and `cancelled` already means "the run ended underneath it".
+   * The request is kept rather than withdrawn so the card can stay on screen —
+   * an authorization question that was asked and never answered is part of the
+   * transcript, not a detail to erase.
+   *
+   * The run is left where it is. Unlike the other two exits this one does not
+   * hand the run back to the caller as `running`, because the caller is about to
+   * throw: an announcement that the run resumed would be withdrawn one frame
+   * later when the run reaches `failed`, and the transcript would flicker
+   * through a live state on its way to a terminal one. The run stays `blocked`
+   * until `executeAgentRun`'s `finally` writes the status it really ended in.
+   */
+  const expireAbandonedWait = async () => {
+    const expired = await store.expirePendingPermissionRequest(request.id);
+    if (expired && runWait) await runWait.emit({ request: expired, type: "permission.resolved" });
+  };
+  /**
+   * The failure that ends the run, naming the request rather than only the
+   * duration: the person who comes back to a failed turn needs to know which
+   * question went unanswered — action, resource, and id.
+   *
+   * `fatal` is what makes this end the run instead of becoming an error tool
+   * result the model works around. Without it the caller's `requestApproval`
+   * returns "deny", the model continues, and the turn can complete while
+   * claiming it did what it never did (#1765).
+   */
+  const expiredWait = () => new PermissionWaitExpiredError(
+    { action: request.action, id: request.id, resource: request.resource, summary: request.summary },
+    timeoutMs,
+  );
+  let expiredElsewhere = false;
   try {
     while (deadline === undefined || Date.now() < deadline) {
       const current = store.getPermissionRequest(request.id);
@@ -60,6 +111,18 @@ export async function waitForPermissionDecision(
         if (runWait && !resolvedEmitted) {
           await runWait.emit({ request: current, type: "permission.resolved" });
           resolvedEmitted = true;
+        }
+        // An expired question is one that was asked and never answered — retired
+        // by this wait's own deadline, or by another exit that gave up on it at
+        // the same moment. It ends the run on the same terms as the timeout
+        // below. Returning it instead would let the caller read "deny" and carry
+        // on: the exact shape of the bug this change is about, reachable through
+        // a second path. Left as a flag rather than thrown here so the throw
+        // does not pass through the abort handler below, which would record the
+        // request as `cancelled` on its way out.
+        if (current.state === "expired") {
+          expiredElsewhere = true;
+          break;
         }
         await resumeBlockedRun("Permission decision received");
         if (current.state === "cancelled" || current.state === "denied") return current;
@@ -77,11 +140,18 @@ export async function waitForPermissionDecision(
       await delay(100, undefined, signal ? { signal } : undefined);
     }
   } catch (error) {
-    await cancelAbandonedWait("Permission wait ended");
+    // A signal-driven abort or a vanished record is not an expired wait: the
+    // request is cancelled, which is what `cancelled` is for. This cleanup
+    // publishes too, so it is allowed to fail without replacing `error`.
+    await cancelAbandonedWait("Permission wait ended").catch(reportCleanupFailure);
     throw error;
   }
-  await cancelAbandonedWait("Permission wait timed out");
-  throw new Error(`Permission wait timed out after ${timeoutMs} ms: ${request.summary}`);
+  // Only when the deadline is what expired it. A request already `expired` by
+  // another exit is not touched again — re-retiring it would move `decidedAt`
+  // forward and make the record read as if this wait had run out later than it
+  // did.
+  if (!expiredElsewhere) await expireAbandonedWait().catch(reportCleanupFailure);
+  throw expiredWait();
 }
 
 export async function startApprovedRemoteJob(

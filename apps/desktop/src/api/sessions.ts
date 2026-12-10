@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import type { ApiClient } from "./client.js";
+import { ApiRequestError, type ApiClient } from "./client.js";
 import type {
   ArtifactVersionProvenance,
   CreateSessionRequest,
@@ -23,6 +23,8 @@ import type {
   Session,
   SessionArtifactOutput,
   SessionDetail,
+  SessionExecutionRun,
+  SessionFileDiff,
   SessionListState,
   SessionRun,
   Subagent,
@@ -165,6 +167,21 @@ export function cancelRun(client: ApiClient, sessionId: string, runId: string): 
   );
 }
 
+/** The queue card's drag-to-reorder: send the complete ordering of the
+ *  still-queued runs and the server rewrites their `queueOrder` under the
+ *  same barrier that assigns it on insert. Returns the queued runs in their
+ *  new order, which is what the card re-renders from. */
+export function reorderSessionRunQueue(
+  client: ApiClient,
+  sessionId: string,
+  orderedRunIds: string[],
+): Promise<SessionRun[]> {
+  return client.request<SessionRun[]>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/queue-order`,
+    { method: "PUT", body: JSON.stringify({ orderedRunIds }) },
+  );
+}
+
 /**
  * Stop whichever run is active. Cancelling is not optional UI: a browser that
  * disconnects does not cancel its run, so closing the tab or reloading leaves
@@ -186,13 +203,132 @@ export function listArtifacts(client: ApiClient, sessionId: string): Promise<Sci
 }
 
 /** Each Artifact paired with the version this Session produced, so the panel
- *  does not have to ask again which version is current. */
+ *  does not have to ask again which version is current.
+ *
+ * This is the turn-attributed list: the route only answers versions carrying a
+ * `turnId`, which is what lets a transcript place one under the run that wrote
+ * it. Uploads have no turn, so they are not here; `listSessionArtifactDirectory`
+ * is the list for 产物. */
 export function listArtifactOutputs(
   client: ApiClient,
   sessionId: string,
 ): Promise<SessionArtifactOutput[]> {
   return client.request<SessionArtifactOutput[]>(
     `/api/sessions/${encodeURIComponent(sessionId)}/artifact-outputs`,
+  );
+}
+
+/**
+ * The Session's Artifact directory, and the Artifacts whose versions could not
+ * be read this time.
+ *
+ * `outputs` holds every version of the Artifacts that answered. A caller that
+ * already listed the Session must not treat a `failedArtifactIds` entry as
+ * deleted: a transient versions failure says nothing about whether the
+ * Artifact is still there.
+ */
+export interface SessionArtifactDirectory {
+  failedArtifactIds: string[];
+  outputs: SessionArtifactOutput[];
+}
+
+/**
+ * The Session's Artifact directory: every Artifact the Session created or
+ * produced, paired with each of its versions.
+ *
+ * 产物 used to be drawn from `artifact-outputs` alone, so an uploaded file —
+ * registered as an Artifact when it arrives, but without a `turnId` — was in
+ * the workspace and in `/artifacts` and still never appeared in the panel.
+ * This reads the directory itself (`/artifacts` plus the versions route) at the
+ * layer that draws the list, leaving the turn route's meaning untouched. One
+ * artifact's failed versions read leaves that artifact out and reports its id
+ * rather than discarding the versions the other reads returned.
+ */
+export async function listSessionArtifactDirectory(
+  client: ApiClient,
+  sessionId: string,
+): Promise<SessionArtifactDirectory> {
+  const artifacts = await listArtifacts(client, sessionId);
+  const versions = await Promise.allSettled(
+    artifacts.map((artifact) => listArtifactVersions(client, sessionId, artifact.id)),
+  );
+  const outputs: SessionArtifactOutput[] = [];
+  const failedArtifactIds: string[] = [];
+  artifacts.forEach((artifact, index) => {
+    const read = versions[index];
+    if (read?.status === "fulfilled") {
+      outputs.push(...read.value.map((version) => ({ artifact, version })));
+    } else {
+      failedArtifactIds.push(artifact.id);
+    }
+  });
+  return { failedArtifactIds, outputs };
+}
+
+/**
+ * One Artifact and all its versions, resolved by id for the citation dialog.
+ *
+ * A citation carries an artifact id, not a listed output: an upload has no
+ * `artifact-outputs` row, and its version picker needs the whole version list.
+ * `artifact-outputs` is still read as a fallback so a Session whose version
+ * list predates the route keeps the version it already listed.
+ *
+ * The two directory reads are independent: a failed `/artifacts` must not take
+ * the dialog down for a turn output `artifact-outputs` still lists, because the
+ * dialog rendered that output before the directory existed. If both fail the
+ * read is a failure, not a missing Artifact, and stays one.
+ */
+export async function readArtifactRecord(
+  client: ApiClient,
+  sessionId: string,
+  artifactId: string,
+): Promise<{ artifact: ScientificArtifact; versions: ScientificArtifactVersion[] } | undefined> {
+  const [artifacts, outputs] = await Promise.allSettled([
+    listArtifacts(client, sessionId),
+    listArtifactOutputs(client, sessionId),
+  ]);
+  if (artifacts.status === "rejected" && outputs.status === "rejected") throw artifacts.reason;
+  const directory = artifacts.status === "fulfilled" ? artifacts.value : [];
+  const attributed = outputs.status === "fulfilled" ? outputs.value : [];
+  const artifact = directory.find((candidate) => candidate.id === artifactId)
+    ?? attributed.find((candidate) => candidate.artifact.id === artifactId)?.artifact;
+  if (artifact === undefined) return undefined;
+  const versions = await listArtifactVersions(client, sessionId, artifactId);
+  if (versions.length > 0) return { artifact, versions };
+  const fallback = attributed
+    .filter((candidate) => candidate.artifact.id === artifactId)
+    .map((candidate) => candidate.version);
+  return fallback.length > 0 ? { artifact, versions: fallback } : undefined;
+}
+
+/**
+ * The code and shell executions recorded for a Session: what ran, and which
+ * workspace files each one created or modified. A run that never reached
+ * `declare_artifact` still leaves this record, which is what lets the transcript
+ * say what a turn wrote without asking the model to.
+ */
+export function listExecutionRuns(client: ApiClient, sessionId: string): Promise<SessionExecutionRun[]> {
+  return client.request<SessionExecutionRun[]>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/execution-runs`,
+  );
+}
+
+/**
+ * How one run changed one workspace file, as lines: the content before its
+ * first write against the content after its last.
+ *
+ * The run is the turn's run id, which is what the transcript's file list is
+ * keyed by; a file the run wrote more than once is compared as one change.
+ */
+export function readRunFileDiff(
+  client: ApiClient,
+  sessionId: string,
+  runId: string,
+  path: string,
+): Promise<SessionFileDiff> {
+  return client.request<SessionFileDiff>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/file-diff`
+      + `?path=${encodeURIComponent(path)}`,
   );
 }
 
@@ -263,17 +399,60 @@ export async function readArtifactVersion(
   return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "" };
 }
 
-/** One workspace file's bytes, addressed by its workspace-relative path. The
- *  server resolves the path inside the session workspace and refuses escapes. */
+/**
+ * One workspace file's bytes, addressed by its workspace-relative path. The
+ * server resolves the path inside the session workspace and refuses escapes.
+ *
+ * `maxBytes` is checked against the declared length before the body is read, so
+ * a caller that only needs an image preview cannot be made to hold a very large
+ * file in memory. A response that declares no length is bounded as it streams,
+ * so a chunked or proxied file cannot slip past the same limit.
+ */
 export async function readWorkspaceFile(
   client: ApiClient,
   sessionId: string,
   path: string,
+  maxBytes?: number,
 ): Promise<DocumentBytes> {
   const response = await client.fetchStream(
     `/api/sessions/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(path)}`,
   );
-  return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "" };
+  const mediaType = response.headers.get("content-type") ?? "";
+  const declared = Number(response.headers.get("content-length"));
+  const tooLarge = () => new ApiRequestError(`File exceeds ${maxBytes} bytes`, 413, "FILE_TOO_LARGE");
+  if (maxBytes !== undefined && Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw tooLarge();
+  }
+  // A response may omit `content-length` (chunked or proxied). The bound is
+  // enforced on the bytes as they arrive, so such a file is never read whole
+  // into memory before the size is known.
+  if (maxBytes === undefined) {
+    return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType };
+  }
+  // A body-less response carries no payload; the bound is met trivially rather
+  // than falling back to a read that the limit would not see.
+  if (response.body === null) return { bytes: new Uint8Array(0), mediaType };
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, mediaType };
 }
 
 /** The server requires the id repeated back as confirmation, so a stray call

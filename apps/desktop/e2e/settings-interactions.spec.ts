@@ -995,7 +995,9 @@ test.describe("超时", () => {
     await expect(dialog.getByRole("tooltip")).toHaveCount(0);
 
     const idle = dialog.getByRole("spinbutton", { name: "网关空闲超时" });
-    await expect(idle).toHaveValue("240");
+    // The shipped default (#1821: fifteen minutes), as the fixture reports it
+    // for a data directory that never saved a setting, shown in seconds.
+    await expect(idle).toHaveValue("900");
     // Nothing is written while the field still has focus: the value on screen
     // is a draft until the reader leaves it.
     await idle.fill("90");
@@ -1252,7 +1254,7 @@ test.describe("设置对话框", () => {
     // The surface covers the whole window, so there is no corner of backdrop
     // left to click and no close control of its own: the rail's 会话 is the
     // pointer's way out, and Escape the keyboard's.
-    await expect(dialog.getByRole("button", { name: "关闭设置" })).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "关闭" })).toHaveCount(0);
     await page.getByRole("button", { name: "会话", exact: true }).click();
     await expect(dialog).toBeHidden();
   });
@@ -1278,7 +1280,7 @@ test.describe("设置对话框", () => {
     // second way out of a dialog that already has two.
     await expect(dialog.getByRole("button", { name: "保存", exact: true })).toHaveCount(0);
     await expect(dialog.getByRole("button", { name: "保存并关闭" })).toHaveCount(0);
-    await expect(dialog.getByRole("button", { name: "关闭设置" })).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "关闭" })).toHaveCount(0);
 
     // Every pane has already written what the reader did, so leaving needs no
     // confirmation step of its own.
@@ -1629,7 +1631,7 @@ test.describe("模型", () => {
     await modal.getByLabel("API key").fill("sk-test");
     await modal.getByPlaceholder("例如 deepseek-chat").fill("deepseek-chat");
     await modal.getByRole("button", { name: "测试连接" }).click();
-    await expect(modal.locator(".test-result")).toContainText("✓ 基础检查通过（12 ms）");
+    await expect(modal.locator(".test-result")).toContainText("✓ 连接成功（12 ms）");
 
     // The passing probe tested the draft, not a saved profile: it wrote
     // nothing, and it carried the values typed into the form.
@@ -1677,7 +1679,7 @@ test.describe("模型", () => {
     await modal.getByLabel("API key").fill("sk-test");
     await modal.getByPlaceholder("例如 deepseek-chat").fill("proxy-model");
     await modal.getByRole("button", { name: "测试连接" }).click();
-    await expect(modal.locator(".test-result")).toContainText("✓ 基础检查通过");
+    await expect(modal.locator(".test-result")).toContainText("✓ 连接成功");
 
     // The probe must resolve the route the reused provider already saves. The
     // form's body used to omit proxyPolicy, so the probe resolved "inherit"
@@ -1717,7 +1719,21 @@ test.describe("模型", () => {
     // The failed probe still carried the typed values, which is the only
     // reason this journey proves anything: a button that did nothing would
     // also produce no write.
+    //
+    // 取消 is a close, and the form now holds edits, so it asks first (#1837).
+    // 继续编辑 has to hand the draft back exactly as it was typed, and only
+    // 放弃 may throw it away.
     await modal.getByRole("button", { name: "取消", exact: true }).click();
+    const question = page.getByRole("dialog", { name: "放弃未保存的修改？" });
+    await expect(question).toBeVisible();
+    await expect(modal).toBeVisible();
+    await question.locator(".confirm-footer").getByRole("button", { name: "继续编辑", exact: true }).click();
+    await expect(question).toBeHidden();
+    await expect(modal.getByPlaceholder("例如 deepseek-chat")).toHaveValue("probe-cancel");
+    await expect(modal.getByLabel("基础URL")).toHaveValue("http://127.0.0.1:9/v1");
+
+    await modal.getByRole("button", { name: "取消", exact: true }).click();
+    await question.locator(".confirm-footer").getByRole("button", { name: "放弃", exact: true }).click();
     await expect(modal).toBeHidden();
     expect(providerOrModelWrites(mock)).toEqual([]);
     expect(writeCall(mock, "POST", "/api/providers/test-connection")).toMatchObject({
@@ -1740,17 +1756,32 @@ test.describe("模型", () => {
       await modal.getByLabel("API key").fill("sk-ghost");
       await modal.getByPlaceholder("例如 deepseek-chat").fill(model);
       await modal.getByRole("button", { name: "测试连接" }).click();
-      await expect(modal.locator(".test-result")).toContainText("✓ 基础检查通过");
+      await expect(modal.locator(".test-result")).toContainText("✓ 连接成功");
       return modal;
     };
 
+    // The × is the same close, so it asks too, and 放弃 is what closes.
+    const question = page.getByRole("dialog", { name: "放弃未保存的修改？" });
     const withX = await openAndProbe("probe-x");
-    await withX.getByRole("button", { name: "关闭设置", exact: true }).click();
+    await withX.getByRole("button", { name: "关闭", exact: true }).click();
+    await expect(question).toBeVisible();
+    await question.locator(".confirm-footer").getByRole("button", { name: "放弃", exact: true }).click();
     await expect(withX).toBeHidden();
     expect(providerOrModelWrites(mock)).toEqual([]);
 
+    // Escape with the form in front asks the question; a second Escape answers
+    // the question and leaves the form, and its draft, where they were.
     const withEscape = await openAndProbe("probe-escape");
     await page.keyboard.press("Escape");
+    await expect(question).toBeVisible();
+    await expect(withEscape).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(question).toBeHidden();
+    await expect(withEscape).toBeVisible();
+    await expect(withEscape.getByPlaceholder("例如 deepseek-chat")).toHaveValue("probe-escape");
+    await page.keyboard.press("Escape");
+    await expect(question).toBeVisible();
+    await question.locator(".confirm-footer").getByRole("button", { name: "放弃", exact: true }).click();
     await expect(withEscape).toBeHidden();
     expect(providerOrModelWrites(mock)).toEqual([]);
 
@@ -1774,7 +1805,7 @@ test.describe("模型", () => {
     await modal.getByLabel("API key").fill("sk-test");
     await modal.getByPlaceholder("例如 deepseek-chat").fill("deepseek-chat");
     await modal.getByRole("button", { name: "测试连接" }).click();
-    await expect(modal.locator(".test-result")).toContainText("✓ 基础检查通过");
+    await expect(modal.locator(".test-result")).toContainText("✓ 连接成功");
 
     await modal.getByRole("button", { name: "保存", exact: true }).click();
 

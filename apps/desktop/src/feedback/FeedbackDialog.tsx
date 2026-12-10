@@ -14,6 +14,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import type { ApiClient } from "../api/client.js";
 import {
   FEEDBACK_KINDS,
   FEEDBACK_MAX_BODY,
@@ -27,15 +28,22 @@ import {
   type FeedbackImage,
   type FeedbackKind,
   type FeedbackMeta,
+  type FeedbackStatus,
 } from "@sciencediscovery/operational-logging/feedback";
 import { errorIssueUrl } from "@sciencediscovery/operational-logging/diagnostics";
 
+import { buildVersionLabel } from "../app/build-identity.js";
+import { delegateExternalToShell } from "../app/shell-bridge.js";
+import { useBuildIdentity } from "../app/use-build-identity.js";
 import { useLanguage } from "../app/use-language.js";
 import { TEXT } from "../text.js";
-import { claimsEscape } from "../views/dialog-escape.js";
+import { useTabs } from "../views/use-tabs.js";
+import { useTopmostEscapeWhileOpen } from "../views/use-dialog-escape.js";
+import { FeedbackHistoryRow } from "./FeedbackHistoryRow.js";
 import { subscribeFeedbackOpen, type FeedbackSeed } from "./open.js";
 import { FEEDBACK_IMAGE_ACCEPT, prepareFeedbackImages, type ImagePrepareError } from "./feedback-images.js";
 import {
+  buildFeedbackRecord,
   clearFeedbackDraft,
   loadFeedbackDraft,
   loadFeedbackHistory,
@@ -43,20 +51,24 @@ import {
   removeFeedbackRecord,
   saveFeedbackDraft,
   saveFeedbackRecord,
+  updateFeedbackRecord,
   type FeedbackRecord,
   type FeedbackStorage,
 } from "./store.js";
-import { submitFeedback, type FeedbackFailure } from "./submit.js";
+import { fetchFeedbackStatus, submitFeedback, type FeedbackFailure } from "./submit.js";
 
 const REPRODUCIBILITY_OPTIONS = ["always", "sometimes", "once"];
 const IMPACT_OPTIONS = ["blocker", "major", "minor"];
-
-declare const __SCIENCE_DISCOVERY_BUILD__: string;
 
 type SubmitState =
   | { state: "idle" }
   | { state: "success"; receipt: string }
   | { state: "failure"; failure: FeedbackFailure };
+
+/** On opening the history tab, rows checked within this window are trusted;
+ *  everything else is refreshed, at most five at a time. */
+const STATUS_REFRESH_MS = 5 * 60 * 1000;
+const STATUS_REFRESH_LIMIT = 5;
 
 function storage(): FeedbackStorage {
   return window.localStorage;
@@ -83,11 +95,36 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function FeedbackDialog() {
+/**
+ * Open a prefilled issue draft. Under the shell it becomes a system-browser
+ * URL and no window is created; in a plain browser it is the existing blank
+ * tab with the referrer meta. Exported so the branch is testable without
+ * rendering the whole dialog.
+ */
+export function openIssueDraft(url: string): void {
+  if (delegateExternalToShell(url)) return;
+  const tabWindow = window.open("about:blank", "_blank");
+  if (!tabWindow) return;
+  tabWindow.opener = null;
+  tabWindow.document.write('<meta name="referrer" content="no-referrer">');
+  tabWindow.location.replace(url);
+}
+
+export function FeedbackDialog({ client }: { client?: Pick<ApiClient, "request"> } = {}) {
   // Re-render on a language switch so `TEXT.feedback` resolves afresh.
   const locale = useLanguage();
+  // The same identity the About page shows: the shell's version.json first,
+  // then the authenticated /health build. A plain browser has neither and the
+  // payload says "unknown" rather than the desktop bundle's 0.0.0.
+  const build = useBuildIdentity(client);
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<"compose" | "history">("compose");
+  const tabs = useTabs({
+    idBase: "feedback",
+    onChange: setTab,
+    value: tab,
+    values: ["compose", "history"] as const,
+  });
   const [seed, setSeed] = useState<FeedbackSeed | undefined>(undefined);
   const [kind, setKind] = useState<FeedbackKind>("bug");
   const [body, setBody] = useState("");
@@ -100,6 +137,8 @@ export function FeedbackDialog() {
   const [submitting, setSubmitting] = useState(false);
   const [submitState, setSubmitState] = useState<SubmitState>({ state: "idle" });
   const [history, setHistory] = useState<FeedbackRecord[]>([]);
+  const [checking, setChecking] = useState<string[]>([]);
+  const [statusNote, setStatusNote] = useState<Record<string, "failed" | "no-record">>({});
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [images, setImages] = useState<FeedbackImage[]>([]);
   const [imageError, setImageError] = useState<ImagePrepareError | undefined>(undefined);
@@ -170,17 +209,12 @@ export function FeedbackDialog() {
     setHistory(loadFeedbackHistory(storage()));
   }), []);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (!claimsEscape(event)) return;
-      if (submittingRef.current) return;
-      event.preventDefault();
-      setOpen(false);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open]);
+  // The dialog is mounted with the app and open only sometimes, so it takes its
+  // Escape token while it is open: a surface behind it — the workspace panel's
+  // full screen — stands back instead of closing underneath this one.
+  useTopmostEscapeWhileOpen(() => {
+    if (!submittingRef.current) setOpen(false);
+  }, open);
 
   useEffect(() => {
     if (!open || submitState.state !== "idle") return;
@@ -255,10 +289,11 @@ export function FeedbackDialog() {
     // Reserve on the *redacted* text: redaction runs before the payload's
     // length cap and lengthens paths and key assignments, so measuring the raw
     // description would let the cap slice off the mandatory triage lines.
-    const finalBody = `${redactFeedbackText(trimmedBody).slice(0, Math.max(0, FEEDBACK_MAX_BODY - triageSuffix.length))}${triageSuffix}`;
+    const redactedBody = redactFeedbackText(trimmedBody);
+    const finalBody = `${redactedBody.slice(0, Math.max(0, FEEDBACK_MAX_BODY - triageSuffix.length))}${triageSuffix}`;
 
     const meta: FeedbackMeta = {
-      version: typeof __SCIENCE_DISCOVERY_BUILD__ === "string" ? __SCIENCE_DISCOVERY_BUILD__ : "unknown",
+      version: buildVersionLabel(build.identity),
       os: typeof navigator === "undefined" ? "unavailable" : navigator.platform || navigator.userAgent,
       locale,
       installId: readFeedbackInstallId(storage()),
@@ -277,13 +312,13 @@ export function FeedbackDialog() {
       });
       const outcome = await submitFeedback(payload);
       if (outcome.ok) {
-        saveFeedbackRecord(storage(), {
+        saveFeedbackRecord(storage(), buildFeedbackRecord({
           receipt: outcome.receipt,
           kind,
           title: payload.title,
+          body: redactedBody,
           submittedAt: outcome.createdAt,
-          status: "submitted",
-        });
+        }));
         clearFeedbackDraft(storage());
         setHistory(loadFeedbackHistory(storage()));
         setImages([]);
@@ -300,7 +335,66 @@ export function FeedbackDialog() {
 
   function deleteRecord(receipt: string): void {
     setHistory(removeFeedbackRecord(storage(), receipt));
+    setChecking((current) => current.filter((item) => item !== receipt));
+    setStatusNote((current) => {
+      const next = { ...current };
+      delete next[receipt];
+      return next;
+    });
   }
+
+  function statusLabelFor(record: FeedbackRecord): string {
+    const note = statusNote[record.receipt];
+    if (checking.includes(record.receipt)) return fb.history.status.checking;
+    if (note === "failed") return fb.history.status.failed;
+    if (note === "no-record") return fb.history.status.noRecord;
+    return fb.history.status[record.status] ?? fb.history.status.submitted;
+  }
+
+  async function checkStatus(receipt: string): Promise<void> {
+    if (checking.includes(receipt)) return;
+    setChecking((current) => [...current, receipt]);
+    setStatusNote((current) => {
+      const next = { ...current };
+      delete next[receipt];
+      return next;
+    });
+    try {
+      const result = await fetchFeedbackStatus(receipt, readFeedbackInstallId(storage()));
+      if (result.ok) {
+        setHistory(updateFeedbackRecord(storage(), receipt, {
+          status: result.status.status,
+          result: result.status.result,
+          statusCheckedAt: new Date().toISOString(),
+        }));
+      } else {
+        setStatusNote((current) => ({
+          ...current,
+          [receipt]: result.failure === "no_record" ? "no-record" : "failed",
+        }));
+        // Throttle a failing or unknown receipt instead of retrying it on
+        // every visit; the row's refresh control still asks on demand.
+        setHistory(updateFeedbackRecord(storage(), receipt, {
+          statusCheckedAt: new Date().toISOString(),
+        }));
+      }
+    } finally {
+      setChecking((current) => current.filter((item) => item !== receipt));
+    }
+  }
+
+  useEffect(() => {
+    if (!open || tab !== "history") return;
+    const records = loadFeedbackHistory(storage());
+    const stale = records.filter((record) => (
+      !record.statusCheckedAt
+      || Date.now() - Date.parse(record.statusCheckedAt) > STATUS_REFRESH_MS
+    )).slice(0, STATUS_REFRESH_LIMIT);
+    for (const record of stale) void checkStatus(record.receipt);
+    // Only when the tab opens: a status read is a GitHub round trip, not
+    // something to repeat on every history write.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, tab]);
 
   async function addImages(files: FileList | null): Promise<void> {
     if (!files || files.length === 0 || preparingImages) return;
@@ -332,11 +426,7 @@ export function FeedbackDialog() {
   }
 
   function openIssueFromFailure(): void {
-    const tabWindow = window.open("about:blank", "_blank");
-    if (!tabWindow) return;
-    tabWindow.opener = null;
-    tabWindow.document.write('<meta name="referrer" content="no-referrer">');
-    tabWindow.location.replace(errorIssueUrl(titleForPayload(), fullText()));
+    openIssueDraft(errorIssueUrl(titleForPayload(), fullText()));
   }
 
   if (!open) return null;
@@ -353,30 +443,36 @@ export function FeedbackDialog() {
         <header className="modal-header">
           {/* No chip: the title already says what this dialog is (#1712). */}
           <h2 id="feedback-title">{fb.dialogTitle}</h2>
-          <button aria-label={fb.close} className="modal-close" onClick={close} title={fb.close} type="button">
+          <button aria-label={TEXT.dialog.close} className="modal-close" onClick={close} title={TEXT.dialog.close} type="button">
             ×
           </button>
         </header>
 
-        <div className="feedback-tabs" role="tablist">
-          <button role="tab" aria-selected={tab === "compose"} className={tab === "compose" ? "active" : undefined} type="button" onClick={() => setTab("compose")}>{fb.tab.compose}</button>
-          <button role="tab" aria-selected={tab === "history"} className={tab === "history" ? "active" : undefined} type="button" onClick={() => setTab("history")}>{fb.tab.history}</button>
+        <div {...tabs.tabListProps} className="feedback-tabs" role="tablist">
+          <button {...tabs.tabProps("compose")} className={tab === "compose" ? "active" : undefined} type="button" onClick={() => setTab("compose")}>{fb.tab.compose}</button>
+          <button {...tabs.tabProps("history")} className={tab === "history" ? "active" : undefined} type="button" onClick={() => setTab("history")}>{fb.tab.history}</button>
         </div>
 
         {tab === "history" ? (
-          <div className="feedback-history modal-body">
+          <div {...tabs.panelProps("history")} className="feedback-history modal-body">
             {history.length === 0 ? <p className="muted">{fb.history.empty}</p> : history.map((record) => (
-              <div className="feedback-history-item" key={record.receipt}>
-                <div className="feedback-history-copy">
-                  <strong className="feedback-receipt">{record.receipt}</strong>
-                  <small>{KIND_LABELS[record.kind]} · {fb.history.status.submitted} · {record.submittedAt}</small>
-                </div>
-                <button className="feedback-delete" onClick={() => deleteRecord(record.receipt)} aria-label={fb.history.delete} title={fb.history.delete} type="button">🗑</button>
-              </div>
+              <FeedbackHistoryRow
+                key={record.receipt}
+                record={record}
+                kindLabel={KIND_LABELS[record.kind]}
+                statusLabel={statusLabelFor(record)}
+                deleteLabel={fb.history.delete}
+                refreshLabel={fb.history.refresh}
+                resultLabel={fb.history.result}
+                showResult={!statusNote[record.receipt]}
+                checking={checking.includes(record.receipt)}
+                onDelete={deleteRecord}
+                onRefresh={checkStatus}
+              />
             ))}
           </div>
         ) : submitState.state === "success" ? (
-          <div className="feedback-result modal-body">
+          <div {...tabs.panelProps("compose")} className="feedback-result modal-body">
             <h3>{fb.success.title}</h3>
             <p>{fb.success.note}</p>
             <div className="feedback-receipt-banner">{submitState.receipt}</div>
@@ -388,7 +484,7 @@ export function FeedbackDialog() {
             </div>
           </div>
         ) : submitState.state === "failure" ? (
-          <div className="feedback-result feedback-failure modal-body">
+          <div {...tabs.panelProps("compose")} className="feedback-result feedback-failure modal-body">
             <h3>{FAILURE_MESSAGES[submitState.failure.code]}</h3>
             {submitState.failure.code === "duplicate" && submitState.failure.receipt ? (
               <div className="feedback-receipt-banner">{submitState.failure.receipt}</div>
@@ -413,7 +509,7 @@ export function FeedbackDialog() {
             </div>
           </div>
         ) : (
-          <div className="feedback-form modal-body">
+          <div {...tabs.panelProps("compose")} className="feedback-form modal-body">
             <div className="feedback-kind" role="radiogroup" aria-label={fb.kind.label}>
               {FEEDBACK_KINDS.map((option) => (
                 <button className={kind === option ? "active" : undefined} key={option} role="radio" aria-checked={kind === option} type="button" onClick={() => setKind(option)}>

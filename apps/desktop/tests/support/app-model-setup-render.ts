@@ -7,14 +7,15 @@ import React from "react";
 import { DEFAULT_REVIEWER_SPECIALIST_LEVEL } from "@sciencediscovery/schema";
 import { act, create, type ReactTestInstance } from "./dom-renderer.js";
 import type { ModelProfile, ModelProvider, ModelUsageBucket, Project, Session, SessionUsageSummary } from "../../src/api/types.js";
-import { GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY, SIDEBAR_STORAGE_KEY } from "../../src/state/storage.js";
+import { GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY, RIGHT_PANEL_STORAGE_KEY, SIDEBAR_STORAGE_KEY } from "../../src/state/storage.js";
 
 const [language, scenario] = process.argv.slice(2);
 assert.ok(language === "zh-CN" || language === "en");
 assert.ok(scenario);
-const initialToken = randomUUID();
+const initialToken = scenario === "auth-callback-failed" ? "" : randomUUID();
 const storage = new Map<string, string>([[GUIDE_STORAGE_KEY, "1"], [LOCALE_STORAGE_KEY, language]]);
 if (scenario === "sidebar-collapsed") storage.set(SIDEBAR_STORAGE_KEY, "0");
+if (scenario === "sidebar-and-panel") storage.set(RIGHT_PANEL_STORAGE_KEY, "1");
 const localStorage = {
   getItem: (key: string) => storage.get(key) ?? null,
   setItem: (key: string, value: string) => { storage.set(key, value); },
@@ -32,6 +33,9 @@ const fakeWindow = Object.assign(new EventTarget(), {
   clearTimeout,
 });
 const fakeDocument = Object.assign(new EventTarget(), { documentElement: { lang: "" }, visibilityState: "visible" });
+// A HUAWEI callback that failed returns to the app as a fresh page load with
+// the error in the fragment, before any local token exists.
+if (scenario === "auth-callback-failed") fakeWindow.location.hash = "#error=access_denied";
 // tsx's classic JSX transform also needs React in modules that use only named
 // hook imports. These globals exist only for this rendering child process.
 Object.assign(globalThis, { React, window: fakeWindow, document: fakeDocument, localStorage, IS_REACT_ACT_ENVIRONMENT: true });
@@ -39,6 +43,7 @@ register("./render-css-loader.mjs", import.meta.url);
 const { SESSION_STORAGE_KEY } = await import("@sciencediscovery/account-session");
 const { App } = await import("../../src/App.js");
 const { Composer } = await import("../../src/views/Composer.js");
+const { SystemSettingsDialog } = await import("../../src/views/SystemSettingsDialog.js");
 const { LoginPage } = await import("../../src/views/LoginPage.js");
 const { TEXT } = await import("../../src/text.js");
 
@@ -155,7 +160,7 @@ globalThis.fetch = async (input, init = {}) => {
   }
   else if (path === "/api/health") result = { status: "ok" };
   else if (path === "/api/models") result = data.models;
-  else if (path === "/api/specialists" || path === "/api/skills") result = [];
+  else if (path === "/api/specialists" || path === "/api/skills" || path === "/api/connectors") result = [];
   // When the scenario signs in, the credits-gateway routes are answered above.
   // A build with no account-service base never reaches them: its provider list
   // is empty and the App skips the sync.
@@ -178,8 +183,10 @@ globalThis.fetch = async (input, init = {}) => {
   else if (/^\/api\/projects\/[^/]+\/sessions$/u.test(path)) {
     const projectId = path.split("/")[3];
     assert.ok(projectId);
-    result = method === "POST" ? newSession(projectId) : data.sessions.filter(session => session.projectId === projectId);
-  } else if (/^\/api\/sessions\/[^/]+\/(artifact-outputs|files|runs)$/u.test(path)) result = [];
+const state = url.searchParams.get("state") ?? "active";
+    result = method === "POST" ? newSession(projectId) : data.sessions.filter(session => session.projectId === projectId
+      && (state === "archived" ? Boolean(session.archivedAt) : !session.archivedAt));
+  } else if (/^\/api\/sessions\/[^/]+\/(artifact-outputs|artifacts|execution-runs|files|runs)$/u.test(path)) result = [];
   // Opening a session reads its Idea Tree researches, and asks the legacy graph
   // route when there are none; both are product calls rather than unexpected
   // ones. Starting a research is not expected in these scenarios, so a POST
@@ -206,6 +213,17 @@ globalThis.fetch = async (input, init = {}) => {
     // A run's message post opens an event stream. This scenario only asserts
     // that the post happened after the token refresh, not what the run said.
     return new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
+  }
+  else if (method === "POST" && /^\/api\/sessions\/[^/]+\/restore$/u.test(path)) {
+    // 恢复. The failing scenario answers the 409 an archived write gets, so the
+    // banner's "stays put and says why" path is exercised too.
+    if (scenario === "archived-restore-fails") {
+      return Response.json({ error: "Session is archived and read-only" }, { status: 409 });
+    }
+    const restored = data.sessions.find(session => path.split("/")[3] === session.id);
+    assert.ok(restored, "restore of a Session that is not in the fixture");
+    delete restored.archivedAt;
+    result = { ...restored, messages: [] };
   }
   else if (/^\/api\/sessions\/[^/]+$/u.test(path)) result = { ...data.sessions.find(session => path.endsWith(session.id)), messages: [] };
   else {
@@ -321,6 +339,24 @@ try {
     await click(root().findByProps({ className: "side-new" }));
     assert.ok(calls.includes("POST /api/projects/inbox/sessions"));
     assertModel();
+  } else if (scenario === "specialists-refresh") {
+    assertModel();
+    const composer = root().findByType(Composer);
+    const before = composer.props.specialistsEpoch;
+    const openSettings = composer.props.onOpenSettings;
+    assert.ok(typeof before === "number");
+    assert.ok(typeof openSettings === "function");
+    await act(async () => { openSettings(); });
+    const dialog = root().findByType(SystemSettingsDialog);
+    assert.notEqual(dialog.props.group, "specialists");
+    const changeGroup = dialog.props.onGroupChange;
+    assert.ok(typeof changeGroup === "function");
+    await act(async () => { changeGroup("specialists"); });
+    const closeSettings = root().findByType(SystemSettingsDialog).props.onClose;
+    assert.ok(typeof closeSettings === "function");
+    await act(async () => { closeSettings(); });
+    assert.equal(root().findByType(Composer).props.specialistsEpoch, before + 1,
+      "visiting Experts from another settings pane must refresh the composer catalog");
   } else if (scenario === "new-project") {
     assertModel();
     // Exercise the real Composer -> App -> create-project API callback; the
@@ -408,6 +444,113 @@ try {
     } else {
       assert.equal(composerText(), "written for the draft", "the dropped draft is restored to the composer drawn now");
     }
+  } else if (scenario === "archived-session" || scenario === "archived-restore-fails") {
+    assertModel();
+    // An archived Session with **no messages**: the page falls back to the
+    // welcome screen, and the row has to be there too (#1686 review F1).
+    const archived = newSession("inbox");
+    archived.archivedAt = now;
+    await act(async () => { fakeWindow.dispatchEvent(new Event("focus")); });
+
+    const rail = root().findAllByProps({ className: "rail-item" })
+      .find(node => node.props.title === TEXT.settings.system.title);
+    assert.ok(rail, "the rail has no 设置 entry");
+    await click(rail);
+    // The group's name follows the reader's language, so match both spellings.
+    const group = root().findAllByType("button")
+      .find(node => /^(Session management|会话管理)$/u.test(text(node)));
+    assert.ok(group, "设置 has no 会话管理 group");
+    await click(group);
+    const open = root().findAllByProps({ className: "session-management-button" })[0];
+    assert.ok(open, "会话管理 has no 打开 action");
+    await click(open);
+
+    const bannerOf = () => root().findAllByProps({ className: "session-archived-banner" });
+    assert.equal(bannerOf().length, 1, "an archived empty Session shows no row, which is the case #1686 reports");
+
+    const actions = () => bannerOf()[0]!.findAllByType("button");
+    const back = actions().find(node => String(node.props.className).includes("secondary-button"));
+    const restore = actions().find(node => String(node.props.className).includes("primary-button"));
+    assert.ok(back && restore, "the row does not carry both actions");
+
+    // 返回会话管理 reopens 设置 on the list the row came from.
+    await click(back!);
+    assert.equal(root().findAllByProps({ role: "dialog" }).length, 1, "返回会话管理 did not open 设置");
+    assert.ok(
+      root().findAllByProps({ className: "session-management-button" }).length > 0,
+      "设置 did not open on the 会话管理 list",
+    );
+    const close = root().findAllByProps({ className: "settings-modal-close" })[0];
+    if (close) await click(close);
+
+    // 恢复 is one request, and the row goes because the reply leaves the archive.
+    await click(restore!);
+    assert.equal(
+      calls.filter(call => call === `POST /api/sessions/${archived.id}/restore`).length,
+      1,
+      "恢复 did not issue exactly one restore",
+    );
+    if (scenario === "archived-session") {
+      assert.equal(bannerOf().length, 0, "the row outlived the restore");
+      assert.ok(!text(root()).includes(TEXT.errors.archivedBanner),
+        "the archived sentence is still on the page after the restore");
+    } else {
+      assert.equal(bannerOf().length, 1, "a refused restore dropped the row");
+      const viewport = root().findAllByProps({ className: "toast-viewport" });
+      assert.equal(viewport.length, 1, "a refused restore said nothing");
+      assert.ok(
+        viewport.some(node => text(node).includes("archived")),
+        "the toast does not carry the server's reason",
+      );
+    }
+  } else if (scenario === "sidebar-and-panel") {
+    assertModel();
+    // #1634: the panel used to take the sidebar's place. Both columns are up on
+    // the first render now, because the stored panel flag no longer suppresses
+    // the task column.
+    const panel = () => root().findAllByProps({ className: "workspace-panel" }).length;
+    assert.ok(!shellClasses().includes("sidebar-hidden"), "the sidebar is up with the panel open");
+    assert.ok(!shellClasses().includes("workspace-hidden"), "the panel is up");
+    assert.equal(root().findAllByProps({ className: "side-new" }).length, 1, "the session column is rendered");
+    assert.equal(panel(), 1, "the panel is rendered");
+    // Folding the sidebar leaves the panel open — the move that used to close it.
+    await click(sidebarToggle(true));
+    assert.ok(shellClasses().includes("sidebar-hidden"));
+    assert.equal(panel(), 1, "folding the sidebar must not close the panel");
+    // And asking for it back leaves the panel open too.
+    await click(sidebarToggle(false));
+    assert.ok(!shellClasses().includes("sidebar-hidden"));
+    assert.equal(panel(), 1, "showing the sidebar must not close the panel");
+    assert.equal(root().findAllByProps({ className: "side-new" }).length, 1);
+  } else if (scenario === "auth-callback-failed") {
+    // The browser-served Linux build has no Electron shell to hand over the
+    // local credential. A failed HUAWEI callback arrives as a fresh page load,
+    // and this failure panel is what the reader sees; the documented token
+    // path has to be reachable from it without another reload.
+    const entryLinks = () => root().findAllByType("button")
+      .filter(node => text(node) === TEXT.login.localTokenLink);
+    await waitFor(() => entryLinks().length >= 1, "the local token entry on the failure panel");
+    assert.ok(text(root()).includes(TEXT.login.errorBody), "the failure panel is not the page that landed");
+    await click(entryLinks()[0]!);
+    assert.ok(text(root()).includes(TEXT.login.localTokenTitle), "the token form did not open");
+    assert.ok(text(root()).includes(TEXT.login.localTokenBody), "the token form is missing the location hint");
+    // Submitting a valid token has to release the callback latch as well:
+    // otherwise boot becomes ready behind a settling branch that still renders
+    // the sign-in page, with the token form already gone. One configured model
+    // keeps this about the latch rather than the first-run model wizard.
+    data.models = [first];
+    const tokenInput = root().findByType("input");
+    const onChange = tokenInput.props.onChange as ((event: { target: { value: string } }) => void) | undefined;
+    assert.ok(typeof onChange === "function");
+    await act(async () => { onChange({ target: { value: "pasted-local-token" } }); });
+    const onSubmit = root().findByType("form").props.onSubmit as ((event: { preventDefault: () => void }) => void) | undefined;
+    assert.ok(typeof onSubmit === "function");
+    await act(async () => { onSubmit({ preventDefault: () => {} }); });
+    const onWorkspace = () => root().findAllByType("div")
+      .some(node => String(node.props.className ?? "").split(" ").includes("app-shell"));
+    await act(async () => {
+      await waitFor(onWorkspace, "the workspace after a pasted token", 15_000);
+    });
   } else assert.fail(`Unknown scenario: ${scenario}`);
   assert.equal(fakeDocument.documentElement.lang, language);
   assert.deepEqual(unexpected, []);

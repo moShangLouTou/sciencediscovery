@@ -139,20 +139,26 @@ describe("the settings rows that keep their explanation painted", () => {
     // The whole allowance, per file: four status rows plus the restart clause in
     // the sandbox block, the prerequisite, and the five inherited rows.
     assert.equal(byFile("SandboxDirectSettings.tsx").length, 5, "the sandbox block's visible rows changed");
-    assert.equal(byFile("WebSearchSettings.tsx").length, 1, "the web-search block's visible rows changed");
+    assert.equal(byFile("WebSearchSettings.tsx").length, 2, "the web-search block's visible rows changed");
     assert.equal(byFile("IdeaTreeOverrideDialog.tsx").length, 5, "the override card's visible rows changed");
-    assert.equal(visible.length, 11, `the always-visible allowance changed: ${visible.map((row) => row.tag).join(" ; ")}`);
+    assert.equal(visible.length, 12, `the always-visible allowance changed: ${visible.map((row) => row.tag).join(" ; ")}`);
   });
 
   it("leaves every other hinted row behind the mark", () => {
     const rows = allRowTags().filter((row) => WITH_HINT(row.tag));
-    // 32 row hints in the settings pages plus 5 in the idea-tree override card.
+    // 34 row hints in the settings pages plus 5 in the idea-tree override card.
     // (The 33rd `hint=` the issue counted is `SettingsModal`'s title subtitle in
     // ModelSettings, which is a dialog's one-line purpose, not a row control's
-    // explanation — it is not a Row and stays where it is.) The 11 above stay
-    // painted; the rest must not.
-    assert.equal(rows.length, 37, "a Row gained or lost a hint");
+    // explanation — it is not a Row and stays where it is.) 设置 › 关于 adds
+    // two hidden `<Row>` tags: the shared value-row helper used by version,
+    // build time and platform, plus the commit row with its link. The native Web
+    // matrix adds two hidden hints: the DeepSeek opt-in and its paid row's
+    // inactive state. Its reader row keeps its line painted when the stored
+    // choice cannot run (a prerequisite) and when DeepSeek fetch costs money
+    // (the answer to "why is this different"), so it counts as a visible row.
+    // The 12 above stay painted; the rest must not.
+    assert.equal(rows.length, 42, "a Row gained or lost a hint");
     const hidden = rows.filter((row) => !VISIBLE(row.tag));
-    assert.equal(hidden.length, 26, "a hint escaped the mark without joining the allowance");
+    assert.equal(hidden.length, 30, "a hint escaped the mark without joining the allowance");
   });
 });

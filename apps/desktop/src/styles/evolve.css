@@ -106,6 +106,37 @@
   overflow-wrap: anywhere;
 }
 
+/* A notice about fewer attempts is not a failure: a run that still succeeded
+   keeps the neutral hint tone, and the card wraps to hold it (#1669 review). */
+.evolve-run-notice {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--text-hint);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.evolve-run-card.has-evolve-notice {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-height: 60px;
+  height: auto;
+  padding: 8px 16px;
+}
+
+.evolve-run-card.has-evolve-notice .evolve-run-open {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.evolve-dropped-reasons {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--text-hint);
+  font-size: 12px;
+}
+
 .evolve-run-retry {
   flex: 0 0 auto;
   height: 28px;
@@ -412,7 +443,7 @@
 }
 
 /* The fields are what scroll; the footer is outside this box. A short window
-   used to put 开始设计 below the fold, which made the form's one action the
+   used to put 填入输入框 below the fold, which made the form's one action the
    last thing a reader could find. */
 .evolve-create-scroll {
   flex: 1 1 auto;
@@ -2250,13 +2281,15 @@
 
 .evolve-checkpoint-confirm:hover:not(:disabled) { background: #000; border-color: #000; }
 
-.evolve-checkpoint-adjust {
+.evolve-checkpoint-adjust,
+.evolve-checkpoint-cancel {
   border: 1px solid #595959;
   background: var(--surface);
   color: var(--text-strong);
 }
 
-.evolve-checkpoint-adjust:hover:not(:disabled) { background: var(--surface-subtle); }
+.evolve-checkpoint-adjust:hover:not(:disabled),
+.evolve-checkpoint-cancel:hover:not(:disabled) { background: var(--surface-subtle); }
 
 /* 需要调整 writes the change in the card, under a label, so the change is
    described where the step is. */

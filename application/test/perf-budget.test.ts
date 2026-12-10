@@ -28,6 +28,7 @@ import {
   splitSessions,
   sessionKind,
   componentDurations,
+  firstChatAccounting,
   COMPONENT_NAMES,
 } from "../scripts/lib/parse-perf-timeline.mjs";
 import {
@@ -52,7 +53,12 @@ function durationRows(session) {
 // Shape-exact synthetic logs: real line shapes (timestamped relay lines,
 // bare pipe-flush lines, multi-word shell events, warmup 200) with the
 // 2026-11-24 measured timings, so judged rows land on the same numbers
-// the budget file was built from.
+// the budget file was built from. The api-domain lines at the tail are
+// the D1 contract shapes (services/api/src/agent-run/sd-perf.ts writes
+// them to dataDir/logs/api.log; the smoke collector concatenates that
+// file after the shell.log delta) — their timings carry the DESIGN
+// budget values (first) / plausible values under the warm table (warm),
+// not 2026-11-24 measurements: the instrumentation postdates that log.
 function syntheticFirstSession() {
   const lines = [
     "2026-11-24T12:07:34.353Z [perf] module-load elapsed=0ms",
@@ -82,6 +88,37 @@ function syntheticFirstSession() {
     "2026-11-24T12:07:53.255Z [perf] loadUi elapsed=18899ms",
     "2026-11-24T12:07:53.259Z [perf] loadUi-loadURL elapsed=18903ms ui=http://127.0.0.1:4310",
     "2026-11-24T12:07:54.389Z [warmup] first-chat /api/mcp/sources/reload -> 200",
+    // First-chat S5.1-S5.3c (api domain, concatenated from api.log). The
+    // wall-clock gaps are the first-table baselines exactly (100/200/1500/
+    // 500/800ms), so the tight baseline test pins them.
+    "2026-11-24T12:07:56.000Z INFO [api] event=sd-perf component=run-enqueue phase=enter elapsed=0ms",
+    "2026-11-24T12:07:56.100Z INFO [api] event=sd-perf component=run-enqueue phase=done elapsed=100ms",
+    "2026-11-24T12:07:56.200Z INFO [api] event=sd-perf component=run-schedule phase=enter elapsed=0ms",
+    "2026-11-24T12:07:56.400Z INFO [api] event=sd-perf component=run-schedule phase=done elapsed=200ms",
+    "2026-11-24T12:07:56.500Z INFO [api] event=sd-perf component=agent-build phase=enter elapsed=0ms",
+    "2026-11-24T12:07:56.500Z INFO [api] event=sd-perf component=skills-list phase=enter elapsed=0ms",
+    "2026-11-24T12:07:57.000Z INFO [api] event=sd-perf component=skills-list phase=done elapsed=500ms",
+    "2026-11-24T12:07:57.100Z INFO [api] event=sd-perf component=skills-import phase=enter elapsed=0ms",
+    "2026-11-24T12:07:57.900Z INFO [api] event=sd-perf component=skills-import phase=done elapsed=800ms",
+    "2026-11-24T12:07:58.000Z INFO [api] event=sd-perf component=agent-build phase=done elapsed=1500ms",
+    // First-chat S5.4/5.6/5.7 (D2, model-gateway): model-dispatch and
+    // first-byte pair the request-open enter with their phase done
+    // (wall-clock gaps 2000/3000ms, the baselines); recording-done is a
+    // phase-local pair (1000ms) — recording cost, independent of model
+    // latency.
+    "2026-11-24T12:07:58.100Z INFO [api] event=sd-perf component=model-dispatch phase=enter elapsed=0ms",
+    "2026-11-24T12:07:58.100Z INFO [api] event=sd-perf component=first-byte phase=enter elapsed=0ms",
+    "2026-11-24T12:08:00.100Z INFO [api] event=sd-perf component=model-dispatch phase=done elapsed=2000ms",
+    "2026-11-24T12:08:01.100Z INFO [api] event=sd-perf component=first-byte phase=done elapsed=3000ms",
+    "2026-11-24T12:08:01.200Z INFO [api] event=sd-perf component=recording-done phase=enter elapsed=0ms",
+    "2026-11-24T12:08:02.200Z INFO [api] event=sd-perf component=recording-done phase=done elapsed=1000ms",
+    // First-chat END-TO-END close (one-shot mark, not a pair half). Placed at
+    // 12:08:08.000 — exactly 12000ms after run-enqueue's enter, which is the
+    // first-chat-e2e baseline. The window then splits into the disjoint
+    // partition with residual 0: 100(enqueue) + 100(gap) + 200(schedule) +
+    // 100(gap) + 1500(build) + 100(gap) + 3000(first-byte) + 6900(tail) =
+    // 12000. The residual assertion in perf-budget.test.ts holds this.
+    "2026-11-24T12:08:08.000Z INFO [api] event=sd-perf component=first-chat-run-end phase=mark elapsed=12000ms",
   ];
   const events = parsePerfTimeline(lines.join("\n"));
   return splitSessions(events)[0];
@@ -111,6 +148,32 @@ function syntheticWarmSession() {
     "2026-11-24T12:10:36.854Z [perf] loadUi elapsed=8601ms",
     "2026-11-24T12:10:36.858Z [perf] loadUi-loadURL elapsed=8607ms ui=http://127.0.0.1:4310",
     "2026-11-24T12:10:37.236Z [warmup] first-chat /api/mcp/sources/reload -> 200",
+    // First-chat S5.1-S5.3c (api domain, concatenated from api.log after
+    // the shell.log delta). Warm-table baselines are identical to the
+    // first table for these five components.
+    "2026-11-24T12:10:38.000Z INFO [api] event=sd-perf component=run-enqueue phase=enter elapsed=0ms",
+    "2026-11-24T12:10:38.100Z INFO [api] event=sd-perf component=run-enqueue phase=done elapsed=100ms",
+    "2026-11-24T12:10:38.200Z INFO [api] event=sd-perf component=run-schedule phase=enter elapsed=0ms",
+    "2026-11-24T12:10:38.400Z INFO [api] event=sd-perf component=run-schedule phase=done elapsed=200ms",
+    "2026-11-24T12:10:38.500Z INFO [api] event=sd-perf component=agent-build phase=enter elapsed=0ms",
+    "2026-11-24T12:10:38.500Z INFO [api] event=sd-perf component=skills-list phase=enter elapsed=0ms",
+    "2026-11-24T12:10:39.000Z INFO [api] event=sd-perf component=skills-list phase=done elapsed=500ms",
+    "2026-11-24T12:10:39.100Z INFO [api] event=sd-perf component=skills-import phase=enter elapsed=0ms",
+    "2026-11-24T12:10:39.900Z INFO [api] event=sd-perf component=skills-import phase=done elapsed=800ms",
+    "2026-11-24T12:10:40.000Z INFO [api] event=sd-perf component=agent-build phase=done elapsed=1500ms",
+    // First-chat S5.4/5.6/5.7 (D2, model-gateway): request-open enters for
+    // model-dispatch/first-byte (gaps 2000/3000ms = warm baselines);
+    // recording-done phase-local pair (1000ms).
+    "2026-11-24T12:10:40.100Z INFO [api] event=sd-perf component=model-dispatch phase=enter elapsed=0ms",
+    "2026-11-24T12:10:40.100Z INFO [api] event=sd-perf component=first-byte phase=enter elapsed=0ms",
+    "2026-11-24T12:10:42.100Z INFO [api] event=sd-perf component=model-dispatch phase=done elapsed=2000ms",
+    "2026-11-24T12:10:43.100Z INFO [api] event=sd-perf component=first-byte phase=done elapsed=3000ms",
+    "2026-11-24T12:10:43.200Z INFO [api] event=sd-perf component=recording-done phase=enter elapsed=0ms",
+    "2026-11-24T12:10:44.200Z INFO [api] event=sd-perf component=recording-done phase=done elapsed=1000ms",
+    // First-chat END-TO-END close (see the first-session note): 12000ms after
+    // this session's run-enqueue enter, so the disjoint partition reconciles
+    // with residual 0 here too.
+    "2026-11-24T12:10:50.000Z INFO [api] event=sd-perf component=first-chat-run-end phase=mark elapsed=12000ms",
   ];
   const events = parsePerfTimeline(lines.join("\n"));
   return splitSessions(events)[0];
@@ -231,7 +294,9 @@ test("judgeSession judges first sessions with the first table", () => {
   assert.equal(judged.kind, "first");
   assert.equal(judged.summary.hang, 0);
   assert.equal(judged.summary.regression, 0);
-  assert.equal(judged.summary.ok, 10);
+  // 19 = the 18 measured/designed components plus first-chat-e2e, the
+  // end-to-end window the disjoint partition reconciles against.
+  assert.equal(judged.summary.ok, 19);
 });
 
 test("judgeSession judges warm sessions with the warm table", () => {
@@ -239,7 +304,7 @@ test("judgeSession judges warm sessions with the warm table", () => {
   assert.equal(judged.kind, "warm");
   assert.equal(judged.summary.hang, 0);
   assert.equal(judged.summary.regression, 0);
-  assert.equal(judged.summary.ok, 9);
+  assert.equal(judged.summary.ok, 18);
 });
 
 // ---------------------------------------------------------------------------
@@ -540,6 +605,41 @@ test("an in-place first session (win32) does not hang on the missing unpack pair
 });
 
 // ---------------------------------------------------------------------------
+// verdict: pure launch smoke (D6 round 2) — no chat, no first-chat hangs
+
+test("a no-chat session skips first-chat segments instead of hanging (D6)", () => {
+  // Round 2 of the warm-start smoke relaunches the app but sends no chat:
+  // zero api-domain events. Judging the absent first-chat pairs as hang
+  // would false-red every healthy second launch (13 hang rows). The
+  // exemption is evidence-driven: NO api enter event at all = no chat
+  // happened; a session WITH an enter but a missing done still hangs.
+  const warm = syntheticWarmSession();
+  const noChat = warm.filter((e) => e.domain !== "api");
+  const judged = judgeSession(noChat);
+  assert.equal(judged.kind, "warm");
+  const apiRow = judged.rows.find((r) => r.component === "run-enqueue");
+  assert.equal(apiRow.verdict, "skipped");
+  assert.match(apiRow.note, /no chat/);
+  assert.equal(judged.summary.hang, 0, "a no-chat launch is healthy");
+  assert.equal(judged.summary.skipped, 9, "all 9 first-chat rows skipped (8 segments + the e2e window)");
+});
+
+test("a chat that started but never finished still hangs (exemption is not a loophole)", () => {
+  // The exemption keys on NO api enter at all. Keep the enters, drop every
+  // close — the dones AND the terminal mark (a run stuck mid-first-chat
+  // never reaches its terminal transition, so it writes no mark): that is
+  // the W25 shape and must stay a hang — the exemption can never swallow a
+  // real stuck run.
+  const warm = syntheticWarmSession();
+  const startedUnfinished = warm.filter((e) =>
+    !(e.domain === "api" && (e.event.endsWith("-done") || e.event.endsWith("-mark"))));
+  const judged = judgeSession(startedUnfinished);
+  const apiRow = judged.rows.find((r) => r.component === "run-enqueue");
+  assert.equal(apiRow.verdict, "hang", "an entered-but-never-done pair is a hang, never skipped");
+  assert.equal(judged.summary.hang, 9, "8 segments + the e2e window all hang when no close ever lands");
+});
+
+// ---------------------------------------------------------------------------
 // parser: shell-ui pairs same-origin events (F5)
 
 test("shell-ui uses loadUi-loadURL (SD_PERF origin), never the legacy loadUi line", () => {
@@ -672,4 +772,189 @@ test("every budget component exists in the parser's pair table", () => {
       );
     }
   }
+});
+
+test("the budget header separates measured baselines from design placeholders", () => {
+  // The header used to say every baseline was measured on the 2026-11-24 log.
+  // Eight of the eighteen first-session components did not exist on that log:
+  // the api-domain instrumentation was added by this work, after it. A budget
+  // file that misstates its own provenance is worse than an uncalibrated one —
+  // a reader (or a reviewer) has no way to tell which numbers to trust, and
+  // #1770 finding 2 (real hardware measures agent-build 3x the design value)
+  // looks like a regression report instead of an expected placeholder.
+  const budget = JSON.parse(readFileSync(join(here, "..", "scripts", "perf-budget.json"), "utf8"));
+  const source: string = budget.source;
+
+  // it must name both provenances...
+  assert.match(source, /SHELL-domain/i, "the header names the measured shell-domain baselines");
+  assert.match(source, /API-domain/i, "the header names the api-domain baselines separately");
+  assert.match(source, /DESIGN budget values/i, "the api-domain values are declared as design values");
+  assert.match(source, /NOT measurements/i, "and explicitly not measurements from that log");
+  // ...and explain WHY they cannot be measurements (the instrumentation
+  // postdates the log). Without the reason the claim is unfalsifiable.
+  assert.match(source, /postdates/i, "the header gives the reason the api domain has no measured values");
+
+  // the split is not cosmetic: prove the api-domain components really are a
+  // distinct set, so a future edit that drops the caveat while leaving eight
+  // unmeasured baselines in place fails here.
+  const apiDomain = [
+    "run-enqueue", "run-schedule", "agent-build", "skills-list",
+    "skills-import", "model-dispatch", "first-byte", "recording-done",
+  ];
+  // first-chat-e2e is api-domain too, but it is NOT one of the eight
+  // segments: it is the whole window they sit inside. Kept in its own list
+  // so "eight segments" stays a true statement about the segment set while
+  // the window is still accounted for in the provenance split below.
+  const e2eWindow = ["first-chat-e2e"];
+  const first = budget.sessions.first;
+  for (const component of apiDomain) {
+    assert.ok(first[component], `${component}: api-domain baseline must stay in the first table`);
+  }
+  assert.equal(apiDomain.length, 8, "the api domain is eight components — the number the header refers to");
+  for (const component of e2eWindow) {
+    assert.ok(first[component], `${component}: the end-to-end window baseline must stay in the first table`);
+  }
+  // the shell domain is the rest; together they cover the table exactly, so
+  // neither list can drift out of sync with the file without this failing.
+  const all = Object.keys(first);
+  assert.equal(all.length, 19, "19 first-session components: 10 measured + 8 design segments + 1 design window");
+  for (const component of all) {
+    assert.ok(
+      apiDomain.includes(component) || e2eWindow.includes(component) || /^(shell-boot|unpack|runner-ready|memory-graph-ready|evolve-ready|api-ready|jw-ready|agent-ready|shell-ui|warmup-done)$/.test(component),
+      `${component}: not in either declared provenance group — the header's split no longer covers the table`,
+    );
+  }
+  // the window's budget must stay a DESIGN line and say so, with the reason
+  // no sum-of-segments derivation was used (nested, not additive).
+  assert.match(source, /first-chat-e2e/i, "the header accounts for the end-to-end window budget");
+  assert.match(source, /nested, not additive/i, "and states why it is not the sum of the segments");
+  assert.match(source, /residual 0/i, "and names the reconciliation the gate holds to");
+});
+
+// ---------------------------------------------------------------------------
+// first-chat accounting: end-to-end vs the parts, reconciled
+//
+// The claim "the end-to-end time and the component times add up" is only
+// worth anything if it is CHECKED. The eight first-chat segments do not add
+// up to the window and never could — agent-build wraps skills-list and
+// skills-import, first-byte contains model-dispatch (one streamStarted
+// origin), recording-done sits in the tail. firstChatAccounting() splits the
+// window into a DISJOINT partition (segments + explicitly named idle gaps)
+// so the equality holds by construction, and these tests pin it.
+
+test("the disjoint partition reconciles with the end-to-end window (residual 0)", () => {
+  for (const [label, session] of [["first", syntheticFirstSession()], ["warm", syntheticWarmSession()]]) {
+    const acct = firstChatAccounting(session);
+    assert.equal(acct.complete, true, `${label}: the fixture covers every partition part`);
+    assert.ok(acct.windowMs > 0, `${label}: window measured`);
+    // the whole point: parts sum to the window, exactly, no rounding slack.
+    assert.equal(acct.sumMs, acct.windowMs, `${label}: sum of parts must equal the window`);
+    assert.equal(acct.residualMs, 0, `${label}: residual must be 0 — unaccounted time is a bug, not noise`);
+  }
+});
+
+test("the eight raw segments do NOT sum to the window (nesting is why)", () => {
+  // Pins the reason the accounting table exists. If a future refactor ever
+  // makes the eight segments additive (someone un-nests skills-* out of
+  // agent-build, or splits the first-byte origin), this goes red and the
+  // partition table needs revisiting — which is the right prompt, because
+  // the doc comments then describe a shape that no longer holds.
+  const session = syntheticFirstSession();
+  const rows = durationRows(session);
+  const eight = [
+    "run-enqueue", "run-schedule", "agent-build", "skills-list",
+    "skills-import", "model-dispatch", "first-byte", "recording-done",
+  ].reduce((acc, c) => acc + rows[c], 0);
+  const acct = firstChatAccounting(session);
+  assert.notEqual(eight, acct.windowMs, "the sum of the eight segments must not equal the window");
+
+  // Two independent reasons, both pinned:
+  // (a) NESTING inflates the raw sum — four of the eight sit inside another
+  //     segment, so they are counted twice. Removing them from the raw sum
+  //     must leave EXACTLY the four non-nested top-level segments.
+  const nestedSum = acct.nested.reduce((acc, n) => acc + n.ms, 0);
+  const topLevel = ["run-enqueue", "run-schedule", "agent-build", "first-byte"]
+    .reduce((acc, c) => acc + rows[c], 0);
+  assert.equal(eight - nestedSum, topLevel, "stripping the nested four must leave the top-level four");
+  assert.ok(nestedSum > 0, "the nested segments are what makes the raw sum double-counted");
+
+  // (b) UNMETERED stretches make the raw sum LARGER or SMALLER than the
+  //     window depending on their size — here the three gaps and the long
+  //     post-TTFT tail are not in the eight at all, and the tail alone
+  //     (6900ms) outweighs the 4300ms of double-counted nesting, so the
+  //     raw sum lands BELOW the window. That is the honest shape: the two
+  //     errors do not cancel, which is exactly why summing eight numbers
+  //     could never be trusted as "the end-to-end time".
+  assert.ok(eight < acct.windowMs, "double-counting is outweighed by the unmetered tail and gaps");
+  const gaps = acct.parts.filter((p) => p.kind === "gap").reduce((acc, p) => acc + p.ms, 0);
+  assert.equal(
+    acct.sumMs,
+    topLevel + gaps + (acct.parts.find((p) => p.key === "tail:first-byte->run-end").ms),
+    "the partition is exactly: top-level segments + named gaps + the post-TTFT tail",
+  );
+});
+
+test("nested segments are reported with their enclosing part", () => {
+  const acct = firstChatAccounting(syntheticFirstSession());
+  const byKey = Object.fromEntries(acct.nested.map((n) => [n.key, n]));
+  // the containment is the whole story, so it has to be stated, not implied
+  assert.equal(byKey["skills-list"].inside, "agent-build");
+  assert.equal(byKey["skills-import"].inside, "agent-build");
+  assert.equal(byKey["model-dispatch"].inside, "first-byte");
+  assert.equal(byKey["recording-done"].inside, "tail:first-byte->run-end");
+  for (const n of acct.nested) assert.ok(n.ms > 0, `${n.key} measured inside ${n.inside}`);
+});
+
+test("every named idle gap is a real part, not a placeholder", () => {
+  // The gaps are the time the product spends between instrumented segments.
+  // They are named parts BECAUSE leaving them unnamed is what made "the
+  // components do not add up" look like a measurement bug. Each must be
+  // present in the partition with a measured value.
+  const acct = firstChatAccounting(syntheticFirstSession());
+  const gaps = acct.parts.filter((p) => p.kind === "gap");
+  assert.equal(gaps.length, 3, "enqueue->schedule, schedule->build, build->first-byte");
+  for (const gap of gaps) assert.ok(gap.ms >= 0, `${gap.key} must be measured, not invented`);
+  // the fixture sets each hand-off to exactly 100ms (the api lines are 100ms
+  // apart across every seam), so a silently-broken pair shows up here.
+  for (const gap of gaps) assert.equal(gap.ms, 100, `${gap.key} measures the real seam`);
+});
+
+test("an incomplete accounting reports null, never a guessed total", () => {
+  // The stall shape: the run never reached its terminal transition, so no
+  // mark exists. A partial sum compared against a missing window would be
+  // the "looks measured, means nothing" failure the verdict layer refuses
+  // everywhere else — so complete is false and every total is null.
+  const session = syntheticFirstSession().filter((e) => e.event !== "first-chat-run-end-mark");
+  const acct = firstChatAccounting(session);
+  assert.equal(acct.complete, false);
+  assert.equal(acct.windowMs, null);
+  assert.equal(acct.sumMs, null, "a partial sum must never be published as the total");
+  assert.equal(acct.residualMs, null);
+  assert.ok(acct.missing.some((m) => /first-chat-run-end-mark/.test(m)), "the missing event is named");
+});
+
+test("a missing interior event names the part it broke", () => {
+  const session = syntheticFirstSession().filter((e) => e.event !== "run-schedule-done");
+  const acct = firstChatAccounting(session);
+  assert.equal(acct.complete, false);
+  assert.ok(acct.missing.some((m) => /run-schedule/.test(m)), "the broken part is named in missing[]");
+});
+
+test("the e2e window is judged against its own budget line", () => {
+  const judged = judgeSession(syntheticFirstSession());
+  const row = judged.rows.find((r) => r.component === "first-chat-e2e");
+  assert.ok(row, "the end-to-end window must be a judged row, not a parser-only artifact");
+  assert.equal(row.verdict, "ok");
+  assert.equal(row.durationMs, 12000, "the fixture's window equals the design baseline");
+});
+
+test("the e2e window hangs when the run never terminates (no mark)", () => {
+  // The user-facing stall: the chat was accepted and never finished. The
+  // segments may all be healthy (the first turn answered) and the window
+  // must still be red — a missing terminal transition IS the hang signal.
+  const session = syntheticFirstSession().filter((e) => e.event !== "first-chat-run-end-mark");
+  const judged = judgeSession(session);
+  const row = judged.rows.find((r) => r.component === "first-chat-e2e");
+  assert.equal(row.verdict, "hang", "an unfinished run is a hang on the window even when every segment passed");
+  assert.match(row.missing, /first-chat-run-end-mark/);
 });

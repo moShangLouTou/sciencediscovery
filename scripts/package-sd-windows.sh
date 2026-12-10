@@ -57,6 +57,11 @@
 #      下载会 fetch failed —— 预检会提前警告；救援法：把任一旧 checkout 的
 #      .tmp/runner-sea-build/.downloads/*.tar.xz 复制到本仓库同路径（文件名与
 #      manifest 一致，SHA256 自动校验，即跳过下载）。
+#   8. 仓库目录不能太深。Windows 文件路径上限 260 字符；dist 阶段 PyInstaller 要把
+#      jw 包里最深的文件复制到 application\build\... 下，仓库目录超过 45 字符左右
+#      （精确值由预检按实测数据算出）就会在跑完 40 分钟后以 FileNotFoundError 失败。
+#      预检会提前拦截并提示；解法是把仓库放到短目录（如 D:\sdpkg）。
+#      git 的 core.longpaths 对此无效（它只管 git 检出，不管 Python 写文件）。
 #
 # 版本号备忘：产物名 = artifactName 模板（electron-builder.yml），其中 ${version} 直接
 # 展开 application/package.json 的 version（含 rc 连字符形式，如 0.5.0-rc1）。
@@ -154,9 +159,48 @@ do_check() {
   # 合并视图读取（system -> global -> local 继承）；只查 --global 会把
   # system 层已开启的机器误判为未开启
   if [[ "$(git -C "$REPO" config core.longpaths 2>/dev/null || true)" == "true" ]]; then
-    pass "core.longpaths" "true"
+    pass "core.longpaths" "true（仅管 git 检出；Python/PyInstaller 写文件不受它保护，见下一项）"
   else
     bad "core.longpaths" "未开启（git config --global core.longpaths true）"
+  fi
+
+  # 构建期路径长度：Windows 对文件路径有 260 字符上限（可用 259）。dist 阶段
+  # PyInstaller 要把 jw 包里最深的文件复制到
+  #   <仓库>\application\build\resources\backend\jw\frozen\sd-jw\sd-jw\<包内相对路径>
+  # 包内相对路径实测最长 155 字符，前缀 57 字符，所以仓库目录超过 45 字符必然失败
+  # （报 FileNotFoundError，但源文件其实存在）。失败发生在 dist 阶段——跑完 40 分钟
+  # 才暴露，且 PyInstaller 的真实报错会被 jw 的日志挤出截断窗口（见 assemble
+  # 5.5）。这里提前到预检，5 秒内给出明确提示。
+  # 注意：git 的 core.longpaths 对这一步无效，PyInstaller 走的是 Python 的 open()。
+  # 上限不在这里写死：由 application/scripts/lib/freeze-build-guards.mjs 用实测的
+  # 前缀与最深相对路径算出（jw 包变深时只改那一处），测试也钉住了这几个数字。
+  # 模块路径必须走 file:// URL：Windows 上 Node 的 ESM 解析器会把 "D:/..." 开头的
+  # "D:" 当成 URL scheme 而拒绝（ERR_UNSUPPORTED_ESM_URL_SCHEME，assemble 5.5 同一个坑）。
+  # 读不到就按硬失败处理，不回退到任何写死的数字——回退会让上限与模块脱钩。
+  # 例外：Windows 长路径支持已开启时（注册表 LongPathsEnabled=1）Python 不受 260
+  # 限制，此时只提示不拦截。
+  local repo_len="${#REPO_WIN}" repo_max long_paths=0
+  if ! repo_max="$(node --input-type=module -e "
+      import { pathToFileURL } from 'node:url';
+      const { maxCheckoutRootLength } = await import(pathToFileURL(process.argv[1]).href);
+      process.stdout.write(String(maxCheckoutRootLength()));
+    " -- "$(cygpath -m "$REPO")/application/scripts/lib/freeze-build-guards.mjs" 2>/dev/null)"; then
+    bad "仓库路径长度" "无法从 $(cygpath -m "$REPO")/application/scripts/lib/freeze-build-guards.mjs 读取上限（需要 Node >= 18 且该文件存在），不能判断仓库目录是否过深"
+    repo_max=""
+  fi
+  if command -v reg.exe >/dev/null 2>&1; then
+    local reg_out
+    reg_out=$(reg.exe query "HKLM\SYSTEM\CurrentControlSet\Control\FileSystem" //v LongPathsEnabled 2>/dev/null | tr -d '\r' | grep -i "LongPathsEnabled" || true)
+    [[ "$reg_out" =~ 0x1 ]] && long_paths=1
+  fi
+  if [[ -z "$repo_max" ]]; then
+    :  # 已按硬失败记录，上面已输出 [FAIL]
+  elif (( repo_len <= repo_max )); then
+    pass "仓库路径长度" "${repo_len} 字符（上限 ${repo_max}，当前余量 $((repo_max - repo_len))）"
+  elif (( long_paths )); then
+    pass "仓库路径长度" "${repo_len} 字符，超过常规上限 ${repo_max}，但系统已开启长路径支持"
+  else
+    bad "仓库路径长度" "${repo_len} 字符，超过上限 ${repo_max} —— dist 阶段 PyInstaller 复制文件会失败。请把仓库放到更短的目录（如 D:\\sdpkg），或开启 Windows 长路径支持（注册表 LongPathsEnabled=1）后重试"
   fi
   # dist 仅消费已构建的 Runner SEA，application 的 dist 命令会检查它们。
   if [[ "$START_AT" != "dist" ]]; then
@@ -226,8 +270,9 @@ do_data() {
   if stage_done data "$fp" && [[ -f "$DATA/envs/sd-services/pyvenv.cfg" \
       && -f "$DATA/jiuwenswarm/src/.venv/pyvenv.cfg" \
       && -f "$DATA/jiuwenswarm/src/.sciencediscovery-patches.json" \
-      && -f "$DATA/scientific-envs/bin/micromamba.exe" ]]; then
-    log "== data: 跳过（uv.lock/jw 补丁未变且产物齐全） =="; return 0
+      && -f "$DATA/scientific-envs/bin/micromamba.exe" ]] \
+      && "$DATA/envs/sd-services/Scripts/python.exe" -c "import PyInstaller" >/dev/null 2>&1; then
+    log "== data: 跳过（uv.lock/jw 补丁未变且产物齐全，PyInstaller 在位） =="; return 0
   fi
   log "== data: sd-services venv（uv sync --locked --extra candidates，Python 按 .python-version=3.12） =="
   mkdir -p "$DATA/envs"
@@ -236,14 +281,41 @@ do_data() {
   # 安装包内的演进功能整块不可用
   UV_PROJECT_ENVIRONMENT="$(cygpath -w "$DATA/envs/sd-services")" \
     uv sync --project "$REPO" --locked --extra candidates
+  # [W39] assemble §5.5b 的冻结构建从 STAGED services venv 跑 `python -m
+  # PyInstaller`（build contract 同 jw 侧），但 root 是 virtual workspace
+  # （无 [project]），uv.lock 里根本没有 PyInstaller——`uv sync --locked` 不会装
+  # 它。r22 fresh tree 首踩：assemble 死在 "No module named PyInstaller"
+  # （pre-r22 的旧 data 目录 venv 是 SIZEOPT 拆分前手工装过才碰巧能跑）。
+  # 与 08017bca（jw 侧同构修复）对齐：sync 之后显式装这一件构建工具。
+  # 版本对齐 jw 侧 uv.lock 的 pin（6.20.0 + 2026.4），assemble 对 services
+  # venv 无 lock 预检，但保持同版本可避免 jw/services 两侧 PyInstaller
+  # 行为漂移；无版本 pin 的话新 release 会改变冻出产物的字节布局。
+  uv pip install --python "$(cygpath -w "$DATA/envs/sd-services")" \
+    "pyinstaller==6.20.0" "pyinstaller-hooks-contrib==2026.4"
 
   log "== data: JiuwenSwarm（clone pinned tag + venv + patches，约 5 分钟） =="
   bash "$REPO/scripts/jiuwenswarm.sh" setup
 
   log "== data: micromamba.exe（固定版本 + SHA256 校验） =="
-  node "$REPO/scripts/fetch-managed-micromamba.mjs" \
-    --arch x86_64 --platform win32 \
-    --output "$(cygpath -w "$DATA/scientific-envs/bin/micromamba.exe")"
+  # [W39] 网络重试 6 连败是常见现场（ECONNRESET/timeout）；output 已在且
+  # sha256 与 manifest 一致时跳过下载（fetch 脚本的 --source 同样走 sha
+  # 校验，此处直接以已验证件为准）。sha 不匹配则照常重新下载。
+  local mm_out mm_want mm_have
+  mm_out="$DATA/scientific-envs/bin/micromamba.exe"
+  # require() 里不能用 MSYS 的 /d/... POSIX 路径（Windows node 解析不了，
+  # 2>/dev/null 吞错后 mm_want 为空 → 静默退回下载分支）；cygpath -m 给
+  # D:/... 正斜杠形态，JS 字符串与 require 都吃得下。
+  local mm_repo_m; mm_repo_m="$(cygpath -m "$REPO")"
+  mm_want="$(node -e "const m=require('$mm_repo_m/services/runner/src/micromamba-releases.json'); process.stdout.write((m.win32Releases&&m.win32Releases.x64&&m.win32Releases.x64.sha256)||'')" 2>/dev/null || true)"
+  mm_have=""
+  [[ -f "$mm_out" ]] && mm_have="$(sha256sum "$mm_out" | awk '{print $1}')"
+  if [[ -n "$mm_want" && "$mm_have" == "$mm_want" ]]; then
+    log "== data: micromamba.exe 已在且 sha256 匹配（$mm_want 前 16 ${mm_want:0:16}）——跳过下载 =="
+  else
+    node "$REPO/scripts/fetch-managed-micromamba.mjs" \
+      --arch x86_64 --platform win32 \
+      --output "$(cygpath -w "$DATA/scientific-envs/bin/micromamba.exe")"
+  fi
 
   # 一致性自检（assemble 的硬要求：venv 同版本）
   local v1 v2

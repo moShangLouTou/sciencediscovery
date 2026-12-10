@@ -1724,7 +1724,7 @@ test("SessionStore persists global web settings while keeping provider keys writ
   await store.load();
   const defaults = store.getWebSettings();
   assert.deepEqual(defaults.paidSearchProviders, ["tavily", "exa", "brave", "deepseek"]);
-  assert.deepEqual(defaults.freeSearchEngines, { bing: true, "brave-html": true, duckduckgo: true });
+  assert.deepEqual(defaults.freeSearchEngines, { bing: true, "brave-html": true, duckduckgo: true, keenable: true });
   assert.equal(defaults.fetchProvider, "jina");
   assert.equal(defaults.proxyPolicy, "inherit");
 
@@ -1736,7 +1736,7 @@ test("SessionStore persists global web settings while keeping provider keys writ
   const updated = await store.updateWebSettings({
     fetchProvider: "exa",
     providerApiKeys: { exa: "exa-secret", jina: "jina-secret" },
-    freeSearchEngines: { bing: false, "brave-html": true, duckduckgo: true },
+    freeSearchEngines: { bing: false, "brave-html": true, duckduckgo: true, keenable: false },
     paidSearchProviders: ["exa"],
     proxyPolicy: `proxy:${proxy.id}`,
   });
@@ -1919,6 +1919,10 @@ test("SessionStore migrates legacy web proxy modes into the authenticated settin
     webSettings.proxyMode = mode;
     database.prepare("UPDATE catalog_state SET json = ? WHERE id = 1").run(JSON.stringify(catalog));
     if (mode === "custom") {
+      // [W34-①] The fully-lazy key means a load with no writes leaves no
+      // key file yet; resolving it here plays the write path's role (the
+      // write of the legacy row below is exactly such a write).
+      await initial.ensureSecretKey();
       const key = await readFile(resolve(tempRoot, "model-secrets.key"));
       database.prepare("INSERT INTO web_proxy_secret (id, encrypted_url) VALUES (1, ?)")
         .run(encryptModelApiToken(key, "web:proxy", "http://legacy-user:legacy-pass@proxy.example.test:3128"));
@@ -2462,6 +2466,9 @@ test("SessionStore encrypts model API tokens and preserves them across reloads",
 
   const reopened = new SessionStore(tempRoot);
   await reopened.load();
+  // [W34-①] The fully-lazy key is not resolved during load(); the sync
+  // credential reads below play the http dispatcher's guard role.
+  await reopened.ensureSecretKey();
   assert.equal(reopened.getModel(model.id)?.hasApiToken, true);
   assert.equal(reopened.getModelApiToken(model.id), "stored-provider-token");
 
@@ -2482,6 +2489,88 @@ test("SessionStore encrypts model API tokens and preserves them across reloads",
   });
   assert.equal(cleared.hasApiToken, false);
   assert.equal(reopened.getModelApiToken(model.id), undefined);
+});
+
+test("SessionStore keeps a model's probe limit across edits and reloads", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `catalog-model-probe-limit-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    baseUrl: "https://models.example.test/v1",
+    connectivityTimeoutMs: 12_000,
+    model: "science-model",
+    name: "Science model",
+  });
+  assert.equal(model.connectivityTimeoutMs, 12_000);
+
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.equal(reopened.getModel(model.id)?.connectivityTimeoutMs, 12_000);
+  // The whole-record PUT omits the limit; that keeps the stored value rather
+  // than resetting it to the default.
+  await reopened.updateModel(model.id, {
+    baseUrl: model.baseUrl,
+    model: model.model,
+    name: "Renamed science model",
+    vision: false,
+  });
+  assert.equal(reopened.getModel(model.id)?.connectivityTimeoutMs, 12_000);
+  // A value outside the product bounds is clamped, not rejected: the clients
+  // refuse it first, and an older row must still load.
+  const clamped = await reopened.updateModel(model.id, {
+    baseUrl: model.baseUrl,
+    connectivityTimeoutMs: 120_000,
+    model: model.model,
+    name: model.name,
+    vision: false,
+  });
+  assert.equal(clamped.connectivityTimeoutMs, 60_000);
+  assert.equal(reopened.getModel(model.id)?.connectivityTimeoutMs, 60_000);
+});
+
+test("SessionStore keeps the last probe result without moving the profile revision", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `catalog-model-probe-result-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    baseUrl: "https://models.example.test/v1",
+    model: "science-model",
+    name: "Science model",
+  });
+  const record = {
+    category: "timeout" as const,
+    destination: { apiProtocol: "openai-chat-completions" as const, apiVariant: "openai" as const, baseUrl: model.baseUrl },
+    latencyMs: 300,
+    message: "The probe timed out",
+    ok: false,
+    testedAt: "2026-12-07T00:00:00.000Z",
+    timeoutMs: 300,
+  };
+  await store.recordModelConnectivityTest(model.id, record);
+  assert.deepEqual(store.getModel(model.id)?.lastConnectivityTest, record);
+  // The settings page still holds this revision; bumping it would make the
+  // next click answer 409 "the destination changed".
+  assert.equal(store.getModel(model.id)?.updatedAt, model.updatedAt);
+
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.deepEqual(reopened.getModel(model.id)?.lastConnectivityTest, record);
+  await reopened.updateModel(model.id, {
+    baseUrl: model.baseUrl,
+    model: model.model,
+    name: "Renamed science model",
+    vision: false,
+  });
+  assert.deepEqual(reopened.getModel(model.id)?.lastConnectivityTest, record, "editing another field must keep the result");
+
+  await reopened.clearModelConnectivityTest(model.id);
+  assert.equal(reopened.getModel(model.id)?.lastConnectivityTest, undefined);
 });
 
 test("SessionStore persists model protocol settings and migrates legacy defaults", async (context) => {
@@ -3028,6 +3117,24 @@ test("SessionStore seeds, validates, and persists product timeout settings", asy
   assert.deepEqual(reopened.getQuotaSettings(), quotas);
 });
 
+test("a new data directory reports the shipped gateway idle timeout; one that saved a value keeps it", async (context) => {
+  // #1821: the raised default reaches a directory that never saved a setting.
+  // A saved value is the user's and is not rewritten by the upgrade.
+  const tempRoot = resolve(process.cwd(), ".tmp", `catalog-timeouts-default-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+
+  const fresh = new SessionStore(tempRoot);
+  await fresh.load();
+  assert.equal(fresh.getTimeoutSettings().gatewayIdleTimeoutMs, 900_000);
+
+  const saved = await fresh.replaceTimeoutSettings({ ...fresh.getTimeoutSettings(), gatewayIdleTimeoutMs: 240_000 });
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.equal(reopened.getTimeoutSettings().gatewayIdleTimeoutMs, 240_000);
+  assert.deepEqual(reopened.getTimeoutSettings(), saved);
+});
+
 test("a new data directory starts with the memory graph on, or off where no sidecar runs; an existing choice stays", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `catalog-memory-graph-seed-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -3167,6 +3274,9 @@ test("SessionStore seeds the memory-graph password from env on first load only",
   // the store retains the previously-seeded password — env is one-time only.
   const reopened = new SessionStore(tempRoot);
   await reopened.load();
+  // [W34-①] The fully-lazy key is not resolved during load(); reading the
+  // stored Neo4j password below plays the http dispatcher's guard role.
+  await reopened.ensureSecretKey();
   assert.equal(reopened.getMemoryGraphSettings().hasNeo4jPassword, true);
   assert.equal(reopened.getMemoryGraphNeo4jPassword(), "env-seed-password");
   assert.equal(reopened.getMemoryGraphSettings().backend, "neo4j");
@@ -5491,6 +5601,9 @@ test("standalone profiles are grouped into one migrated provider per connection"
 
   const migrated = new SessionStore(tempRoot);
   await migrated.load();
+  // [W34-①] The fully-lazy key is not resolved during load(); the sync
+  // credential reads below play the http dispatcher's guard role.
+  await migrated.ensureSecretKey();
 
   const providers = migrated.listProviders();
   assert.equal(providers.length, 3, "one provider per protocol + variant + endpoint");
@@ -5562,6 +5675,9 @@ test("migrating never merges credentials across profiles in the same group", asy
 
   const migrated = new SessionStore(tempRoot);
   await migrated.load();
+  // [W34-①] The fully-lazy key is not resolved during load(); the sync
+  // credential reads below play the http dispatcher's guard role.
+  await migrated.ensureSecretKey();
 
   const [provider] = migrated.listProviders();
   assert.equal(migrated.listProviders().length, 1, "the same connection is one provider");
@@ -6270,24 +6386,81 @@ test("an action JiuwenSwarm's permission engine let through is allowed and recor
 });
 
 
-test("direct consent is separate from sandbox Always Allow and matching grants are revocable", async context => {
+test("Always Allow covers host commands, and a matching grant covers the command class", async context => {
   const root = resolve(process.cwd(), ".tmp", `direct-permissions-${Date.now()}-${process.pid}`);
   await mkdir(root, { recursive: true });
   context.after(() => rm(root, { recursive: true, force: true }));
   const store = new SessionStore(root); await store.load();
   const project = await store.createProject("Direct permissions");
   const session = await store.createSession(project.id, "Direct", {}, {}, { allowUnconfiguredModel: true });
-  const request = await store.requestPermission(session.id, "direct_code", "direct:scope-a", "Host command", { executionId: "run" });
-  assert.equal(request.allowed, false);
-  if (request.allowed) throw new Error("Expected consent");
-  await store.setApprovalMode(session.id, "always_allow");
-  assert.equal(store.getPermissionRequest(request.request.id)?.state, "pending");
-  assert.equal((await store.requestPermission(session.id, "code", "workspace-code", "Sandbox")).allowed, true);
-  const decision = await store.decidePermissionRequest(request.request.id, "allow_matching");
-  assert.equal((await store.requestPermission(session.id, "direct_code", "direct:scope-a", "Same scope", { executionId: "run" })).allowed, true);
-  assert.equal((await store.requestPermission(session.id, "direct_code", "direct:scope-b", "Changed scope", { executionId: "run" })).allowed, false);
+  const host = { account: "user:1000:1000", cwd: "", runnerId: "local", target: "machine:instance", workspaceRoot: "/workspace" };
+  const ask = (command: string, resource: string, scope: Partial<typeof host> = {}) => store.requestPermission(
+    session.id, "direct_code", resource, "Host command",
+    { description: { ...host, ...scope, command, kind: "direct-host" }, executionId: "run" },
+  );
+
+  // ask_for_dangerous: the host command asks, and its answer names a class.
+  const first = await ask("gh issue edit 2136", "direct:edit");
+  assert.equal(first.allowed, false);
+  if (first.allowed) throw new Error("Expected consent");
+  const decision = await store.decidePermissionRequest(first.request.id, "allow_matching");
+  assert.match(decision.grant?.resource ?? "", /^direct-class:gh issue edit@[0-9a-f]{16}$/,
+    "the grant covers the command class on the host it was made for, not the exact string #2136 rejected");
+
+  // The same subcommand runs without a second card, and a flag after it does
+  // not cancel the class; a sibling subcommand, another program, or the same
+  // words on another Runner or workspace asks.
+  assert.equal((await ask("gh issue edit 2", "direct:edit-2")).allowed, true);
+  assert.equal((await ask("gh issue edit 3 --title y", "direct:edit-flag")).allowed, true);
+  const sibling = await ask("gh issue close 1", "direct:close");
+  assert.equal(sibling.allowed, false, "gh issue close is its own class, not gh issue edit");
+  if (sibling.allowed) throw new Error("Expected consent");
+  const moved = await ask("gh issue edit 2136", "direct:moved", {
+    account: "root:0:0", runnerId: "build-01", target: "machine:builder-07", workspaceRoot: "/srv/other",
+  });
+  assert.equal(moved.allowed, false, "a class grant does not travel to another host");
+  if (moved.allowed) throw new Error("Expected consent");
+
+  // A program with no declared subcommand is matched by its exact line: a
+  // grant for `rm -rf build` does not answer `rm -rf build /etc`.
+  const other = await ask("rm -rf build", "direct:rm");
+  assert.equal(other.allowed, false);
+  if (other.allowed) throw new Error("Expected consent");
+  const rmDecision = await store.decidePermissionRequest(other.request.id, "allow_matching");
+  assert.match(rmDecision.grant?.resource ?? "", /^direct-class:rm -rf build@[0-9a-f]{16}$/,
+    "an undeclared program keeps the whole line as its class");
+  assert.equal((await ask("rm -rf build", "direct:rm-same")).allowed, true);
+  const wider = await ask("rm -rf build /etc", "direct:rm-wider");
+  assert.equal(wider.allowed, false, "an appended operand is another exact line");
+  if (wider.allowed) throw new Error("Expected consent");
+
+  // A chained line never inherits the class of its first command, and a
+  // newline-separated line is a chain even though horizontal whitespace is
+  // collapsed.
+  const chained = await ask("gh issue edit 1; rm -rf /", "direct:chained");
+  assert.equal(chained.allowed, false);
+  if (chained.allowed) throw new Error("Expected consent");
+  const newlineChain = await ask("gh issue edit 1\nbash /tmp/payload.sh", "direct:newline");
+  assert.equal(newlineChain.allowed, false, "a newline-separated line never inherits");
+  if (newlineChain.allowed) throw new Error("Expected consent");
+
+  // Revoking the grant puts the class back behind a card.
   await store.revokePermissionGrant(decision.grant!.id);
-  assert.equal((await store.requestPermission(session.id, "direct_code", "direct:scope-a", "Revoked", { executionId: "run" })).allowed, false);
+  const revoked = await ask("gh issue edit 3", "direct:revoked");
+  assert.equal(revoked.allowed, false);
+  if (revoked.allowed) throw new Error("Expected consent");
+
+  // Switching to Always Allow settles every still-pending host command — the
+  // revoked one and the different-class ones — and the next host command is
+  // authorized by the mode itself: no card, no exception.
+  const settled = await store.setApprovalMode(session.id, "always_allow");
+  assert.deepEqual(
+    settled.resolvedPendingRequests.map((request) => request.id).sort(),
+    [revoked.request.id, sibling.request.id, wider.request.id, chained.request.id, newlineChain.request.id, moved.request.id].sort(),
+  );
+  const always = await ask("curl https://example.org", "direct:curl");
+  assert.equal(always.allowed, true);
+  assert.equal(always.authorization.source, "always_allow");
 });
 
 test("the recent-sessions Project is created once, hidden from user listings, and cannot be renamed or deleted", async (context) => {
@@ -6361,4 +6534,101 @@ test("an assistant message does not name an untitled Session", async (context) =
   await store.updateSession(session.id, { title: "My own name" });
   await store.appendMessage(session.id, "assistant", "Still mine");
   assert.equal(store.getSession(session.id)?.title, "My own name");
+});
+
+test("reorderSessionRunQueue rewrites the queue's order and refuses lists that lie about it (F20)", async (context) => {
+  // The queue card's drag writes one contract: the list must name every
+  // queued run and only queued runs, the rewrite is visible to the next
+  // list read, runs outside the queue keep their place, and a concurrent
+  // enqueue is not lost. These are the branches the desktop's fake client
+  // could never prove — it answers the PUT itself.
+  const root = resolve(process.cwd(), ".tmp", `queue-reorder-${randomUUID()}`);
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const store = new SessionStore(root);
+  await store.load();
+  const project = await store.createProject("Reorder proof");
+  const session = await store.createSession(project.id, "Reorder", {}, {}, { allowUnconfiguredModel: true });
+  const settingsSnapshot = store.resolveRuntimeSettings(session.id).effective;
+
+  const one = await store.createSessionRun({ prompt: "one", sessionId: session.id, settingsSnapshot });
+  const two = await store.createSessionRun({ prompt: "two", sessionId: session.id, settingsSnapshot });
+  const three = await store.createSessionRun({ prompt: "three", sessionId: session.id, settingsSnapshot });
+  // The first run is taken by the scheduler: the queue is the other two.
+  await store.updateSessionRunStatus(session.id, one.id, "running", { startedAt: new Date().toISOString() });
+
+  // The drag's answer: the two queued rows in the reader's order.
+  const answered = await store.reorderSessionRunQueue(session.id, [three.id, two.id]);
+  assert.deepEqual(
+    answered.map((run) => [run.id as string, run.queueOrder as number]),
+    [[three.id, 2], [two.id, 3]],
+    "the answer is the queue in the dragged order",
+  );
+  // The rewrite is what the next list read sees. The running run keeps its
+  // own queueOrder (1), and the queue's rows take the order values the
+  // queue itself held — redistributed to match the drag — because
+  // queueOrder is global: renumbering from 1 would collide with the run
+  // the scheduler already took, and uniqueness is what the list read and
+  // the scheduler's "first queued" both lean on.
+  const listed = await store.listSessionRuns(session.id);
+  assert.deepEqual(
+    listed.map((run) => [run.id as string, run.queueOrder as number]),
+    [[one.id, 1], [three.id, 2], [two.id, 3]],
+    "the persisted order is the dragged one; the running run kept its place",
+  );
+  assert.equal(
+    new Set(listed.map((run) => run.queueOrder)).size,
+    listed.length,
+    "queueOrder stays globally unique across the reorder",
+  );
+
+  // A list that misses a queued run — the drag raced the scheduler — is
+  // refused as a typed conflict, not a bare error the route has to guess at.
+  await assert.rejects(
+    store.reorderSessionRunQueue(session.id, [two.id]),
+    (reason: unknown) => reason instanceof SessionStoreHttpError && reason.statusCode === 409,
+    "a partial list is a typed 409",
+  );
+  // A list naming a run the queue does not hold — foreign or taken — is the
+  // same refusal.
+  await assert.rejects(
+    store.reorderSessionRunQueue(session.id, [two.id, three.id, one.id]),
+    (reason: unknown) => reason instanceof SessionStoreHttpError && reason.statusCode === 409,
+    "a list naming the running run is a typed 409",
+  );
+  await assert.rejects(
+    store.reorderSessionRunQueue(session.id, [two.id, "not-a-run"]),
+    (reason: unknown) => reason instanceof SessionStoreHttpError && reason.statusCode === 409,
+    "a list naming a foreign id is a typed 409",
+  );
+  // The session itself must exist.
+  await assert.rejects(
+    store.reorderSessionRunQueue("no-such-session", [two.id]),
+    (reason: unknown) => reason instanceof SessionStoreHttpError && reason.statusCode === 404,
+    "an unknown session is a typed 404",
+  );
+
+  // A concurrent enqueue survives: the barrier assigns the new row the next
+  // queueOrder beyond the reordered ones, and nothing is lost.
+  const late = await store.createSessionRun({ prompt: "late", sessionId: session.id, settingsSnapshot });
+  const afterEnqueue = await store.listSessionRuns(session.id);
+  const queuedOrders = afterEnqueue.filter((run) => run.status === "queued").map((run) => run.queueOrder as number);
+  assert.deepEqual(queuedOrders.toSorted((left, right) => left - right), [2, 3, 4], "the late enqueue took the next slot");
+  void late;
+
+  // And the reorder after that enqueue still writes only the queue it was
+  // handed — the queued rows, their own values redistributed to the dragged
+  // order, with the running run untouched.
+  const reorderedAgain = await store.reorderSessionRunQueue(session.id, [two.id, three.id, late.id]);
+  assert.deepEqual(
+    reorderedAgain.map((run) => [run.id as string, run.queueOrder as number]),
+    [[two.id, 2], [three.id, 3], [late.id, 4]],
+    "the reorder after the enqueue wrote the full queue",
+  );
+  const finalList = await store.listSessionRuns(session.id);
+  assert.equal(finalList.find((run) => run.id === one.id)?.queueOrder, 1, "the running run's order survived every rewrite");
+  assert.equal(
+    new Set(finalList.map((run) => run.queueOrder)).size,
+    finalList.length,
+    "queueOrder stayed unique through every rewrite",
+  );
 });

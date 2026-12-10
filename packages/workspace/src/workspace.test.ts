@@ -60,7 +60,8 @@ test("direct recovery tools describe reachable remote scope and forward consent 
   const consent = tools.find(tool => tool.name === "request_direct_execution")!;
   assert.match(consent.description, /configured, reachable local or remote Runner/);
   assert.match(consent.description, /operation_id pins the Runner/);
-  assert.match(consent.description, /Sandbox Always Allow does not apply/);
+  assert.match(consent.description, /Always Allow authorizes a host command like any other action/);
+  assert.match(consent.description, /covers later runs and child Agents of the same Session until revoked/);
   assert.match(consent.description, /PATH=\/usr\/bin:\/bin/);
   assert.match(consent.description, /SSH is not provided/);
   const result = await consent.execute("consent-call", { operation_id: "blocked", command: approved.command, cwd: approved.cwd }, controller.signal);
@@ -1430,6 +1431,44 @@ test("generic MCP envelopes with empty records retain their actionable data", as
   assert.equal(response.details, canonical);
 });
 
+test("generic MCP envelopes with normalized records keep every record in the model view", async () => {
+  // #2116: a custom provider may identify a record with a number. The adapter
+  // normalizes it to a string identifier, and the model view must project that
+  // many records rather than treating the envelope as empty.
+  const structured = { id: 1, title: "Numeric record" };
+  const citation = {
+    identifier: "1", identifierType: "custom-record", label: "Numeric record (1)",
+    markdown: "Numeric record (1)", role: "database-record", source: "custom", url: "",
+  };
+  const canonical = {
+    sourceId: "custom", toolId: "find", warnings: [],
+    records: [{
+      citations: [citation], contentScope: "structured-record", crossReferences: [],
+      fullTextRetrieved: false, identifier: "1", identifierType: "custom-record",
+      primaryCitation: citation, source: "custom", structuredData: structured,
+      title: "Numeric record", url: "", warnings: [],
+    }],
+    data: {
+      content: [{ type: "text", text: "done" }],
+      structuredContent: { records: [structured] },
+    },
+  };
+  const tools = createWorkspaceTools(process.cwd(), {
+    enabledConnectorIds: [], executePython: async () => { throw new Error("not used"); },
+    mcpTools: [{ description: "Find", displayName: "Find", execute: async () => canonical,
+      inputSchema: { type: "object" }, name: "mcp__custom__find", routing: { keywords: [], mode: "off", priority: 0 },
+      sourceId: "custom", toolId: "find" }],
+  });
+  const response = await tools.find((tool) => tool.name === "mcp__custom__find")!.execute("call", {});
+  const text = response.content[0]?.type === "text" ? response.content[0].text : "";
+  const view = JSON.parse(text) as { returned: number; records: Array<{ id: string; structuredData: { id: number } }> };
+  assert.equal(view.returned, 1);
+  assert.equal(view.records.length, canonical.records.length);
+  assert.equal(view.records[0]!.id, "1");
+  assert.equal(view.records[0]!.structuredData.id, 1);
+  assert.equal(response.details, canonical);
+});
+
 test("MCP artifact plans retain download identifiers, terms and estimated size", async () => {
   const canonical = {
     sourceId: "arxiv", toolId: "prepare_paper_download", invocationId: "invocation-download",
@@ -2155,6 +2194,9 @@ test("subagent tools preserve structured governance inputs", async () => {
     // clamps 300 or 900 to the engine ceiling the effective value is lower.
     subagent_turn_budget: { configured: 900, effective: 900 },
     subagent_status: "completed",
+    // Every stop now carries its reason, not only the three the old contract
+    // listed, so a consumer that reads only this field sees it here too (#1893).
+    subagent_stop_reason: "completed",
     subagent_token_usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
     turnCount: 1,
     usage: { inputTokens: 20, outputTokens: 5, totalTokens: 25 },
@@ -2955,4 +2997,77 @@ test("findWindowsReservedDeviceSegment walks a path on both separators", () => {
   assert.equal(findWindowsReservedDeviceSegment(root, at("CON/notes.txt")), "CON");
   assert.equal(findWindowsReservedDeviceSegment(root, at("nul.dir/x.csv")), "nul.dir");
   assert.equal(findWindowsReservedDeviceSegment(root, at("notes/conifer.csv")), undefined);
+});
+
+test("a wall-clock timeout reports a reason distinct from its status (#1893)", async () => {
+  const timestamp = new Date().toISOString();
+  const tools = createWorkspaceTools(process.cwd(), {
+    enabledConnectorIds: [],
+    executePython: async () => { throw new Error("not used"); },
+    runSubagent: async (input): Promise<Subagent> => ({
+      createdAt: timestamp,
+      error: "Subagent exceeded its 1200 second wall-clock timeout",
+      effectiveMaxTurns: 128,
+      id: "subagent-wall-clock",
+      input,
+      maxTurns: 300,
+      parentTurnId: "turn-1",
+      sessionId: "session-1",
+      status: "timed_out",
+      steps: [],
+      timeoutSeconds: 1200,
+      turnCount: 6,
+    }),
+  });
+  const task = tools.find((candidate) => candidate.name === "task");
+  assert.ok(task);
+
+  const result = await task.execute("task-call", { description: "Slow", prompt: "Take your time." });
+  const summary = JSON.parse((result.content[0] as { text: string }).text) as Record<string, unknown>;
+
+  assert.equal(summary.status, "timed_out");
+  assert.equal(summary.stopReason, "wall_clock_capped");
+  assert.notEqual(summary.stopReason, summary.status);
+  // Emitted for every stop, so a consumer that reads only this field has it.
+  assert.equal(summary.subagent_stop_reason, "wall_clock_capped");
+});
+
+test("a child that stopped on its turn budget says so even when it reports completed (#1893)", async () => {
+  const timestamp = new Date().toISOString();
+  const summarize = async (turnCount: number): Promise<Record<string, unknown>> => {
+    const tools = createWorkspaceTools(process.cwd(), {
+      enabledConnectorIds: [],
+      executePython: async () => { throw new Error("not used"); },
+      runSubagent: async (input): Promise<Subagent> => ({
+        createdAt: timestamp,
+        effectiveMaxTurns: 9,
+        id: `subagent-${turnCount}`,
+        input,
+        maxTurns: 9,
+        parentTurnId: "turn-1",
+        sessionId: "session-1",
+        status: "completed",
+        steps: [],
+        timeoutSeconds: DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+        turnCount,
+      }),
+    });
+    const task = tools.find((candidate) => candidate.name === "task");
+    assert.ok(task);
+    const result = await task.execute("task-call", { description: "Work", prompt: "Do the work." });
+    return JSON.parse((result.content[0] as { text: string }).text) as Record<string, unknown>;
+  };
+
+  const onCeiling = await summarize(9);
+  assert.equal(onCeiling.status, "completed");
+  assert.equal(onCeiling.stopReason, "turn_capped");
+  assert.equal(onCeiling.subagent_stop_reason, "turn_capped");
+  assert.deepEqual(onCeiling.subagent_turn_budget, { configured: 9, effective: 9 });
+
+  // Below the ceiling the same status stays `completed`, so the distinction is
+  // the budget comparison rather than the status (#1893).
+  const belowCeiling = await summarize(6);
+  assert.equal(belowCeiling.status, "completed");
+  assert.equal(belowCeiling.stopReason, "completed");
+  assert.equal(belowCeiling.subagent_stop_reason, "completed");
 });

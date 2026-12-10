@@ -28,7 +28,9 @@ import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { mergePluginSettings } from "@sciencediscovery/plugin-sdk";
 import { replaceFile } from "./atomic-file.js";
+import { readJsonArray } from "./transient-read.js";
 import { installedPlugins } from "./plugins/catalog.js";
+import { apiLog } from "./logging.js";
 import { PluginControl } from "./plugins/control.js";
 import { canonicalize, type AgentStateRef, VersionStore, RefStore, workspaceHeadName, withWorkspaceMutation, withWorkspaceAdmission, withWorkspaceRetirement, checkpointRetiredWorkspace } from "@sciencediscovery/cas";
 import { dirname, relative, resolve } from "node:path";
@@ -89,6 +91,7 @@ import type {
   MemoryGraphSettingsDetails,
   McpInvocation,
   ModelApiProtocol,
+  ModelConnectivityTestRecord,
   ModelFactOverrides,
   ModelUsageAnalyticsFilters,
   ModelUsageAnalyticsSummary,
@@ -240,6 +243,7 @@ import {
   createPermissionEpoch,
   parsePermissionAuthorization,
   permissionMatcherResource,
+  directCommandClass,
 } from "@sciencediscovery/governance";
 import {
   normalizeSandboxNetworkSettings,
@@ -251,8 +255,10 @@ import {
   decryptSecretValue,
   encryptModelApiToken,
   encryptSecretValue,
-  loadOrCreateModelSecretKey,
+  modelSecretKey,
   normalizeApiToken,
+  normalizeModelConnectivityTestRecord,
+  normalizeModelConnectivityTimeoutMs,
   normalizeModelFactOverrides,
   validateLiveModel,
 } from "./store/secrets.js";
@@ -439,6 +445,22 @@ function mergePersistedRows<T extends { id: string }>(stored: readonly T[], pref
   const merged = new Map(stored.map((row) => [row.id, row]));
   for (const row of preferred) merged.set(row.id, row);
   return [...merged.values()];
+}
+
+/**
+ * The error an append raises when the run it belongs to is not in the index.
+ *
+ * The message stays `Run not found` because readers and tests match on it; the
+ * `code` is what separates "the run is gone" from "the index could not be read"
+ * in the record of a lost event, and what a caller can branch on without
+ * parsing prose (#2127).
+ */
+function runNotFoundForEvent(sessionId: string, runId: string): Error {
+  return Object.assign(new Error("Run not found"), {
+    code: "RUN_NOT_FOUND_FOR_EVENT",
+    runId,
+    sessionId,
+  });
 }
 
 function savedWorkspaceFileRevision(value: unknown): WorkspaceFileRevision | undefined {
@@ -647,6 +669,19 @@ export class SessionEvidenceLockedError extends SessionStoreHttpError {
 }
 
 /**
+ * A decision arrived for a permission request whose wait already ran out
+ * (#1765). Answered with 409 rather than silently ignored: the retained card
+ * makes such a click reachable, so the refusal has to be a stated fact, not a
+ * no-op the client would retry.
+ */
+export class PermissionRequestExpiredError extends SessionStoreHttpError {
+  readonly code = "PERMISSION_REQUEST_EXPIRED";
+  constructor(requestId: string) {
+    super(`Permission request ${requestId} expired before it was answered; the run it belonged to has ended.`, 409);
+  }
+}
+
+/**
  * Identity of an Artifact's logical workspace path on the desktop targets.
  *
  * Windows and macOS compare workspace paths case-insensitively, and macOS also
@@ -753,6 +788,11 @@ export class SessionStore {
   private workspaceProvenanceCache?: WorkspaceProvenanceIndex;
   private settingsMutationQueue: Promise<void> = Promise.resolve();
   private secretKey?: Buffer;
+  /** [W34-①] Shared in-flight key resolution (telemetry fires once). */
+  private secretKeyResolution?: Promise<Buffer>;
+  /** [W34-①] `Date.now()` when `load()` began — the anchor for the
+   * model_secret_key_resolved telemetry's bootMs field. */
+  private loadStartedAtMs?: number;
   private skillIds = new Set<string>(BUNDLED_SKILL_IDS);
   private connectorIds = knownConnectorIdSet();
   // A shared JiuwenSwarm catalog cannot enforce a Project/Session Skill selection.
@@ -825,7 +865,60 @@ export class SessionStore {
   }
 
   private async loadOrCreateSecretKey(): Promise<Buffer> {
-    return loadOrCreateModelSecretKey(this.modelSecretKeyPath);
+    // [W31-①] shared process-wide memo: the DPAPI unwrap (a powershell.exe
+    // child on Windows) runs once per data dir per process even when store
+    // and custom-servers both load — CustomMcpServers resolves through the
+    // same `modelSecretKey()` helper in store/secrets.ts.
+    return modelSecretKey(this.modelSecretKeyPath);
+  }
+
+  /**
+   * [W34-①] Resolve the model-secret key on demand instead of during load().
+   *
+   * The DPAPI unwrap spawns a powershell.exe child that costs ~5s inside the
+   * startup CPU-contention window (the 14th package's session_store dark
+   * segment, measured 5371ms on a data dir with one model_secrets row).
+   * W33 already removed the tax for ciphertext-free data dirs; this removes
+   * it for data dirs WITH ciphertext too — the key resolves only when a
+   * caller actually touches a secrets surface (http secret routes call
+   * ensureSecretKey before dispatch; write paths call it before their first
+   * encrypt; the ready+10s background prewarm from W33 keeps the common case
+   * warm). Idempotent: concurrent callers share one in-flight resolution.
+   */
+  async ensureSecretKey(): Promise<void> {
+    if (this.secretKey) return;
+    // [W34-①] Resolution-time telemetry: the 14th package paid this tax
+    // INSIDE session_store during boot (5371ms, every launch for returning
+    // users); W34 moves it to the first secrets-surface touch. The boot-time
+    // mark in startup-diagnostics is what a package acceptance run greps to
+    // prove the tax actually left the startup path — without this line the
+    // session_store component's durationMs is indistinguishable between
+    // "lazy worked" and "lazy silently regressed".
+    // The in-flight promise is shared across concurrent callers (the 15th
+    // package's acceptance run logged one line per waiter); the telemetry
+    // fires inside the memoized promise exactly once, from whichever caller
+    // won the race.
+    if (!this.secretKeyResolution) {
+      const startedAt = Date.now();
+      const bootAnchor = this.loadStartedAtMs ?? startedAt;
+      this.secretKeyResolution = this.loadOrCreateSecretKey().then((key) => {
+        apiLog.info("model_secret_key_resolved", {
+          durationMs: Date.now() - startedAt,
+          trigger: new Error("resolution trigger").stack?.split("\n").slice(2, 5).join(" <- ") ?? "unknown",
+          bootMs: Date.now() - bootAnchor,
+        });
+        return key;
+      });
+      // [F6] A rejected resolution must not stay memoized: the underlying
+      // process-wide memo (modelSecretKey) deliberately does not cache
+      // rejections so a transient failure (a killed powershell child, a
+      // locked key file) retries on the next call — this layer used to
+      // re-cache it anyway, turning one failure into a permanently dead
+      // credential surface until restart. Clear the slot on rejection and
+      // let the next ensureSecretKey() start a fresh resolution.
+      this.secretKeyResolution.catch(() => { this.secretKeyResolution = undefined; });
+    }
+    this.secretKey = await this.secretKeyResolution;
   }
 
   private encryptModelApiToken(modelId: string, apiToken: string): string {
@@ -851,6 +944,12 @@ export class SessionStore {
 
   async load(): Promise<void> {
     if (this.loaded) return;
+    // [W34-①] Boot-time anchor for the model_secret_key_resolved telemetry:
+    // how long after store-load began the key actually resolved. Negative or
+    // small values = resolved during load (regression, the 14th package's
+    // 5371ms in-session_store shape); large values = lazy resolution working
+    // (http route / write path / ready+10s prewarm).
+    this.loadStartedAtMs = Date.now();
     await mkdir(this.dataDir, { recursive: true });
     this.database = new DatabaseSync(this.catalogDatabasePath);
     this.database.exec(`
@@ -953,8 +1052,33 @@ export class SessionStore {
     });
     this.transferStore = new WorkspaceTransfers(this.database, new VersionStore(this.dataDir));
     this.shellExecutionStore = new ShellExecutions(this.database, new VersionStore(this.dataDir), this.notificationStore);
-    this.secretKey = await this.loadOrCreateSecretKey();
-    this.migrateRemoteHostTokens();
+    // [W34-①] Fully lazy key resolution. W33-1 kept the DPAPI unwrap for
+    // data dirs WITH ciphertext rows (hasAnySecret gate) — measured 5371ms
+    // inside session_store on the 14th package's real-user first start
+    // (data dir with one model_secrets row), i.e. every returning user paid
+    // the tax on every launch. Now the key resolves ONLY when a caller
+    // actually touches a secrets surface:
+    //   - remote-host token migration below (runs when legacy rows exist);
+    //   - the legacy web-proxy import below (runs when a legacy row exists);
+    //   - http secret routes (http/index.ts dispatcher calls
+    //     store.ensureSecretKey() before the secret-route chain);
+    //   - write paths (they await ensureSecretKey() before first encrypt);
+    //   - the ready+10s background prewarm (W33) keeps the common case warm
+    //     so an interactive read usually finds the key already resolved.
+    // The process-wide memo from [W31-①] still dedupes
+    // the powershell spawn across all these callers.
+    if (this.initialNeo4jPassword) {
+      // Rare opt-in env seed: the neo4j row is written during load (see
+      // seedInitialNeo4jPassword below), so the key must exist up front.
+      // This path never happens for normal users.
+      await this.ensureSecretKey();
+    }
+    // Otherwise the key resolves on first use: remote-host token migration
+    // and the legacy web-proxy import below each probe their own row
+    // counts and resolve on demand; http secret routes and write paths call
+    // ensureSecretKey() before touching ciphertext; the ready+10s prewarm
+    // (W33) keeps the common case warm.
+    await this.migrateRemoteHostTokens();
     const modelIdsWithSecrets = new Set((this.database.prepare("SELECT model_id FROM model_secrets").all() as Array<{ model_id: string }>).map((row) => row.model_id));
     const row = this.database.prepare("SELECT json FROM catalog_state WHERE id = 1").get() as { json: string } | undefined;
     let saved: Partial<Catalog> & { delegationTracks?: Subagent[] } = {};
@@ -1023,6 +1147,10 @@ export class SessionStore {
       const legacyProxyRow = this.database.prepare("SELECT encrypted_url FROM web_proxy_secret WHERE id = 1")
         .get() as { encrypted_url: string } | undefined;
       if (legacyWebProxyMode === "custom" && legacyProxyRow) {
+        // [W34-①] A legacy encrypted proxy row only exists on data dirs from
+        // pre-proxy-registry builds — resolve the key on demand for this
+        // one-time import instead of during every load.
+        await this.ensureSecretKey();
         const importedId = randomUUID();
         const legacyUrl = this.decryptModelApiToken("web:proxy", legacyProxyRow.encrypted_url);
         this.database.prepare(
@@ -1077,20 +1205,26 @@ export class SessionStore {
         const legacy = model as ModelProfile & { builtin?: boolean; demoMode?: boolean };
         return legacy.id !== "builtin-demo" && legacy.demoMode !== true && legacy.model !== "deterministic-demo";
       })
-      .map((model) => ({
-        ...validateLiveModel(model),
-        createdAt: model.createdAt,
-        hasApiToken: modelIdsWithSecrets.has(model.id)
-          || (typeof model.providerId === "string" && providerHasToken.get(model.providerId) === true),
-        id: model.id,
-        // A profile whose provider disappeared keeps working standalone: its
-        // connection fields were always stored on the profile itself.
-        ...(typeof model.providerId === "string" && providerIds.has(model.providerId)
-          ? { providerId: model.providerId }
-          : {}),
-        proxyPolicy: normalizeSavedProxyPolicy(model.proxyPolicy),
-        updatedAt: model.updatedAt,
-      }));
+      .map((model) => {
+        const lastConnectivityTest = normalizeModelConnectivityTestRecord(model.lastConnectivityTest);
+        return {
+          ...validateLiveModel(model),
+          createdAt: model.createdAt,
+          hasApiToken: modelIdsWithSecrets.has(model.id)
+            || (typeof model.providerId === "string" && providerHasToken.get(model.providerId) === true),
+          id: model.id,
+          // `validateLiveModel` is the save whitelist, so diagnostic state it
+          // does not own has to be carried over explicitly or a restart loses it.
+          ...(lastConnectivityTest !== undefined ? { lastConnectivityTest } : {}),
+          // A profile whose provider disappeared keeps working standalone: its
+          // connection fields were always stored on the profile itself.
+          ...(typeof model.providerId === "string" && providerIds.has(model.providerId)
+            ? { providerId: model.providerId }
+            : {}),
+          proxyPolicy: normalizeSavedProxyPolicy(model.proxyPolicy),
+          updatedAt: model.updatedAt,
+        };
+      });
 
     // Profiles that predate the provider registry own their connection fields
     // and used to be edited through a separate "standalone" surface. Group
@@ -2351,12 +2485,10 @@ export class SessionStore {
   }
 
   private async readArray<T>(path: string): Promise<T[]> {
-    try {
-      return JSON.parse(await readFile(path, "utf8")) as T[];
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
+    // The retry (and the rule that only `ENOENT` means "empty") lives in
+    // `readJsonArray`, next to the reasoning for which errnos are transient
+    // (#2127). Every array this store owns reads through here.
+    return await readJsonArray<T>(path);
   }
 
   /** Every array write in flight, registered where the write happens rather than
@@ -2627,6 +2759,13 @@ export class SessionStore {
 
   /** No awaits or network calls inside the SQLite boundary. Domain and audit roll back together. */
   async runConfigurationTransaction<T>(sessionId: string, action: () => T): Promise<T> {
+    // [W34-①] A configuration transaction may write ciphertext
+    // (setModelApiToken / setProviderApiToken run inside the synchronous
+    // action, where an await is forbidden), so the key must be resolved
+    // BEFORE the transaction opens. hasAnySecret-style probing cannot see
+    // the token the request itself is about to store, so resolve
+    // unconditionally — memoized, zero cost after the first call.
+    await this.ensureSecretKey();
     return this.withSettingsMutation(async () => {
       await this.saveQueue;
       const session = this.assertSessionWritable(sessionId);
@@ -2703,9 +2842,12 @@ export class SessionStore {
     const version = (value: unknown) => createHash("sha256").update(canonicalConfiguration(value)).digest("hex");
     // Ciphertext generations, never plaintext token hashes, invalidate old approvals.
     const secretRows = this.getConfigurationDatabase().prepare("SELECT model_id,encrypted_token FROM model_secrets ORDER BY model_id").all();
+    // A probe result is diagnostic state, not a configuration change: recording
+    // one must not invalidate an approval the reader is about to give.
+    const modelsForVersion = this.catalog.models.map(({ lastConnectivityTest: _result, ...profile }) => profile);
     const resourceVersions = {
       settings: version([this.catalog.globalSettings, project.settingsOverrides, session.settingsOverrides]),
-      models: version([this.catalog.models, this.catalog.providers]), credentials: version(secretRows),
+      models: version([modelsForVersion, this.catalog.providers]), credentials: version(secretRows),
       connectors: version([...this.connectorIds].sort()), connectorCatalog: this.configurationConnectorRevisionSource?.() ?? "not_attached",
       policies: version([this.catalog.mcpProxyPolicies, this.catalog.proxyDefaultPolicy, this.catalog.proxyServers, this.catalog.proxyNoProxy]),
       autoConfigurationPolicy: version(session.autoApplyLowRiskConfiguration === true),
@@ -3133,6 +3275,7 @@ export class SessionStore {
   }
 
   async updateWebSettings(input: UpdateWebSettingsRequest): Promise<WebSettingsDetails> {
+    await this.ensureSecretKey(); // [W34-①] applyWebSettingsSync may write provider ciphertext
     this.applyWebSettingsSync(input);
     await this.saveCatalog();
     return this.getWebSettings();
@@ -3282,6 +3425,7 @@ export class SessionStore {
   }
 
   async createProxyServer(input: CreateProxyServerRequest): Promise<ProxyServer> {
+    await this.ensureSecretKey(); // [W34-①] createProxyServerSync may write proxy ciphertext
     const server = this.createProxyServerSync(input);
     await this.saveCatalog();
     return this.proxyServerSettingsView(server);
@@ -3320,6 +3464,7 @@ export class SessionStore {
   }
 
   async updateProxyServer(serverId: string, input: UpdateProxyServerRequest): Promise<ProxyServer> {
+    await this.ensureSecretKey(); // [W34-①] updateProxyServerSync may write proxy ciphertext
     const server = this.updateProxyServerSync(serverId, input);
     await this.saveCatalog();
     return this.proxyServerSettingsView(server);
@@ -3426,6 +3571,7 @@ export class SessionStore {
   }
 
   async updateMemoryGraphSettings(input: UpdateMemoryGraphSettingsRequest): Promise<Omit<MemoryGraphSettingsDetails, "memoryGraphStatus">> {
+    await this.ensureSecretKey(); // [W34-①] the neo4j password write below encrypts with the key
     const { neo4jPassword, ...settingsInput } = input;
     // 2B: fields are independent — only the keys present in the payload move.
     // Overlay provided fields on the current settings, then normalize. The
@@ -3537,7 +3683,15 @@ export class SessionStore {
 
   /** Serialize inherited settings before reading or mutating the shared catalog. */
   private withSettingsMutation<T>(mutate: () => Promise<T>): Promise<T> {
-    const result = this.settingsMutationQueue.then(mutate);
+    // [W34-①] Every settings-surface mutation may write ciphertext
+    // (setModelApiToken / setProviderApiToken / provider web keys / proxy
+    // URLs run inside the synchronous mutate body, where an await is
+    // forbidden). Resolve the key BEFORE the mutation enters the queue —
+    // memoized, so this is free after the first call. Direct callers that
+    // already await ensureSecretKey() hit the memo here.
+    const result = this.settingsMutationQueue
+      .then(() => this.ensureSecretKey())
+      .then(mutate);
     // A rejected CAS or validation must not prevent subsequent settings writes.
     this.settingsMutationQueue = result.then(() => undefined, () => undefined);
     return result;
@@ -4120,6 +4274,7 @@ export class SessionStore {
   }
 
   async createModel(input: CreateModelProfileRequest): Promise<ModelProfile> {
+    await this.ensureSecretKey(); // [W34-①] an apiToken in the payload writes ciphertext
     const normalized = validateLiveModel(input);
     const now = new Date().toISOString();
     const profile: ModelProfile = {
@@ -4181,6 +4336,7 @@ export class SessionStore {
   }
 
   async updateModel(modelId: string, input: UpdateModelProfileRequest): Promise<ModelProfile> {
+    await this.ensureSecretKey(); // [W34-①] an apiToken in the payload writes ciphertext
     const profile = this.getModel(modelId);
     if (!profile) throw new Error("Model not found");
     const normalized = validateLiveModel(input);
@@ -4207,6 +4363,30 @@ export class SessionStore {
     }
     await this.saveCatalog();
     return profile;
+  }
+
+  /**
+   * Keep the last connectivity probe on the profile.
+   *
+   * Deliberately not an `updateModel` call: that path bumps `updatedAt`, and
+   * the settings page that just ran the probe still holds that revision — the
+   * next click would answer 409 "the destination changed". A probe result is
+   * diagnostic state, not a connection edit, so the revision stays put. The
+   * write still goes through `saveCatalog`, so its rollback snapshot covers it.
+   */
+  async recordModelConnectivityTest(modelId: string, record: ModelConnectivityTestRecord): Promise<void> {
+    await this.saveCatalog(() => {
+      const profile = this.getModel(modelId);
+      if (profile) profile.lastConnectivityTest = structuredClone(record);
+    });
+  }
+
+  /** Forget the last probe without running another one (「忽略这次结果」). */
+  async clearModelConnectivityTest(modelId: string): Promise<void> {
+    await this.saveCatalog(() => {
+      const profile = this.getModel(modelId);
+      if (profile) delete profile.lastConnectivityTest;
+    });
   }
 
   async deleteModel(modelId: string, replacementModelId?: string | null): Promise<void> {
@@ -4316,6 +4496,7 @@ export class SessionStore {
   }
 
   async createProvider(input: CreateModelProviderRequest): Promise<ModelProvider> {
+    await this.ensureSecretKey(); // [W34-①] an apiToken in the payload writes ciphertext
     const normalized = validateLiveProvider(input);
     const preset = input.presetId === undefined ? undefined : getModelProviderPreset(input.presetId);
     const now = new Date().toISOString();
@@ -4419,6 +4600,7 @@ export class SessionStore {
   }
 
   async updateProvider(providerId: string, input: UpdateModelProviderRequest): Promise<ModelProvider> {
+    await this.ensureSecretKey(); // [W34-①] an apiToken in the payload writes ciphertext via applyProviderCredentialSync
     const provider = this.applyProviderUpdateSync(providerId, input);
     await this.saveCatalog();
     return provider;
@@ -4451,6 +4633,7 @@ export class SessionStore {
     providerId: string,
     modelId: string,
     options: {
+      connectivityTimeoutMs?: number;
       facts?: ModelFactOverrides;
       label?: string;
       setGlobalDefault?: boolean;
@@ -4493,14 +4676,19 @@ export class SessionStore {
         ? existing.name
         : cleanLabel(`${provider.name} · ${options.label}`, model);
       const vision = options.vision ?? existing.vision;
+      const connectivityTimeoutMs = options.connectivityTimeoutMs === undefined
+        ? existing.connectivityTimeoutMs
+        : normalizeModelConnectivityTimeoutMs(options.connectivityTimeoutMs) ?? existing.connectivityTimeoutMs;
       if (existing.apiVariant !== apiVariant
         || existing.thinkingMode !== constrained.mode
         || existing.thinkingEffort !== constrained.effort
         || existing.name !== name
         || existing.vision !== vision
+        || existing.connectivityTimeoutMs !== connectivityTimeoutMs
         || JSON.stringify(existing.facts) !== JSON.stringify(facts)) {
         Object.assign(existing, {
           apiVariant,
+          ...(connectivityTimeoutMs !== undefined ? { connectivityTimeoutMs } : {}),
           ...(facts ? { facts } : {}),
           name,
           thinkingEffort: constrained.effort,
@@ -4514,10 +4702,12 @@ export class SessionStore {
     }
     const now = new Date().toISOString();
     const facts = requestedFacts;
+    const connectivityTimeoutMs = normalizeModelConnectivityTimeoutMs(options.connectivityTimeoutMs);
     const profile: ModelProfile = {
       apiProtocol: provider.apiProtocol,
       apiVariant,
       baseUrl: provider.baseUrl,
+      ...(connectivityTimeoutMs !== undefined ? { connectivityTimeoutMs } : {}),
       createdAt: now,
       ...(facts ? { facts } : {}),
       hasApiToken: provider.hasApiToken,
@@ -4834,6 +5024,13 @@ export class SessionStore {
       restorationSessionId?: string;
     } = {},
   ): Promise<Session> {
+    // [F5] createSession reads getModelApiToken synchronously below (the
+    // "task model must have a saved API token" check) — on a data dir with
+    // ciphertext whose key has not resolved yet (fresh store, no prior
+    // secret-surface touch) that read throws "Model credential storage is
+    // not initialized" instead of answering. POST /api/projects/:id/sessions
+    // matches no secret-surface prefix, so resolve where the read happens.
+    await this.ensureSecretKey();
     const project = this.getProject(projectId);
     if (!project) throw new Error("Project not found");
     const settingsOverrides = this.normalizeSettings(typeof input === "string"
@@ -6327,6 +6524,7 @@ export class SessionStore {
    * process itself — it is never accepted from a browser.
    */
   async setRemoteHostPrivateKey(hostId: string, privateKey: string | null): Promise<RemoteHostTarget> {
+    await this.ensureSecretKey(); // [W34-①] setRemoteHostSecret encrypts with the key
     const host = this.catalog.remoteHosts.find((candidate) => candidate.id === hostId);
     if (!host) throw new Error("Remote host not found");
     this.setRemoteHostSecret(hostId, "privateKey", privateKey);
@@ -6373,6 +6571,7 @@ export class SessionStore {
     passphrase?: string | null;
     trustHostKey?: { algorithm: string; fingerprint: string };
   }): Promise<RemoteHostTarget> {
+    await this.ensureSecretKey(); // [W34-①] token/password/privateKey fields below write ciphertext
     if (input.id === "local") throw new Error("Runner ID local is reserved for the built-in Runner");
     const alias = input.alias.trim();
     if (!/^[A-Za-z0-9._-]{1,255}$/.test(alias)) {
@@ -6515,10 +6714,21 @@ export class SessionStore {
    * secrets all live in one table under one rule, rather than leaving a row
    * that would fail to decrypt.
    */
-  private migrateRemoteHostTokens(): void {
-    if (!this.database || !this.secretKey) return;
+  /**
+   * [W34-①] Migrate legacy remote_host_secrets rows into
+   * remote_host_credentials. Now async: it resolves the DPAPI key only when
+   * legacy rows actually exist (previously it silently no-op'd when
+   * secretKey was unresolved — a lazy-resolution regression risk), so a
+   * data dir without legacy rows pays zero key-resolution cost during load.
+   */
+  private async migrateRemoteHostTokens(): Promise<void> {
+    if (!this.database) return;
     const rows = this.database.prepare("SELECT host_id, encrypted_token FROM remote_host_secrets")
       .all() as Array<{ encrypted_token: string; host_id: string }>;
+    if (!rows.length) return;
+    // Legacy rows exist — the key is genuinely needed for this migration.
+    await this.ensureSecretKey();
+    if (!this.secretKey) return;
     for (const row of rows) {
       try {
         const token = decryptSecretValue(this.secretKey, `remote-host:${row.host_id}`, row.encrypted_token);
@@ -6528,7 +6738,7 @@ export class SessionStore {
         // re-enter the token instead of failing every later host read.
       }
     }
-    if (rows.length) this.database.exec("DELETE FROM remote_host_secrets");
+    this.database.exec("DELETE FROM remote_host_secrets");
   }
 
   private setRemoteHostSecret(hostId: string, kind: RemoteHostSecretKind, value: string | null): void {
@@ -7164,7 +7374,7 @@ export class SessionStore {
     action: PermissionAction,
     resourceValue: string,
     summaryValue: string,
-    context: { description?: PermissionDescription; executionId?: string; toolCallId?: string } = {},
+    context: { description?: PermissionDescription; executionId?: string; toolCallId?: string; waitTimeoutMs?: number } = {},
   ): Promise<
     { allowed: true; authorization: PermissionAuthorization }
     | { allowed: false; request: PermissionRequest }
@@ -7195,7 +7405,9 @@ export class SessionStore {
         }
       }
     }
-    if (session.approvalMode === "always_allow" && action !== "direct_code") {
+    // Always Allow means what it says: a command that runs on the host is
+    // authorized here like any other action instead of asking forever (#2136).
+    if (session.approvalMode === "always_allow") {
       const authorization = this.createPermissionAuthorization({
         action,
         ...context,
@@ -7209,15 +7421,25 @@ export class SessionStore {
       return { allowed: true, authorization: structuredClone(authorization) };
     }
     const matcherResource = permissionMatcherResource(action, resource);
+    // A direct-host consent names the command's class, so a grant for
+    // `gh issue` answers a different `gh issue …` line without a second card —
+    // but only on the same Runner, target, account, workspace and cwd the grant was
+    // made for, which the class key carries.
+    const directClass = context.description?.kind === "direct-host"
+      ? directCommandClass(context.description.command, context.description)
+      : undefined;
+    const matchesResource = (candidate: string) => candidate === matcherResource
+      || candidate === resource
+      || (directClass !== undefined && candidate === directClass);
     const standing = this.catalog.permissionGrants.find((grant) => grant.action === action
-      && (grant.resource === matcherResource || grant.resource === resource)
+      && matchesResource(grant.resource)
       && grant.state === "active"
       && grant.scope !== "once"
       && (grant.scope === "global"
         || (grant.scope === "project" && grant.projectId === session.projectId)
         || ((grant.scope === "conversation" || grant.scope === "session") && grant.sessionId === session.id)));
     const grant = standing ?? this.catalog.permissionGrants.find((candidate) => candidate.action === action
-      && (candidate.resource === matcherResource || candidate.resource === resource)
+      && matchesResource(candidate.resource)
       && candidate.state === "active"
       && candidate.scope === "once"
       && candidate.sessionId === session.id
@@ -7253,6 +7475,10 @@ export class SessionStore {
       state: "pending",
       summary,
       ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}),
+      // The limit this run waits under, so the card can state it. Only a
+      // caller that knows the run's snapshot supplies it; an absent value
+      // means "not recorded", not "unlimited".
+      ...(context.waitTimeoutMs === undefined ? {} : { waitTimeoutMs: context.waitTimeoutMs }),
     };
     this.catalog.permissionRequests.push(request);
     await this.saveCatalog();
@@ -7273,6 +7499,12 @@ export class SessionStore {
   }> {
     const request = this.catalog.permissionRequests.find((candidate) => candidate.id === requestId);
     if (!request) throw new Error("Permission request not found");
+    // An expired question stays on screen as evidence, so a decision can still
+    // arrive for it — from a stale window, a retried click, or a client that
+    // rendered before the wait ran out. It must not grant anything: the run it
+    // belonged to is gone, and `allow_matching` would write a session-wide
+    // grant from a card the user only thought they were answering (#1765).
+    if (request.state === "expired") throw new PermissionRequestExpiredError(requestId);
     if (request.state !== "pending") throw new Error("Permission request was already decided");
     if (!new Set<PermissionDecision>(["allow_once", "allow_matching", "deny"]).has(decision)) {
       throw new Error("Invalid permission decision");
@@ -7287,7 +7519,9 @@ export class SessionStore {
         action: request.action,
         createdAt: decidedAt,
         id: randomUUID(),
-        resource: permissionMatcherResource(request.action, request.resource),
+        resource: request.description?.kind === "direct-host"
+          ? directCommandClass(request.description.command, request.description)
+          : permissionMatcherResource(request.action, request.resource),
         scope: "session",
         sessionId: request.sessionId,
         state: "active",
@@ -7299,7 +7533,9 @@ export class SessionStore {
           candidate.state === "pending"
           && candidate.sessionId === session.id
           && candidate.action === request.action
-          && permissionMatcherResource(candidate.action, candidate.resource) === grant!.resource)
+          && (permissionMatcherResource(candidate.action, candidate.resource) === grant!.resource
+            || (candidate.description?.kind === "direct-host"
+              && directCommandClass(candidate.description.command, candidate.description) === grant!.resource)))
       : [request];
     const permissionEpoch = createPermissionEpoch(
       session.id,
@@ -7376,6 +7612,27 @@ export class SessionStore {
     return structuredClone(cancelled);
   }
 
+  /**
+   * Retire one question nobody answered before its wait ran out (#1765).
+   *
+   * Deliberately not `cancelPendingPermissionRequest`: that state says the run
+   * ended underneath the request, and it is what a user's own stop produces.
+   * An expired request must stay distinguishable from both a refusal and a
+   * cancellation, because the card survives the run and the transcript is the
+   * only record that the question was ever asked.
+   *
+   * The request is not answerable afterwards; `decidePermissionRequest`
+   * refuses it, so the retained card is evidence, never a live button.
+   */
+  async expirePendingPermissionRequest(requestId: string): Promise<PermissionRequest | undefined> {
+    const request = this.catalog.permissionRequests.find((candidate) => candidate.id === requestId);
+    if (!request || request.state !== "pending") return undefined;
+    request.state = "expired";
+    request.decidedAt = new Date().toISOString();
+    await this.saveCatalog();
+    return structuredClone(request);
+  }
+
   async setApprovalMode(
     sessionId: string,
     approvalMode: Session["approvalMode"],
@@ -7413,7 +7670,7 @@ export class SessionStore {
     this.catalog.permissionEpochs.push(permissionEpoch);
     const resolvedPendingRequests = approvalMode === "always_allow"
       ? this.catalog.permissionRequests.filter((request) =>
-          request.sessionId === session.id && request.state === "pending" && request.action !== "direct_code")
+          request.sessionId === session.id && request.state === "pending")
       : [];
     const authorizations = resolvedPendingRequests.map((request) => {
       request.decidedAt = permissionEpoch.createdAt;
@@ -7609,6 +7866,44 @@ export class SessionStore {
     });
   }
 
+  /** Rewrite the queue order of the still-queued runs from the caller's list.
+   *  Only `queued` runs may be reordered — a run the scheduler already took
+   *  (running/blocked/terminal) keeps its place in history — and the whole
+   *  read-modify-write sits inside the same barrier that assigns queueOrder on
+   *  insert, so a concurrent enqueue cannot interleave and lose either write.
+   *  The caller passes the complete ordering of queued runs; ids not in the
+   *  list and foreign ids are refused rather than guessed at. */
+  async reorderSessionRunQueue(sessionId: string, orderedRunIds: string[]): Promise<SessionRun[]> {
+    if (!this.getSession(sessionId)) throw new SessionStoreHttpError("Session not found", 404);
+    return await this.mutateArray<SessionRun, SessionRun[]>(this.sessionRunsPath(sessionId), (runs) => {
+      const queued = runs.filter((run) => run.status === "queued");
+      const ordered = new Set(orderedRunIds);
+      if (queued.length !== orderedRunIds.length || queued.some((run) => !ordered.has(run.id))) {
+        // The refusal the queue card's drag expects: the list raced the
+        // scheduler and no longer names the queue. A typed conflict, so the
+        // route's outer handler answers it alone — every other failure an
+        // ENOSPC, a corrupt array read — reaches the outer classification
+        // as it does for the neighbouring runs routes instead of being
+        // laundered into a 409.
+        throw new SessionStoreHttpError("Order list must name every queued run and only queued runs", 409);
+      }
+      // The rewrite redistributes the queue's own order values: the dragged
+      // list says which id takes which slot, and the values themselves stay
+      // the ones the queue already held. `queueOrder` is global — the
+      // scheduler takes the first queued run in list order and the list is
+      // sorted by it — so renumbering from 1 here could collide with a run
+      // the scheduler already took (it keeps its order), and uniqueness is
+      // the invariant the assignment path and the UI both lean on.
+      const values = queued.map((run) => run.queueOrder).toSorted((left, right) => left - right);
+      const nextOrder = new Map(orderedRunIds.map((id, index) => [id, values[index]!]));
+      for (const run of runs) {
+        const order = nextOrder.get(run.id);
+        if (order !== undefined) run.queueOrder = order;
+      }
+      return structuredClone(queued.toSorted((left, right) => left.queueOrder - right.queueOrder));
+    });
+  }
+
   async updateSessionRun(
     sessionId: string,
     runId: string,
@@ -7628,7 +7923,7 @@ export class SessionStore {
     sessionId: string,
     runId: string,
     status: SessionRunStatus,
-    details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
+    details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "endedOn" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
   ): Promise<SessionRun> {
     return await this.updateSessionRun(sessionId, runId, { ...details, status });
   }
@@ -7638,7 +7933,7 @@ export class SessionStore {
     runId: string,
     expectedStatus: SessionRunStatus,
     status: SessionRunStatus,
-    details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
+    details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "endedOn" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
   ): Promise<SessionRun | undefined> {
     if (!this.getSession(sessionId)) throw new Error("Session not found");
     return await this.mutateArray<SessionRun, SessionRun | undefined>(this.sessionRunsPath(sessionId), (runs) => {
@@ -7785,8 +8080,13 @@ export class SessionStore {
     event: SessionRunEvent["event"],
   ): Promise<SessionRunEvent> {
     this.assertSessionWritable(sessionId);
-    const run = await this.getSessionRun(sessionId, runId);
-    if (!run) throw new Error("Run not found");
+    // One more read before failing: an index observed as briefly absent — a
+    // rename in flight on a mount that does not rename atomically — is exactly
+    // the transient the append should survive. A genuinely deleted run fails
+    // the second read too, and then the error says which of the two it was.
+    let run = await this.getSessionRun(sessionId, runId);
+    if (!run) run = await this.getSessionRun(sessionId, runId);
+    if (!run) throw runNotFoundForEvent(sessionId, runId);
     assertValidStreamId(streamId);
     const path = this.runStreamPath(sessionId, runId, streamId);
     const previous = this.streamAppendQueues.get(path) ?? Promise.resolve();

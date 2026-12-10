@@ -43,7 +43,8 @@ import { getSessionSettings, updateSession } from "../../api/sessions.js";
 import { getIdeaTreeSettings, updateIdeaTreeSettings } from "../../api/settings.js";
 import { TEXT } from "../../text.js";
 import { claimsEscape } from "../dialog-escape.js";
-import { Group, Row, Select } from "../settings/rows.js";
+import { ListSelect } from "../settings/ListSelect.js";
+import { Group, Row } from "../settings/rows.js";
 
 const t = TEXT.ideaTreeOverride;
 const fields = TEXT.settings.system.ideaTree;
@@ -305,7 +306,7 @@ export function IdeaTreeOverrideDialog({
       >
         <header className="modal-header">
           <h2 id="idea-tree-override-title">{t.title}</h2>
-          <button aria-label={t.cancel} className="modal-close" onClick={close} type="button">
+          <button aria-label={TEXT.dialog.close} className="modal-close" onClick={close} type="button">
             ×
           </button>
         </header>
@@ -319,26 +320,29 @@ export function IdeaTreeOverrideDialog({
           {draft === undefined ? null : (
             <Group heading={fields.scopeHeading}>
               <Row hintVisible hint={withGlobal(fields.templateHint, labelOf(TEMPLATES, inherited?.templateId ?? draft.templateId), draft.templateId !== inherited?.templateId)} title={fields.template}>
-                <Select
+                <ListSelect
+                  caption={false}
                   label={fields.template}
                   onChange={(value) => patch({ templateId: value as IdeaTreeSettingsDetails["templateId"] })}
-                  options={TEMPLATES}
+                  choices={TEMPLATES}
                   value={draft.templateId}
                 />
               </Row>
               <Row hintVisible hint={withGlobal(fields.intensityHint, labelOf(INTENSITIES, inherited?.explorationIntensity ?? draft.explorationIntensity), draft.explorationIntensity !== inherited?.explorationIntensity)} title={fields.intensity}>
-                <Select
+                <ListSelect
+                  caption={false}
                   label={fields.intensity}
                   onChange={(value) => patch({ explorationIntensity: value as IdeaTreeSettingsDetails["explorationIntensity"] })}
-                  options={INTENSITIES}
+                  choices={INTENSITIES}
                   value={draft.explorationIntensity}
                 />
               </Row>
               <Row hintVisible hint={withGlobal(fields.directionHint, labelOf(DIRECTIONS, inherited?.scoreDirection ?? draft.scoreDirection), draft.scoreDirection !== inherited?.scoreDirection)} title={fields.direction}>
-                <Select
+                <ListSelect
+                  caption={false}
                   label={fields.direction}
                   onChange={(value) => patch({ scoreDirection: value as IdeaTreeSettingsDetails["scoreDirection"] })}
-                  options={DIRECTIONS}
+                  choices={DIRECTIONS}
                   value={draft.scoreDirection}
                 />
               </Row>

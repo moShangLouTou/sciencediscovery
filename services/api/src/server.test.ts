@@ -27,11 +27,12 @@ import type { TestContext } from "node:test";
 
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { createRunnerServer, type RunnerConfig } from "@sciencediscovery/runner";
 import { RemoteComputeClient, type RemoteSshAccess, type RemoteTransport, type RunnerClient } from "@sciencediscovery/executor";
 import { ModelCatalogFetchError } from "@sciencediscovery/model";
-import { resolveModelFacts } from "@sciencediscovery/schema";
+import { PermissionWaitExpiredError, resolveModelFacts } from "@sciencediscovery/schema";
 import type {
   ApiError,
   ArtifactDerivation,
@@ -101,7 +102,7 @@ import type {
   WorkspaceFileProvenance,
   WorkspaceUploadResult,
 } from "@sciencediscovery/schema";
-import { createLocalSessionTitle, UNTITLED_SESSION_TITLE } from "@sciencediscovery/schema";
+import { createLocalSessionTitle, DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS, DEFAULT_SYSTEM_TIMEOUT_SETTINGS, fallbackSessionTitle, UNTITLED_SESSION_TITLE } from "@sciencediscovery/schema";
 import {
   createWorkspaceTools,
   DEFAULT_MAX_CONCURRENT_SUBAGENTS,
@@ -129,10 +130,10 @@ import { waitUntil } from "../../../test/helpers/wait-until.js";
 import { offlineMcpTransport } from "./mcp/offline-transport.fixture.js";
 import { createJiuwenSwarmAgentFactory } from "./agent-run/jiuwenswarm-agent.js";
 import { SkillCatalog } from "@sciencediscovery/specialist";
-import type { NativeAgentOptions } from "./native-agent/index.js";
+import { DEFAULT_AGENT_IDLE_TIMEOUT_MS, type NativeAgentOptions } from "./native-agent/index.js";
 import { createPublicBiomedSources } from "@sciencediscovery/mcp-sources";
 import { SAMPLE_SESSION_MARKER } from "./sample-session/index.js";
-import { SessionStore } from "./store.js";
+import { PermissionRequestExpiredError, SessionStore } from "./store.js";
 import { EvolutionStore } from "./evolution/store.js";
 import type { McpCatalog, McpInvokeResponse } from "@sciencediscovery/schema";
 import type { McpTransportClient } from "@sciencediscovery/data-source";
@@ -492,6 +493,60 @@ async function waitForRemoval(path: string, timeoutMs = 10_000): Promise<void> {
   }
 }
 
+/**
+ * [W37-② regression] The MCP catalog refresh and the sample-session seed now
+ * run from a `ready.then` hook (plus a settle delay) instead of inside the
+ * boot window, so an API that just started listening briefly reports fixture
+ * connectors as unavailable and has not seeded the sample Session yet. Tests
+ * that assert on either of those observables wait for the same milestones the
+ * application itself waits for. `connectors` polls `/api/mcp/sources` until
+ * every WANTED source is ready (only the fixture's transport can serve them —
+ * the built-in registry lists many more sources that stay unavailable here);
+ * `sampleSession` waits for the sample Project to appear, and
+ * `sampleSessionTitle` (+ `sampleRoot`) deepens it to the seed's completion
+ * marker: seedSampleSession writes project → session → artifact blobs →
+ * dozens of files → subagents → the .sample-session-seeded marker LAST (its
+ * all-or-nothing completion signal), so any observable the test asserts on
+ * below the project row — runs, workspace files, artifact outputs — can
+ * still be in flight at every earlier milestone. The marker file is the one
+ * gate that covers them all. Both only
+ * apply to the tests that need them, keeping the rest of the suite on the
+ * pre-W37-② "listening is enough" contract.
+ */
+async function awaitBootTestBoot(origin: string, options: { connectors?: readonly string[]; sampleSession?: boolean; sampleSessionTitle?: string; sampleRoot?: string } = {}): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    try {
+      const health = await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(2_000) });
+      if (health.status === 200) {
+        if (options.sampleSession) {
+          if (options.sampleSessionTitle && options.sampleRoot) {
+            // The seed's write order is project → session → artifact blobs →
+            // dozens of files → subagents → marker LAST (its all-or-nothing
+            // completion signal). Every API-visible milestone — sessions
+            // listed, runs non-empty, files served — appears BEFORE the writes
+            // that follow it, so polling any of them races the tail of the
+            // seed (run 47013378955: the files assertion read the workspace
+            // before work/sensitivity_summary.md landed). The marker file is
+            // the one wait that subsumes them all.
+            if (existsSync(resolve(options.sampleRoot, SAMPLE_SESSION_MARKER))) return;
+          } else {
+            // Shallow tier: the sample Project listing is enough.
+            const projects = await jsonRequest<Project[]>(`${origin}/api/projects`, { headers: authorization, signal: AbortSignal.timeout(2_000) });
+            if (projects.body.some((project) => project.name === "示例项目")) return;
+          }
+        } else if (options.connectors?.length) {
+          const sources = await jsonRequest<Array<{ manifest: { id: string }; status: { status: string } }>>(`${origin}/api/mcp/sources`, { headers: authorization, signal: AbortSignal.timeout(2_000) });
+          const wanted = options.connectors;
+          if (wanted.every((id) => sources.body.some((source) => source.manifest.id === id && source.status.status === "ready"))) return;
+        } else return;
+      }
+    } catch { /* boot still settling; keep polling */ }
+    if (Date.now() >= deadline) assert.fail(`Fixture API did not reach the awaited boot milestone within 30s: ${JSON.stringify(options)}`);
+    await new Promise((done) => setTimeout(done, 100));
+  }
+}
+
 async function removeTestRoot(root: string): Promise<void> {
   const api = testApiOrigins.get(root);
   if (api) {
@@ -826,12 +881,40 @@ test("API health exposes details only with a valid token on both routes", async 
     }
     const response = await fetch(`${origin}${path}`, { headers: authorization });
     assert.equal(response.status, 200);
-    const health = await response.json() as { runner: RunnerHealth; workspace: unknown; sandboxNetwork: unknown; memoryGraph: string };
+    const health = await response.json() as { build?: unknown; runner: RunnerHealth; workspace: unknown; sandboxNetwork: unknown; memoryGraph: string };
     assert.equal(health.runner.platform, process.platform);
     assert.equal(health.runner.executionTimeoutMs, 60_000);
     assert.ok(health.workspace);
     assert.ok(health.sandboxNetwork);
     assert.equal(typeof health.memoryGraph, "string");
+    // This stack was not started by the packaged shell, so it has no build
+    // identity to report — and the response must not invent one.
+    assert.equal(health.build, undefined);
+  }
+});
+
+test("API health adds the packaged build identity only to the authenticated detail", async (context) => {
+  const root = resolve(process.cwd(), ".tmp", `api-health-build-${Date.now()}-${process.pid}`);
+  await mkdir(root, { recursive: true });
+  context.after(() => removeTestRoot(root));
+  const build = {
+    appVersion: "0.4.0",
+    repoCommit: "44d09cd6a1f69f3f0a5c0f70f0a3e6b5c2d1e0f9",
+    builtAt: "2026-11-30T18:26:01.000Z",
+    platform: "win32",
+  };
+  const { origin } = await startTestApi(context, root, undefined, { build });
+  for (const path of ["/health", "/api/health"]) {
+    // The liveness body is exactly what it was before this field existed:
+    // no build, no version, nothing an unauthenticated caller can fingerprint.
+    const anonymous = await fetch(`${origin}${path}`);
+    assert.equal(anonymous.status, 200);
+    assert.deepEqual(await anonymous.json(), { service: "sciencediscovery-api", liveness: "ok" });
+
+    const authenticated = await fetch(`${origin}${path}`, { headers: authorization });
+    assert.equal(authenticated.status, 200);
+    const health = await authenticated.json() as { build?: unknown };
+    assert.deepEqual(health.build, build);
   }
 });
 
@@ -1129,6 +1212,7 @@ test("a first start seeds the sample Session, and a later one does not repeat it
   await mkdir(root, { recursive: true });
   context.after(() => removeTestRoot(root));
   const { origin } = await startTestApi(context, root, undefined, { sampleSession: true });
+  await awaitBootTestBoot(origin, { sampleSession: true, sampleSessionTitle: "脓毒症内型评分聚类分析", sampleRoot: root });
 
   const projects = await jsonRequest<Project[]>(`${origin}/api/projects`, { headers: authorization });
   const sample = projects.body.find((project) => project.name === "示例项目");
@@ -1141,12 +1225,16 @@ test("a first start seeds the sample Session, and a later one does not repeat it
     headers: authorization,
   });
   assert.equal(runs.body.length, 1);
-  const files = await jsonRequest<{ path: string }[]>(`${origin}/api/sessions/${sessions.body[0]!.id}/files`, {
+  const files = await jsonRequest<{ path: string; provenance?: { origin?: string } }[]>(`${origin}/api/sessions/${sessions.body[0]!.id}/files`, {
     headers: authorization,
   });
   assert.ok(files.body.some((file) => file.path === "work/sensitivity_summary.md"));
   // The analysis's input travels with it, so the trace's steps can be followed.
   assert.ok(files.body.some((file) => file.path === "subspace_score_table.csv"));
+  // The listing reconciles the workspace against the provenance catalog; the
+  // input's uploaded origin has to survive that pass, or the transcript's
+  // first question opens without the attachment it was sent with.
+  assert.equal(files.body.find((file) => file.path === "subspace_score_table.csv")?.provenance?.origin, "upload");
   // 产物 is served from the catalog, so the seed has to publish the artifacts
   // too — the workspace files alone leave that tab empty.
   const outputs = await jsonRequest<{ artifact: { name: string }; version: { version: number } }[]>(
@@ -2291,11 +2379,25 @@ test("loadServerConfig uses safe local defaults", async (context) => {
   assert.equal(config.dataDir, tempRoot);
   assert.equal(config.paperPythonPath, resolve(config.dataDir, "envs/paper/bin/python"));
   assert.equal(config.runnerUrl, "http://127.0.0.1:4311");
-  assert.equal(config.gatewayIdleTimeoutMs, 240_000);
+  assert.equal(config.gatewayIdleTimeoutMs, 900_000);
   assert.equal(config.gatewayTurnTimeoutMs, 0);
   assert.equal(config.runnerExecTimeoutMs, 0);
   assert.equal(config.kernelIdleTimeoutMs, 0);
   assert.equal(config.permissionWaitTimeoutMs, 0);
+});
+
+test("the shipped gateway idle timeout is fifteen minutes wherever it is defined", () => {
+  // #1821: four minutes ended runs whose model call or tool step was silent but
+  // still working. The value is defined twice. The schema default seeds a new
+  // data directory; the agent constant is what an unset
+  // SCIENCE_AGENT_GATEWAY_IDLE_TIMEOUT_MS and a run created without an idle
+  // budget fall back to. Both are pinned here and tied to each other.
+  assert.equal(DEFAULT_SYSTEM_TIMEOUT_SETTINGS.gatewayIdleTimeoutMs, 900_000);
+  assert.equal(DEFAULT_AGENT_IDLE_TIMEOUT_MS, DEFAULT_SYSTEM_TIMEOUT_SETTINGS.gatewayIdleTimeoutMs);
+  assert.equal(
+    loadServerConfig({ ...CONFIGURED_TOKENS }).gatewayIdleTimeoutMs,
+    DEFAULT_SYSTEM_TIMEOUT_SETTINGS.gatewayIdleTimeoutMs,
+  );
 });
 
 test("loadServerConfig defaults the data directory to the repository data dir", () => {
@@ -2413,6 +2515,59 @@ test("creating a Project opens an implicit Session and refines its first-message
   });
   assert.equal(secondRun.status, 200);
   await secondRun.text();
+  assert.equal(namingModel.namingRequests.length, 1);
+});
+
+test("a Session named before its first run still gets the automatic title on that run", { tags: ["swarm:required"] }, async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `session-pre-run-name-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const namingModel = await startAutoNamingModel(context);
+  const { origin } = await startTestApi(context, tempRoot);
+  await createTestModel(origin, {
+    baseUrl: namingModel.baseUrl,
+    model: "auto-name-model",
+    name: "Auto name model",
+  });
+
+  const created = await jsonRequest<CreateProjectResponse>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Pre-run naming" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(created.response.status, 201);
+  const sessionId = created.body.firstSession.id;
+  // The message-first path (an Idea Tree research started from the composer)
+  // stores this same placeholder before any run exists. Reaching the state
+  // through the API is equivalent: the first run must still refine it.
+  const placeholder = fallbackSessionTitle(created.body.firstSession.createdAt);
+  const renamed = await jsonRequest<Session>(`${origin}/api/sessions/${sessionId}`, {
+    body: JSON.stringify({ title: placeholder }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "PATCH",
+  });
+  assert.equal(renamed.response.status, 200);
+  assert.equal(renamed.body.title, placeholder);
+
+  const firstMessage = "Analyze TP53 expression across the uploaded single-cell cohorts and compare conditions";
+  const run = await fetch(`${origin}/api/sessions/${sessionId}/messages`, {
+    body: JSON.stringify({ content: firstMessage }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(run.status, 200);
+  await run.text();
+
+  let named: Session | undefined;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const current = await jsonRequest<Session>(`${origin}/api/sessions/${sessionId}`, { headers: authorization });
+    if (current.body.title === AUTO_NAMING_STORED_TITLE) {
+      named = current.body;
+      break;
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+  }
+  assert.equal(named?.title, AUTO_NAMING_STORED_TITLE);
   assert.equal(namingModel.namingRequests.length, 1);
 });
 
@@ -2877,7 +3032,7 @@ test("aggregateToolText preserves every textual tool-result block", () => {
   }), "first diagnostic\nPython execution timed out after 25 ms");
 });
 
-test("permission wait timeout and abort cancel only the abandoned request and emit its terminal state", async (context) => {
+test("permission wait timeout expires only the abandoned request, aborts cancel their own, and both emit one terminal state", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `permission-timeout-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
   context.after(() => removeTestRoot(tempRoot));
@@ -2907,18 +3062,50 @@ test("permission wait timeout and abort cancel only the abandoned request and em
     runId: run.id,
     sessionId: session.id,
   };
+  // The timeout has to name the request, not only the duration: this string is
+  // what reaches the person who comes back to a failed turn, and "timed out"
+  // without "which question" is what made the turn read as a generic error
+  // (#1765, acceptance 3). Asserted part by part so a partial message fails.
   await assert.rejects(
     waitForPermissionDecision(store, pending.request, 10, undefined, runWait),
-    /Permission wait timed out after 10 ms: Query PubMed/,
+    (error: unknown) =>
+      error instanceof Error
+      && error.message.includes("Permission wait timed out after 10 ms")
+      && error.message.includes("connector pubmed")
+      && error.message.includes(pending.request.id)
+      && error.message.includes("Query PubMed"),
   );
+  // A wait that ran out is `expired`, not `cancelled`: nobody said no, so the
+  // record must not read as a refusal (#1765). The card keeps this state and
+  // the server refuses a decision made after it.
   const timedOut = store.getPermissionRequest(pending.request.id);
-  assert.equal(timedOut?.state, "cancelled");
+  assert.equal(timedOut?.state, "expired");
   assert.ok(timedOut?.decidedAt);
   assert.equal(events.filter((event) => event.type === "permission.resolved").length, 1);
-  assert.equal((await store.getSessionRun(session.id, run.id))?.status, "running");
+  // The run record must not name a wait that has not ended anything yet
+  // (#1765, acceptance 3). The expiry does not resume the run: it is about to
+  // throw, and the record is written by `executeAgentRun`'s `finally` when the
+  // run reaches its terminal status. Writing it here — at the moment the wait
+  // was given up on, while the run was still going — is what let a turn claim
+  // an ending it had not had, so this asserts the absence as deliberately as
+  // the old version asserted the presence.
+  const blockedRun = await store.getSessionRun(session.id, run.id);
+  assert.equal(blockedRun?.status, "blocked");
+  assert.equal(blockedRun?.endedOn, undefined);
+  // `blockedReason` is still the live field and still names the question; it is
+  // cleared when the run resumes, not when the wait times out.
+  assert.deepEqual(blockedRun?.blockedReason, { kind: "permission", requestId: pending.request.id });
   await assert.rejects(
     store.decidePermissionRequest(pending.request.id, "allow_once"),
-    /Permission request was already decided/,
+    /expired/,
+  );
+  // An expired question stays on screen, so a decision can still arrive for
+  // it — and it must refuse rather than grant. `allow_matching` is the
+  // dangerous one: it would write a Session-wide grant from a card whose run
+  // is already gone (#1765, W4).
+  await assert.rejects(
+    store.decidePermissionRequest(pending.request.id, "allow_matching"),
+    /expired/,
   );
 
   const aborted = await store.requestPermission(session.id, "connector", "arxiv", "Query arXiv");
@@ -2929,11 +3116,79 @@ test("permission wait timeout and abort cancel only the abandoned request and em
     waitForPermissionDecision(store, aborted.request, 0, controller.signal, runWait),
     (error: unknown) => error instanceof Error && error.name === "AbortError",
   );
+  // An aborted wait is a genuine cancellation — the run ended underneath the
+  // question — so it keeps that state rather than borrowing the timeout's.
   const abortedRequest = store.getPermissionRequest(aborted.request.id);
   assert.equal(abortedRequest?.state, "cancelled");
   assert.ok(abortedRequest?.decidedAt);
   assert.equal(events.filter((event) => event.type === "permission.resolved").length, 2);
-  assert.equal((await store.getSessionRun(session.id, run.id))?.status, "running");
+  // The abort does not resume the run either: the caller rethrows, and the
+  // status it ends in is written by the run loop, not by the wait. Neither exit
+  // writes an attribution, because neither of them ends the run here — that is
+  // the run loop's job, and only it knows the status the run actually reached.
+  const abortedRun = await store.getSessionRun(session.id, run.id);
+  assert.equal(abortedRun?.status, "blocked");
+  assert.equal(abortedRun?.endedOn, undefined);
+});
+
+/**
+ * A second path reaches the same outcome and needs the same guarantee: a
+ * request retired as `expired` by something else while this wait is still
+ * polling. Returning it instead of failing would let the caller read "deny" and
+ * carry on — the bug this whole change is about, one layer down (#1765).
+ */
+test("a request expired underneath a live wait ends the wait as a failure, not as a refusal", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-permission-expired-underneath-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    apiToken: "test-token",
+    baseUrl: "https://models.example.test/v1",
+    model: "test-model",
+    name: "Test model",
+  });
+  await store.replaceGlobalSettings({ modelId: model.id });
+  const project = await store.createProject("Permission expired underneath");
+  const session = await store.createSession(project.id, "Permission expired underneath");
+  const run = await store.createSessionRun({
+    prompt: "Wait for permission",
+    sessionId: session.id,
+    settingsSnapshot: store.resolveRuntimeSettings(session.id).effective,
+  });
+  await store.updateSessionRunStatus(session.id, run.id, "running", { startedAt: new Date().toISOString() });
+  const pending = await store.requestPermission(session.id, "code", "workspace-code", "Run Python", {
+    executionId: run.id,
+    waitTimeoutMs: 30_000,
+  });
+  if (pending.allowed) throw new Error("Expected a pending permission request");
+  const events: RunStreamEvent[] = [];
+  // Retire it from outside while the wait below is polling. An unlimited wait
+  // would never reach its own deadline, so only this other exit can end it —
+  // which is exactly the path under test.
+  const retiring = (async () => {
+    await delay(250);
+    await store.expirePendingPermissionRequest(pending.request.id);
+  })();
+  // The failure, not the record: `PermissionWaitExpiredError` is the class the
+  // run loop keys its attribution on, and the request it carries is what the
+  // terminal record names.
+  const failure = await waitForPermissionDecision(store, pending.request, 0, undefined, {
+    emit: (event) => { events.push(event); },
+    runId: run.id,
+    sessionId: session.id,
+  }).then(
+    (decided) => { throw new Error(`the wait resolved with ${decided.state} instead of failing`); },
+    (error: unknown) => error,
+  );
+  await retiring;
+  assert.ok(failure instanceof PermissionWaitExpiredError, `expected the expired failure, got ${String(failure)}`);
+  assert.equal(failure.request.id, pending.request.id);
+  assert.equal(failure.request.resource, "workspace-code");
+  // No resume was announced: the run is about to fail, and a `running` frame
+  // would be withdrawn one frame later.
+  assert.equal(events.filter((event) => event.type === "run.status" && event.status === "running").length, 0);
 });
 
 test("runtime-status Kernel teardown is authenticated and proxied to the Runner", async (context) => {
@@ -3329,8 +3584,13 @@ test("native MCP literature flow produces an audited cited summary", { tags: ["s
   const searchSchema = {
       additionalProperties: false,
       properties: {
+        // Keep the fixture equal to the server's advertised signature: when the
+        // catalog and the server disagree, readiness omits the tool as degraded
+        // and the model has nothing to call (#1892).
+        from_date: { maxLength: 10, minLength: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$", type: "string" },
         limit: { default: 5, maximum: 25, minimum: 1, type: "integer" },
         query: { maxLength: 500, minLength: 1, type: "string" },
+        to_date: { maxLength: 10, minLength: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$", type: "string" },
       },
       required: ["query"],
       type: "object",
@@ -3413,6 +3673,7 @@ test("native MCP literature flow produces an audited cited summary", { tags: ["s
     reload: async () => pubmedCatalog,
   };
   const { origin } = await startTestApi(context, tempRoot, mcpTransport);
+  await awaitBootTestBoot(origin, { connectors: ["pubmed"] });
   const model = await createTestModel(origin, {
     baseUrl: modelServer.baseUrl,
     model: "literature-test-model",
@@ -3580,7 +3841,9 @@ test("workbench search and Composer references use authenticated authoritative i
     method: "POST",
   });
   const upload = await fetch(`${origin}/api/sessions/${session.body.id}/files`, {
-    body: JSON.stringify({ content: "# Result\n", path: "reports/result.md" }),
+    // The body carries a word the name does not, so the request below can only
+    // be answered by the content pass the route wires up (F4).
+    body: JSON.stringify({ content: "# Result\nmembrane pressure rose 8%\n", path: "reports/result.md" }),
     headers: { ...authorization, "content-type": "application/json" },
     method: "POST",
   });
@@ -3596,6 +3859,18 @@ test("workbench search and Composer references use authenticated authoritative i
     { hasMore: search.body.hasMore, limit: search.body.limit, offset: search.body.offset, total: search.body.total },
     { hasMore: false, limit: 1, offset: 0, total: 1 },
   );
+
+  // A word from the file's body, absent from every name: this is the route-level
+  // proof that `cas: provenanceRecorder.cas` is wired. Deleting that line leaves
+  // every assertion above green and this one red, which is what the inline
+  // review asked for (F4).
+  const content = await jsonRequest<WorkbenchSearchResponse>(`${origin}/api/search?q=membrane`, {
+    headers: authorization,
+  });
+  assert.deepEqual(content.body.results.map((result) => result.kind), ["artifact"]);
+  assert.equal(content.body.results[0]?.path, "reports/result.md");
+  assert.equal(content.body.results[0]?.snippet, "membrane pressure rose 8%", "the body's line rides along");
+  assert.equal(content.body.total, 1);
 
   const catalog = await jsonRequest<ScientificArtifact[]>(
     `${origin}/api/projects/${project.body.id}/artifacts`,
@@ -3765,6 +4040,28 @@ test("running sessions accept queued runs and start them after the active run co
     "run.status",
     "run.started",
   ]);
+  // The post-persist snapshot frame rides after `run.started` and is the one
+  // event that names the persisted user message (`userMessageId`) — the
+  // desktop's leading row folds exactly on it, so the server side of the
+  // contract needs its own assertion here, not only the reducer's synthetic
+  // events. The frame exists only for runs the queue hand-off leads (the
+  // first run's wire, a fresh send, starts on `run.started` directly).
+  const secondEvents = (await listRunEvents(origin, session.body.id, second.body.id)).map((event) => event.event);
+  const startedAt = secondEvents.findIndex((event) => event.type === "run.started");
+  const namedFrames = secondEvents.filter(
+    (event): event is Extract<RunStreamEvent, { type: "run.status" }> => event.type === "run.status",
+  );
+  const namedFrame = namedFrames.find((event) => event.run?.userMessageId !== undefined);
+  assert.ok(startedAt >= 0, "the queued run started");
+  assert.ok(
+    namedFrame !== undefined && secondEvents.indexOf(namedFrame) > startedAt,
+    "the userMessageId snapshot frame is a run.status after run.started",
+  );
+  assert.equal(namedFrame?.status, "running");
+  const queuedMessage = (await jsonRequest<SessionDetail>(`${origin}/api/sessions/${session.body.id}`, { headers: authorization }))
+    .body.messages.find((message) => message.content === "Queue the second response.");
+  assert.ok(queuedMessage !== undefined, "the queued turn's question persisted");
+  assert.equal(namedFrame?.run?.userMessageId, queuedMessage.id, "the frame names the persisted question");
 });
 
 test("completed runs persist the assistant message identity used by hydrated timeline deduplication", { tags: ["swarm:required"] }, async (context) => {
@@ -6441,6 +6738,62 @@ test("concurrent permission decisions serialize and return an authoritative conf
 });
 
 /**
+ * #1765: the expired card is deliberately left on screen, which makes a late
+ * decision reachable. The guarantee that has to hold is that such a decision
+ * grants nothing — `allow_matching` most of all, because it would write a
+ * Session-wide grant for a run that had already given up and so widen every
+ * later run. Proven on the real timeout path rather than a hand-set state.
+ */
+test("an expired request refuses every late decision and writes no grant", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-permission-expired-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    apiToken: "test-token",
+    baseUrl: "https://models.example.test/v1",
+    model: "test-model",
+    name: "Test model",
+  });
+  await store.replaceGlobalSettings({ modelId: model.id });
+  const project = await store.createProject("Permission expired");
+  const session = await store.createSession(project.id, "Permission expired");
+  const run = await store.createSessionRun({
+    prompt: "Wait for permission",
+    sessionId: session.id,
+    settingsSnapshot: store.resolveRuntimeSettings(session.id).effective,
+  });
+  await store.updateSessionRunStatus(session.id, run.id, "running", { startedAt: new Date().toISOString() });
+  const pending = await store.requestPermission(session.id, "code", "workspace-code", "Run Python", {
+    executionId: run.id,
+    waitTimeoutMs: 1500,
+  });
+  if (pending.allowed) throw new Error("Expected a pending permission request");
+  // The wait running out is what leaves the request `expired`.
+  await assert.rejects(
+    waitForPermissionDecision(store, pending.request, 10, undefined, {
+      emit: () => {},
+      runId: run.id,
+      sessionId: session.id,
+    }),
+    /Permission wait timed out/,
+  );
+
+  // Every answer, not just one: a card with three buttons is three ways in.
+  for (const decision of ["allow_once", "allow_matching", "deny"] as const) {
+    await assert.rejects(
+      store.decidePermissionRequest(pending.request.id, decision),
+      (error: unknown) => error instanceof PermissionRequestExpiredError,
+      `${decision} must be refused on an expired request`,
+    );
+  }
+  // The decisive assertion: no standing grant was written by any of them.
+  assert.deepEqual(store.listPermissionGrants(), [], "an expired request must not write a Session-wide grant");
+  assert.equal(store.getPermissionRequest(pending.request.id)?.state, "expired");
+});
+
+/**
  * A model that runs Python through run_shell twice and then answers. Both calls are governed
  * `code` privileges, so the pair is what an approval-mode switch made between
  * them has to act on. `pauseBeforeSecondCall` holds the second turn until the
@@ -6645,6 +6998,240 @@ test("switching to always-allow during a run stops asking for the tool calls tha
     idleSwitch?.type === "session.approval_mode.changed" ? idleSwitch.approvalMode : undefined,
     "ask_for_dangerous",
   );
+});
+
+test("a run whose authorization wait expires fails with the question named instead of finishing", async (context) => {
+  // The acceptance criterion for #1765, end to end: nobody answers, so the run
+  // must stop and say what it stopped on.
+  //
+  // The loop this pins closed is worth stating, because every part of it was
+  // individually reasonable: the wait throws, `ToolRegistry.executeRegistered`
+  // turns any thrown tool into an `isError` result, the model reads "denied"
+  // and keeps working, and the run reaches `completed` — a finished turn that
+  // reports work it never did, under a transcript claiming it ended on an
+  // unanswered question. The error is marked fatal so it escapes that absorber;
+  // this asserts the consequence rather than the mechanism.
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-permission-wait-expiry-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  // Short enough to keep the case quick, long enough that the request is still
+  // pending when the wait starts polling.
+  const { origin } = await startTestApi(context, tempRoot, undefined, { permissionWaitTimeoutMs: 400 });
+  const fixture = await startTwoPythonCallModel(context);
+  const model = await createTestModel(origin, {
+    baseUrl: fixture.baseUrl,
+    model: "approval-toggle-model",
+    name: "Approval toggle model",
+  });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Permission wait expiry" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ approvalMode: "ask_for_dangerous", modelId: model.id, title: "Wait expiry" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const run = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    body: JSON.stringify({ content: "Run two Python steps." }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.ok(run.body);
+  // Nothing decides the request: the whole point is that nobody answers.
+  const reader = run.body.getReader();
+  const decoder = new TextDecoder();
+  let stream = "";
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    stream += decoder.decode(chunk.value, { stream: true });
+  }
+  stream += decoder.decode();
+  const events = parseSseEvents(stream);
+  const diagnostics = sseDiagnostics(events);
+
+  // The run ends. `run.completed` here would be the bug: the Python step never
+  // ran, so a completed turn would report work that did not happen.
+  assert.ok(
+    events.some((event) => event.type === "run.failed"),
+    `the run must fail rather than finish — ${diagnostics}`,
+  );
+  assert.ok(
+    !events.some((event) => event.type === "run.completed"),
+    `an unanswered authorization must not end in run.completed — ${diagnostics}`,
+  );
+  // The failure is attributed to the wait rather than to a generic failure, so
+  // the sentence the reader gets names the limit and the way out.
+  const failed = events.find((event) => event.type === "run.failed");
+  assert.equal(failed?.errorCode, "timeout", `failure code — ${diagnostics}`);
+  assert.match(String(failed?.error), /permission wait timed out after \d+ ms/i);
+
+  // The tool began and then stopped at the authorization, so it must never
+  // complete: `tool.started` is expected — the request is raised from inside the
+  // tool — while `tool.completed` and `tool.output` are the two records that
+  // would mean the command actually ran. The distinction is the whole point:
+  // the run stopped at the question rather than working around it.
+  assert.equal(
+    events.filter((event) => event.type === "tool.completed" || event.type === "tool.output").length,
+    0,
+    `the tool may not run past the authorization it never got — ${diagnostics}`,
+  );
+  assert.equal(
+    events.filter((event) => event.type === "permission.required").length,
+    1,
+    `exactly one question was asked — ${diagnostics}`,
+  );
+
+  // The persisted record carries the attribution, and carries it only now —
+  // the terminal transition — which is what makes the transcript's sentence
+  // true rather than a claim written while the run was still going.
+  const runId = events.find((event) => event.type === "run.started")?.runId as string | undefined;
+  assert.ok(runId, `the run must name itself — ${diagnostics}`);
+  const runs = await jsonRequest<Array<{ endedOn?: Record<string, unknown>; error?: string; id: string; status: string }>>(
+    `${origin}/api/sessions/${session.body.id}/runs`,
+    { headers: authorization },
+  );
+  const stored = runs.body.find((candidate) => candidate.id === runId);
+  assert.ok(stored, `the run must be persisted — ${diagnostics}`);
+  assert.equal(stored.status, "failed", `persisted run status — ${diagnostics}`);
+  assert.deepEqual(stored.endedOn, {
+    action: "code",
+    kind: "permission",
+    outcome: "expired",
+    requestId: stored.endedOn?.requestId,
+    resource: "workspace-code",
+    waitTimeoutMs: 400,
+  });
+  assert.equal(typeof stored.endedOn?.requestId, "string");
+
+  // And the question itself is retired rather than withdrawn: the card stays in
+  // the transcript as the record of what was asked, and refuses late answers.
+  const requests = await jsonRequest<Array<{ state: string }>>(
+    `${origin}/api/permission-requests?sessionId=${session.body.id}`,
+    { headers: authorization },
+  );
+  assert.equal(requests.body.length, 1, `one authorization was asked — ${diagnostics}`);
+  assert.equal(requests.body[0]?.state, "expired");
+});
+
+test("the JiuwenSwarm backend ends the run on an expired authorization too", { tags: ["swarm:required"] }, async (context) => {
+  // The case above proves the native loop. This one proves the *default*
+  // backend, and it exists because proving only the first was wrong (#1765).
+  //
+  // The native loop absorbs a tool failure in the tool registry, so marking the
+  // error fatal was enough there. JiuwenSwarm has two more absorbers of its
+  // own, both of which turn a failure into data the model continues from:
+  // `answerApproval` answered an expired wait with "deny" — a *decision*, so the
+  // adapter resumed and the run could still complete — and the bridge's
+  // dispatch catch rewrote any rejection into a TOOL_DISPATCH_FAILED result.
+  // Neither reads the registry's marker. A fix verified on the native loop alone
+  // therefore left the shipped configuration behaving exactly as the bug
+  // described, which is what this pins.
+  //
+  // Declaring `swarm:required` is what puts this case on that backend: the
+  // shared runner exports SCIENCE_AGENT_EXECUTOR for the group that declares it.
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-swarm-permission-wait-expiry-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  // Short enough to keep the case quick; the request is raised from inside the
+  // tool, so it is already pending when the wait begins polling.
+  const { origin } = await startTestApi(context, tempRoot, undefined, { permissionWaitTimeoutMs: 400 });
+  const fixture = await startTwoPythonCallModel(context);
+  const model = await createTestModel(origin, {
+    baseUrl: fixture.baseUrl,
+    model: "approval-toggle-model",
+    name: "Approval toggle model",
+  });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Swarm permission wait expiry" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ approvalMode: "ask_for_dangerous", modelId: model.id, title: "Swarm wait expiry" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const run = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    body: JSON.stringify({ content: "Run two Python steps." }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.ok(run.body);
+  // Nobody answers: that is the condition under test, not an oversight.
+  const reader = run.body.getReader();
+  const decoder = new TextDecoder();
+  let stream = "";
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    stream += decoder.decode(chunk.value, { stream: true });
+  }
+  stream += decoder.decode();
+  const events = parseSseEvents(stream);
+  const diagnostics = sseDiagnostics(events);
+
+  // `run.completed` is the bug this whole change is about: the Python step never
+  // ran, so a completed turn is a report of work that did not happen.
+  assert.ok(
+    events.some((event) => event.type === "run.failed"),
+    `the run must fail rather than finish on JiuwenSwarm — ${diagnostics}`,
+  );
+  assert.ok(
+    !events.some((event) => event.type === "run.completed"),
+    `an unanswered authorization must not end in run.completed — ${diagnostics}`,
+  );
+  // Same attribution as the native loop, from the same thrown error: the answer
+  // is not "cancelled" (the run was not torn down) and not a tool result.
+  const failed = events.find((event) => event.type === "run.failed");
+  assert.equal(failed?.errorCode, "timeout", `failure code — ${diagnostics}`);
+  assert.match(String(failed?.error), /permission wait timed out after \d+ ms/i);
+
+  // The tool stopped at the question. `tool.started` is expected — the request
+  // is raised from inside the call — while `tool.completed` and `tool.output`
+  // are the records that would mean the command actually ran.
+  assert.equal(
+    events.filter((event) => event.type === "tool.completed" || event.type === "tool.output").length,
+    0,
+    `the tool may not run past the authorization it never got — ${diagnostics}`,
+  );
+  assert.equal(
+    events.filter((event) => event.type === "permission.required").length,
+    1,
+    `exactly one question was asked — ${diagnostics}`,
+  );
+
+  // Persisted at the terminal transition, and naming what it stopped on. This
+  // is the half that `answerApproval` answering "deny" used to erase: with a
+  // decision recorded, the run reached its own ending and never wrote this.
+  const runId = events.find((event) => event.type === "run.started")?.runId as string | undefined;
+  assert.ok(runId, `the run must name itself — ${diagnostics}`);
+  const runs = await jsonRequest<Array<{ endedOn?: Record<string, unknown>; error?: string; id: string; status: string }>>(
+    `${origin}/api/sessions/${session.body.id}/runs`,
+    { headers: authorization },
+  );
+  const stored = runs.body.find((candidate) => candidate.id === runId);
+  assert.ok(stored, `the run must be persisted — ${diagnostics}`);
+  assert.equal(stored.status, "failed", `persisted run status — ${diagnostics}`);
+  assert.deepEqual(stored.endedOn, {
+    action: "code",
+    kind: "permission",
+    outcome: "expired",
+    requestId: stored.endedOn?.requestId,
+    resource: "workspace-code",
+    waitTimeoutMs: 400,
+  });
+  assert.equal(typeof stored.endedOn?.requestId, "string");
+
+  // Retired, not withdrawn: the card stays as the record of what was asked.
+  const requests = await jsonRequest<Array<{ state: string }>>(
+    `${origin}/api/permission-requests?sessionId=${session.body.id}`,
+    { headers: authorization },
+  );
+  assert.equal(requests.body.length, 1, `one authorization was asked — ${diagnostics}`);
+  assert.equal(requests.body[0]?.state, "expired");
 });
 
 test("switching to ask during a run stops the tool calls that follow for approval", { tags: ["swarm:required"] }, async (context) => {
@@ -7849,12 +8436,163 @@ test("model connectivity endpoint uses the encrypted saved credential", async (c
   assert.doesNotMatch(JSON.stringify(tested.body), /encrypted-connectivity-token/);
 });
 
+test("model connectivity test takes its limit from the profile and stores the last result", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `model-connectivity-timeout-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const provider = createHttpServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // Drain the bounded probe body so the reply is the only variable.
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 1_200));
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content: "OK" } }] }));
+  });
+  await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => provider.close(() => resolveClose())));
+  const providerOrigin = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
+  const { origin } = await startTestApi(context, tempRoot);
+
+  const created = await jsonRequest<ModelProfile>(`${origin}/api/models`, {
+    body: JSON.stringify({
+      apiToken: "slow-gateway-token",
+      baseUrl: `${providerOrigin}/v1`,
+      connectivityTimeoutMs: 300,
+      model: "slow-model",
+      name: "Slow model",
+      proxyPolicy: "none",
+    }),
+    headers: authorization,
+    method: "POST",
+  });
+  assert.equal(created.response.status, 201);
+  assert.equal(created.body.connectivityTimeoutMs, 300);
+  // The list reports the limit a test will wait for: the model's own value,
+  // else the deployment's, else the default. A client that assumed the default
+  // would show 30 s for a model that is tested at 10 s.
+  const inherited = await jsonRequest<ModelProfile>(`${origin}/api/models`, {
+    body: JSON.stringify({
+      apiToken: "slow-gateway-token",
+      baseUrl: `${providerOrigin}/v1`,
+      model: "inherited-model",
+      name: "Inherited model",
+      proxyPolicy: "none",
+    }),
+    headers: authorization,
+    method: "POST",
+  });
+  assert.equal(inherited.response.status, 201);
+  const limitOf = async (id: string) => {
+    const listed = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+    return listed.body.find((candidate) => candidate.id === id)?.effectiveConnectivityTimeoutMs;
+  };
+  assert.equal(await limitOf(created.body.id), 300);
+  const previousLimit = process.env.SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS;
+  if (previousLimit === undefined) {
+    assert.equal(await limitOf(inherited.body.id), DEFAULT_MODEL_CONNECTIVITY_TIMEOUT_MS);
+  }
+  process.env.SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS = "10000";
+  try {
+    assert.equal(await limitOf(inherited.body.id), 10_000, "a deployment limit was not reported for a model without its own");
+    assert.equal(await limitOf(created.body.id), 300, "the model's own value must outrank the deployment's");
+  } finally {
+    if (previousLimit === undefined) delete process.env.SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS;
+    else process.env.SCIENCE_AGENT_MODEL_CONNECTIVITY_TIMEOUT_MS = previousLimit;
+  }
+  const endpoint = `${origin}/api/models/${created.body.id}/test`;
+  const timedOut = await jsonRequest<ModelConnectivityTestResult>(endpoint, {
+    headers: authorization,
+    body: JSON.stringify({ consent: true }),
+    method: "POST",
+  });
+  assert.equal(timedOut.response.status, 200);
+  assert.equal(timedOut.body.category, "timeout");
+  // The failure is stored with the destination and limit it ran under, and the
+  // profile revision stays put so this page may test again.
+  const afterTimeout = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  const timedOutProfile = afterTimeout.body.find((profile) => profile.id === created.body.id)!;
+  assert.equal(timedOutProfile.lastConnectivityTest?.category, "timeout");
+  assert.equal(timedOutProfile.lastConnectivityTest?.timeoutMs, 300);
+  assert.equal(timedOutProfile.lastConnectivityTest?.destination.baseUrl, `${providerOrigin}/v1`);
+  assert.equal(timedOutProfile.updatedAt, created.body.updatedAt, "recording a result must not move the revision");
+  // One retry may raise the limit without editing the saved profile.
+  const retried = await jsonRequest<ModelConnectivityTestResult>(endpoint, {
+    headers: authorization,
+    body: JSON.stringify({ connectivityTimeoutMs: 5_000, consent: true }),
+    method: "POST",
+  });
+  assert.equal(retried.response.status, 200);
+  assert.equal(retried.body.ok, true);
+  const afterRetry = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  const retriedProfile = afterRetry.body.find((profile) => profile.id === created.body.id)!;
+  assert.equal(retriedProfile.lastConnectivityTest?.ok, true);
+  assert.equal(retriedProfile.lastConnectivityTest?.timeoutMs, 5_000);
+  // 「忽略这次结果」 clears it without running another probe.
+  assert.equal((await fetch(`${origin}/api/models/missing/test-result`, { headers: authorization, method: "DELETE" })).status, 404);
+  const cleared = await fetch(`${origin}/api/models/${created.body.id}/test-result`, { headers: authorization, method: "DELETE" });
+  assert.equal(cleared.status, 200);
+  const afterClear = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  assert.equal(afterClear.body.find((profile) => profile.id === created.body.id)?.lastConnectivityTest, undefined);
+});
+
+test("overlapping tests of one revision keep the limit each run measured", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `model-connectivity-key-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const provider = createHttpServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // Drain the probe body; the delay is the only variable.
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 1_200));
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }] }));
+  });
+  await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => provider.close(() => resolveClose())));
+  const providerOrigin = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
+  const { origin } = await startTestApi(context, tempRoot);
+  const created = await jsonRequest<ModelProfile>(`${origin}/api/models`, {
+    body: JSON.stringify({
+      apiToken: "overlap-token",
+      baseUrl: `${providerOrigin}/v1`,
+      model: "overlap-model",
+      name: "Overlap model",
+      proxyPolicy: "none",
+    }),
+    headers: authorization,
+    method: "POST",
+  });
+  assert.equal(created.response.status, 201);
+  const endpoint = `${origin}/api/models/${created.body.id}/test`;
+  // The short run is in flight when the long one starts. A coordinator key
+  // that leaves the limit out would hand the long run the short run's timeout
+  // and then store its own 5 s deadline beside that result.
+  const shortRun = jsonRequest<ModelConnectivityTestResult>(endpoint, {
+    headers: authorization,
+    body: JSON.stringify({ connectivityTimeoutMs: 300, consent: true }),
+    method: "POST",
+  });
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+  const longRun = jsonRequest<ModelConnectivityTestResult>(endpoint, {
+    headers: authorization,
+    body: JSON.stringify({ connectivityTimeoutMs: 5_000, consent: true }),
+    method: "POST",
+  });
+  const [shortResult, longResult] = await Promise.all([shortRun, longRun]);
+  assert.equal(shortResult.body.category, "timeout");
+  assert.equal(longResult.body.ok, true, "the long run was served the short run's result");
+  const listed = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  const record = listed.body.find((profile) => profile.id === created.body.id)?.lastConnectivityTest;
+  assert.equal(record?.category, "ok");
+  assert.equal(record?.timeoutMs, 5_000, "the stored limit does not belong to the run that produced the result");
+});
+
 test("provider REST discovers models, reports upstream failure, and keeps manual fallback honest", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `provider-api-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
   context.after(() => removeTestRoot(tempRoot));
 
-  let failDiscovery = false;
+  let discoveryFailure: { body: unknown; status: number } | undefined;
   const receivedAuth: Array<string | undefined> = [];
   const upstream = createHttpServer((request, response) => {
     receivedAuth.push(request.headers.authorization);
@@ -7863,9 +8601,9 @@ test("provider REST discovers models, reports upstream failure, and keeps manual
       response.end(JSON.stringify({ error: "not found" }));
       return;
     }
-    if (failDiscovery) {
-      response.writeHead(403, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: { message: "model-list permission denied" } }));
+    if (discoveryFailure) {
+      response.writeHead(discoveryFailure.status, { "content-type": "application/json" });
+      response.end(JSON.stringify(discoveryFailure.body));
       return;
     }
     response.writeHead(200, { "content-type": "application/json" });
@@ -7953,20 +8691,68 @@ test("provider REST discovers models, reports upstream failure, and keeps manual
   const afterPreview = await jsonRequest<{ providers: ModelProvider[] }>(`${origin}/api/providers`, { headers: authorization });
   assert.equal(afterPreview.body.providers.length, 1, "a preview never saves a provider");
 
-  failDiscovery = true;
-  const failedPreview = await jsonRequest<{ error: string }>(`${origin}/api/providers/preview-models`, {
+  // A permission failure is honest and has no stable code: only a rejected
+  // credential tells the client to rotate the account session.
+  discoveryFailure = { body: { error: { message: "model-list permission denied" } }, status: 403 };
+  const failedPreview = await jsonRequest<{ code?: string; error: string }>(`${origin}/api/providers/preview-models`, {
     body: previewBody,
     headers: { ...authorization, "content-type": "application/json" },
     method: "POST",
   });
   assert.equal(failedPreview.response.status, 502);
   assert.match(failedPreview.body.error, /403.*model-list permission denied/);
-  const failedRefresh = await jsonRequest<{ error: string }>(
+  assert.equal(failedPreview.body.code, undefined);
+  const failedRefresh = await jsonRequest<{ code?: string; error: string }>(
     `${origin}/api/providers/${provider.body.id}/models?refresh=1`,
     { headers: authorization },
   );
   assert.equal(failedRefresh.response.status, 502);
   assert.match(failedRefresh.body.error, /403.*model-list permission denied/);
+  assert.equal(failedRefresh.body.code, undefined);
+
+  // The credits model authenticates with the account session token. A gateway
+  // 401 is the one failure a client can heal: rotate the rejected token, write
+  // it to the provider and retry. The stable code is what says so.
+  discoveryFailure = {
+    body: { error: { code: "invalid_token", message: "access token is not valid" } },
+    status: 401,
+  };
+  const rejectedPreview = await jsonRequest<{ code?: string; error: string }>(`${origin}/api/providers/preview-models`, {
+    body: previewBody,
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(rejectedPreview.response.status, 502);
+  assert.match(rejectedPreview.body.error, /401.*invalid_token/);
+  assert.equal(rejectedPreview.body.code, undefined,
+    "a preview lists an unsaved draft with no stored session to refresh");
+  const rejectedRefresh = await jsonRequest<{ code?: string; error: string }>(
+    `${origin}/api/providers/${provider.body.id}/models?refresh=1`,
+    { headers: authorization },
+  );
+  assert.equal(rejectedRefresh.response.status, 502);
+  assert.match(rejectedRefresh.body.error, /401.*invalid_token/);
+  assert.equal(rejectedRefresh.body.code, "PROVIDER_CREDENTIAL_REJECTED");
+
+  // Every other upstream answer keeps its plain 502.
+  discoveryFailure = { body: { error: { message: "rate limited" } }, status: 429 };
+  const rateLimitedRefresh = await jsonRequest<{ code?: string; error: string }>(
+    `${origin}/api/providers/${provider.body.id}/models?refresh=1`,
+    { headers: authorization },
+  );
+  assert.equal(rateLimitedRefresh.response.status, 502);
+  assert.match(rateLimitedRefresh.body.error, /429.*rate limited/);
+  assert.equal(rateLimitedRefresh.body.code, undefined);
+
+  discoveryFailure = { body: { error: { message: "upstream exploded" } }, status: 500 };
+  const failedUpstreamRefresh = await jsonRequest<{ code?: string; error: string }>(
+    `${origin}/api/providers/${provider.body.id}/models?refresh=1`,
+    { headers: authorization },
+  );
+  assert.equal(failedUpstreamRefresh.response.status, 502);
+  assert.match(failedUpstreamRefresh.body.error, /500.*upstream exploded/);
+  assert.equal(failedUpstreamRefresh.body.code, undefined);
+  discoveryFailure = undefined;
 
   const fallback = await jsonRequest<ModelProfile>(`${origin}/api/providers/${provider.body.id}/models`, {
     body: JSON.stringify({ model: "verified-manual-id", vision: true }),
@@ -10355,6 +11141,11 @@ test("deep checkpoint forwards selected MCP readiness without duplicating main n
       }}]} as unknown as McpInvokeResponse;
   }};
   const {origin} = await startTestApi(context, tempRoot, transport);
+  // Only pubmed's manifest maps to the fixture's "biomed" server; arxiv's
+  // manifest rides a different mcpServerId that this transport never serves,
+  // so waiting for both would never return (same trap the first version of
+  // this helper fell into server-side).
+  await awaitBootTestBoot(origin, { connectors: ["pubmed"] });
   const model = await createTestModel(origin);
   const project = await jsonRequest<CreateProjectResponse>(`${origin}/api/projects`, {headers: authorization, method: "POST", body: JSON.stringify({name: "Review MCP"})});
   const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {headers: authorization, method: "POST",

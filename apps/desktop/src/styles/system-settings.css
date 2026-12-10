@@ -321,7 +321,30 @@
 .settings-group-detail .settings-card .settings-row .row-control { align-items: center; }
 
 .settings-group-detail .settings-actions { display: flex; gap: 8px; margin-bottom: 10px; }
-.settings-group-detail .settings-actions.is-end { justify-content: flex-end; }
+/* A right-packed row anchors its right edge, so anything that joins it — the
+   confirmation, a longer saving label, a 503 sentence — moves the button left by
+   the newcomer's width and leaves it there until the next edit (#1907). The
+   message gets a column of its own instead: the button keeps the right column, so
+   its left edge does not move, and a long failure ellipsizes rather than wrapping
+   the row and growing its height. */
+.settings-group-detail .settings-actions.is-end {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.settings-group-detail .settings-actions.is-end > small {
+  grid-column: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Both labels sit in one grid cell, so the button is as wide as the longer one and
+   保存 → 保存中… cannot move its left edge either. */
+.settings-group-detail .settings-actions.is-end > button { grid-column: 2; display: inline-grid; }
+.settings-group-detail .settings-actions.is-end > button > .settings-action-label { grid-area: 1 / 1; }
+.settings-group-detail .settings-actions.is-end > button > .settings-action-label[data-visible="false"] { visibility: hidden; }
 
 .row-inline-control {
   display: flex;
@@ -444,7 +467,7 @@
   width: 100%;
   padding: 9px 10px;
   border: 0;
-  border-radius: var(--radius-s);
+  border-radius: 12px;
   background: transparent;
   color: var(--text-strong);
   font: inherit;
@@ -581,7 +604,7 @@
 .proxy-default-controls > .row-inline-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; width: 100%; }
 .proxy-default-controls select { width: 100%; min-width: 0; max-width: 100%; }
 .proxy-default-controls .secondary-button,
-.proxy-bypass-editor .secondary-button { height: 34px; border-radius: 8px; font-size: 13px; white-space: nowrap; }
+.proxy-bypass-editor .secondary-button { height: 34px; border-radius: 12px; font-size: 13px; white-space: nowrap; }
 .proxy-bypass-editor { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .proxy-bypass-editor .field-input { flex: 1 1 240px; min-width: 0; }
 .proxy-bypass-editor .secondary-button { flex: 0 0 auto; }
@@ -681,3 +704,5 @@
 .settings-skeleton-row + .settings-skeleton-row { border-top: 1px solid #ededed; }
 .settings-skeleton-row .settings-skeleton-block { height: 12px; }
 .settings-skeleton-row .settings-skeleton-block.is-name { height: 26px; }
+
+.environment-details-header > button, .environment-setup-progress > button, .machine-actions > button { border-radius: 12px; }

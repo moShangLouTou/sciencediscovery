@@ -36,9 +36,11 @@ import type {
   RuntimeSettingsOverrides,
 } from "../../../api/types.js";
 import type { ConfirmRequest, Toast } from "../../../app/use-workspace.js";
+import { canOpenExternalInShell, delegateExternalToShell } from "../../../app/shell-bridge.js";
 import { useLoaded } from "../../../app/use-loaded.js";
 import { writeSettingsCache } from "../../../app/settings-cache.js";
 import { TEXT } from "../../../text.js";
+import { useTabs } from "../../use-tabs.js";
 import { McpModal } from "../McpModal.js";
 import { McpAddMenu } from "../McpAddMenu.js";
 import { draftOf, emptyDraft, inputOf, parseMcpDrafts, draftProblem, secretProblem, type Draft, type SecretRow } from "../mcp-config.js";
@@ -144,6 +146,13 @@ export function McpServers({ client, onConfirm, onToast, onTry }: Props) {
   const servers = discovery?.base === loaded.value ? discovery?.servers : loaded.value?.custom;
 
   const [category, setCategory] = useState<"all" | "mine" | "official">("all");
+  const categoryTabs = useTabs({
+    idBase: "mcp-source",
+    onChange: setCategory,
+    sharedPanelId: "mcp-server-list",
+    value: category,
+    values: ["all", "mine", "official"] as const,
+  });
   const [query, setQuery] = useState("");
   const matches = (name: string, description: string) => `${name} ${description}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   const visibleServers = (servers ?? []).filter((server) => category !== "official" && matches(server.name, server.description));
@@ -222,19 +231,23 @@ export function McpServers({ client, onConfirm, onToast, onTry }: Props) {
 
   /** Open the provider's page and hand it the URL the route minted.
    *
-   *  The minted URL is kept for the row as well: a blocked popup would otherwise
-   *  leave an `authorizing` state the user has no way to finish, and the page it
-   *  points at must not be able to navigate this window (`opener` cleared). */
+   *  Under the desktop shell the page opens in the system browser and no popup
+   *  is created; the minted URL is still kept for the row in case the OS
+   *  refuses. In a plain browser the popup must be created synchronously in
+   *  this click gesture (`opener` cleared), and the row link covers a blocked
+   *  popup. Neither path may let the provider navigate this window. */
   const authorize = async (server: CustomMcpServerDetails) => {
     setBusy(true);
     setFailure(undefined);
-    const popup = typeof window === "undefined" || typeof window.open !== "function"
+    const delegated = canOpenExternalInShell();
+    const popup = delegated || typeof window === "undefined" || typeof window.open !== "function"
       ? null
       : window.open("about:blank", "_blank", "popup,width=620,height=760");
     if (popup !== null) popup.opener = null;
     try {
       const started = await startMcpAuthorization(client, server.id, `${window.location.origin}/api/mcp/oauth/callback`);
-      if (popup !== null && !popup.closed) popup.location.replace(started.authorizationUrl);
+      if (delegated) delegateExternalToShell(started.authorizationUrl);
+      else if (popup !== null && !popup.closed) popup.location.replace(started.authorizationUrl);
       setAuthorizingUrl({ id: server.id, url: started.authorizationUrl });
       loaded.reload();
     } catch (reason) {
@@ -465,9 +478,9 @@ export function McpServers({ client, onConfirm, onToast, onTry }: Props) {
         {(page) => (
           <Group>
             <div className="settings-catalog-toolbar mcp-page-toolbar">
-              <div role="tablist" aria-label="MCP">
-                {(["all", "mine", "official"] as const).map((value) => <button key={value} role="tab" type="button"
-                  aria-selected={category === value} onClick={() => setCategory(value)}>
+              <div {...categoryTabs.tabListProps} role="tablist" aria-label="MCP">
+                {(["all", "mine", "official"] as const).map((value) => <button {...categoryTabs.tabProps(value)} key={value} type="button"
+                  onClick={() => setCategory(value)}>
                   {value === "all" ? TEXT.settings.system.mcp.allMcp : value === "mine" ? TEXT.settings.system.mcp.myMcp : TEXT.settings.system.mcp.officialMcp}
                   {" "}({value === "all" ? (servers ?? page.custom).length + page.builtins.length : value === "mine" ? (servers ?? page.custom).length : page.builtins.length})
                 </button>)}
@@ -486,9 +499,14 @@ export function McpServers({ client, onConfirm, onToast, onTry }: Props) {
             </div>
             <p className="mcp-bulk-hint">{TEXT.settings.system.mcp.bulkHint}</p>
             {page.custom.length === 0 && page.builtins.length === 0 ? (
-              <p className="settings-empty">{TEXT.settings.system.mcp.empty}</p>
+              // The panel element exists in the empty state as well: every tab
+              // names it with `aria-controls`, and an IDREF to nothing is what
+              // an empty catalog used to hand assistive tech (#1855 review).
+              <div {...categoryTabs.panelProps(category)} className="mcp-servers-grid">
+                <p className="settings-empty">{TEXT.settings.system.mcp.empty}</p>
+              </div>
             ) : (
-              <div className="mcp-servers-grid">
+              <div {...categoryTabs.panelProps(category)} className="mcp-servers-grid">
                 {!visibleServers.length && !visibleBuiltins.length ? <p className="settings-empty">{TEXT.settings.system.mcp.noMatches}</p> : null}
                 {visibleServers.map((server) => <McpServerCard key={server.id}
                   name={server.name} description={server.description} builtin={false}

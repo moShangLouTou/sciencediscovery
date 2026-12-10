@@ -51,7 +51,7 @@ const PERMISSION_DESCRIPTIONS: PermissionDescriptionRenderers = {
     `DIRECT HOST EXECUTION: Runner ${runnerId}, ${target}, account ${account}, workspace ${workspaceRoot}, cwd ${cwd || "."}`
     + `${subagentId ? `, subagent ${subagentId}` : ""}. No sandbox filesystem, process or network isolation; host credentials may be accessible.`
     + ` The sandbox network mode and domain allowlist do not apply here, so a host just denied in the sandbox may still be reached through this channel.`
-    + ` Host effects cannot all be tracked or rolled back. Matching consent covers only this exact command and scope during this Agent run, with no fixed TTL.`
+    + ` Host effects cannot all be tracked or rolled back. Allow similar covers this kind of command — the program plus the subcommands its CLI declares (for example gh issue edit, kubectl get pods), or this exact line for a program with no declared subcommand — for the rest of this Session on the same Runner, target, account, workspace and cwd, until it is revoked in settings; a flag before the subcommand is complete, a chained line or a wrapped line is covered only as itself. There is no fixed TTL.`
     + ` Approval does not execute. Command:\n${command}`,
   "specialist-runtime": ({ runtime, workspaceRoot }) =>
     `Run ${runtime} directly on the API host in ${workspaceRoot}. This removes the outer sandbox for this task; platform tools retain their own permissions.`,
@@ -141,15 +141,15 @@ export const EN: Text = {
     untitledSession: "Research session", downloadFailed: "The evidence package could not be downloaded. Try again.",
     readOnly: "Imported evidence · Read-only. Create an independent copy to continue with the retained materials.", copying: "Copying research in the background…", failed: "Operation failed",
     recalculating: "Recalculating…",
-    omissionsSummary: (count: number) => `Not included: ${count} workspace file${count === 1 ? "" : "s"}`, download: "Download", preparing: "Preparing the package in the background…", close: "Close", copyMissing: "The conversation or operation record for this copy no longer exists; waiting has stopped. Create a new continuation.", copyPollingFailed: "Unable to read copy progress; retries have stopped. Refresh or try again later.", legacyUnavailable: "The local service is temporarily unavailable, retrying…", exportPollingFailed: "Unable to read export progress; retries have stopped. Export again later.", exportMissing: "The export task no longer exists. Export again.",
+    omissionsSummary: (count: number) => `Not included: ${count} workspace file${count === 1 ? "" : "s"}`, download: "Download", preparing: "Preparing the package in the background…", close: "Close", closeBranch: "Close the branch dialog", copyMissing: "The conversation or operation record for this copy no longer exists; waiting has stopped. Create a new continuation.", copyPollingFailed: "Unable to read copy progress; retries have stopped. Refresh or try again later.", legacyUnavailable: "The local service is temporarily unavailable, retrying…", exportPollingFailed: "Unable to read export progress; retries have stopped. Export again later.", exportMissing: "The export task no longer exists. Export again.",
     exportDownloadStartTimeout: "Timed out waiting for the evidence package download to start. Check your connection and try again.",
     exportDownloadStalled: "The evidence package download stalled. Check your connection and try again.",
-    necessary: "Necessary", recordsBytes: "Record data", retryPreview: "Recalculate size", previewRetrying: "Still calculating the size…", pendingLong: "The size preview is taking unusually long. Recalculate it, or cancel and try again later.", detailsRaw: "Technical details", taskMissing: "That export task no longer exists. Export again.", taskExpired: "The exported file has expired. Export again.", taskRestarted: "The export was still running when the service restarted. Export again.", taskRevisionChanged: "The conversation has changed. Recalculate the size preview, then export again.", complete: "Complete", exportTypes: "Export type", badgeConversation: "Conversation", badgeCurrentFiles: "Current files", badgeDependencies: "Dependencies", badgeFileVersions: "File versions", badgeHistory: "Existing history", selectAll: "Select all", filesWithCount: (count: number) => `Workspace files (${count})`, otherContent: "Also include", readOnlyTitle: "Read-only snapshot", readOnlyBadge: "Read only", contextFrom: "Context from", dropHint: "Drop or choose a research package", necessaryHint: "Keeps the conversation, the current files and the required dependencies", completeHint: "Includes every file, historical version and research record", graph: "Include the full scientific memory", estimate: "Estimated size", estimateDownload: "Estimated download", downloadNote: "The downloaded .sdresearch file is gzip-compressed: the estimate is the size of that download, and the uncompressed estimate is the archive it unpacks to.", estimateFailed: "Could not estimate the size", estimateUncompressed: "Uncompressed estimate", calculating: "Calculating scope and size…", sizeLimit: (size: string) => `Uncompressed limit: ${size}`, overLimit: (size: string, limit: string) => `This selection is ${size} uncompressed, over the ${limit} limit. Switch to the necessary export, or deselect the largest workspace files.`, overLimitNecessaryOnly: "The necessary export is already the smallest scope: only exporting anyway, or deselecting workspace files, can make it fit.", overLimitRisk: "Exporting anyway reads the whole scope and compresses it in memory: it can take a long time and may exhaust this machine's memory.", exportAnyway: "Export anyway", overLimitConfirmed: "Over-limit export confirmed. The package will exceed the documented limit.", packageTooLarge: "This research package is over the size limit this build accepts. If you exported it, export again with a smaller scope; if someone sent it to you, ask them for a smaller export.", packageMetadataTooLarge: "The record data is over the 64 MiB limit this build can read. If you exported it, including the full trajectory is what most often pushes it over: uncheck it and export again, or use the necessary export. If someone sent it to you, ask them for a smaller export.", evidenceOnly: "Packages support inspection and continuation. Import does not execute code or restore permission grants.", choose: "Select a .sdresearch package", objects: "content objects", importOmissions: (count: number) => `Not included: ${count} item${count === 1 ? "" : "s"}`, omissionText: {
+    necessary: "Necessary", recordsBytes: "Record data", retryPreview: "Recalculate size", previewRetrying: "Still calculating the size…", pendingLong: "The size preview is taking unusually long. Recalculate it, or cancel and try again later.", detailsRaw: "Technical details", taskMissing: "That export task no longer exists. Export again.", taskExpired: "The exported file has expired. Export again.", taskRestarted: "The export was still running when the service restarted. Export again.", taskRevisionChanged: "The conversation has changed. Recalculate the size preview, then export again.", complete: "Complete", exportTypes: "Export type", badgeConversation: "Conversation", badgeCurrentFiles: "Current files", badgeDependencies: "Dependencies", badgeFileVersions: "File versions", badgeHistory: "Existing history", selectAll: "Select all", filesWithCount: (count: number) => `Workspace files (${count})`, otherContent: "Also include", readOnlyTitle: "Read-only snapshot", readOnlyBadge: "Read only", readOnlyArchived: "Archived — read-only", contextFrom: "Context from", dropHint: "Drop or choose a research package", necessaryHint: "Keeps the conversation, the current files and the required dependencies", completeHint: "Includes every file, historical version and research record", graph: "Include the full scientific memory", estimate: "Estimated size", estimateDownload: "Estimated download", downloadNote: "The downloaded .sdresearch file is gzip-compressed: the estimate is the size of that download, and the uncompressed estimate is the archive it unpacks to.", estimateFailed: "Could not estimate the size", estimateUncompressed: "Uncompressed estimate", calculating: "Calculating scope and size…", sizeLimit: (size: string) => `Uncompressed limit: ${size}`, overLimit: (size: string, limit: string) => `This selection is ${size} uncompressed, over the ${limit} limit. Switch to the necessary export, or deselect the largest workspace files.`, overLimitNecessaryOnly: "The necessary export is already the smallest scope: only exporting anyway, or deselecting workspace files, can make it fit.", overLimitRisk: "Exporting anyway reads the whole scope and compresses it in memory: it can take a long time and may exhaust this machine's memory.", exportAnyway: "Export anyway", overLimitConfirmed: "Over-limit export confirmed. The package will exceed the documented limit.", packageTooLarge: "This research package is over the size limit this build accepts. If you exported it, export again with a smaller scope; if someone sent it to you, ask them for a smaller export.", packageMetadataTooLarge: "The record data is over the 64 MiB limit this build can read. If you exported it, including the full trajectory is what most often pushes it over: uncheck it and export again, or use the necessary export. If someone sent it to you, ask them for a smaller export.", evidenceOnly: "Packages support inspection and continuation. Import does not execute code or restore permission grants.", choose: "Select a .sdresearch package", objects: "content objects", importOmissions: (count: number) => `Not included: ${count} item${count === 1 ? "" : "s"}`, omissionText: {
           family: { artifact: "Artifact", cas: "Package object", evolve: "Evolution search", review: "Review record", run: "Run", trajectory: "Trajectory entry", version: "File version", workspace: "Workspace file" },
           hint: { artifact: "A version of this artifact was not carried in the package.", cas: "The package references object content that is missing.", evolve: "The evolution search's candidate trees, scores or budgets were not carried.", review: "A review record could not be written or read while packaging.", run: "The record of this run is incomplete.", trajectory: "A trajectory entry of this session could not be read.", version: "The original content of a file version is missing.", workspace: "A workspace file's content could not be read or is missing.", unparsed: "The package manifest carries this entry, but it is not readable text." },
           unrepresentable: "unrepresentable value",
           unparsed: (raw: string) => `${raw} (not readable text)`,
-        }, importHint: "Restore conversation, files and evidence as a read-only snapshot. Continuing research creates an independent new session. The original record is preserved.", branchHint: "Choose a completed reply. The branch inherits the prefix and recoverable evidence, excluding later research.", reply: "Branch starting point", working: "Working…", startExport: "Start export", cancelAction: "Cancel", chooseFile: "Choose a file", reselect: "Choose another", confirmImport: "Import", exportSaving: "Saving package…", exportSaved: "Package saved", exportSaveFailed: "Failed to save the package", exportCanceled: "Export canceled", openLocation: "Open file location", exportsInProgress: (count: number) => `${count} export${count === 1 ? "" : "s"} in progress`, retrySave: "Retry save", savedExports: "Saved packages",
+        }, importHint: "Restore conversation, files and evidence as a read-only snapshot. Continuing research creates an independent new session. The original record is preserved.", branchHint: "Choose a completed reply. The branch inherits the prefix and recoverable evidence, excluding later research.", reply: "Branch starting point", working: "Working…", startExport: "Start export", cancelAction: "Cancel", chooseFile: "Choose a file", reselect: "Choose another", confirmImport: "Import", importedSuccess: "Research package imported.", importedSessionCount: (count: number) => `Research package imported: ${count} sessions.`, importedAlreadyInProject: "This research package is already in this project. The original session was opened and no duplicate copy was created.", exportSaving: "Saving package…", exportSaved: "Package saved", exportSaveFailed: "Failed to save the package", exportCanceled: "Export canceled", openLocation: "Open file location", exportsInProgress: (count: number) => `${count} export${count === 1 ? "" : "s"} in progress`, retrySave: "Retry save", savedExports: "Saved packages",
   },
   /** Export history: the study packages this machine has saved, reachable again
    *  after the export dialog closed or the app restarted (#1154). */
@@ -216,6 +216,11 @@ export const EN: Text = {
     subtitle: "Signing in with HUAWEI ID grants credits you can spend on the free model. The sign-in button below opens the HUAWEI account page in your default browser (this application does not access or retain the HUAWEI ID phone number).",
     huaweiButton: "Continue with HUAWEI ID",
     skipToModel: "Skip for now and configure a custom model",
+    localTokenLink: "Use a local access token",
+    localTokenTitle: "Connect to the local service",
+    localTokenBody:
+      "This browser has no access credential yet. On the machine running ScienceDiscovery, read secrets/auth-token in the data directory (by default .sciencediscovery-data/secrets/auth-token) and paste it below; if SCIENCE_AGENT_AUTH_TOKEN is set, use that value.",
+    localTokenRejected: "The local service refused this credential. Copy it again from secrets/auth-token on that machine and retry.",
     entering: "Entering the workspace…",
     redirecting: "Waiting for HUAWEI ID…",
     verifying: "Confirming your session…",
@@ -352,6 +357,10 @@ export const EN: Text = {
     searchRetry: "Retry",
     searchPlaceholder: "Search",
     searchLabel: "Search",
+    /** The search button's tooltip with the key it answers to. The aria
+     *  label stays the bare word: a screen reader is told the key through
+     *  `aria-keyshortcuts`, and hearing it twice reads as noise (#1864). */
+    searchLabelWithShortcut: (keys: string) => `Search (${keys})`,
     searchAll: "All",
     searchClose: "Close",
     searchKinds: "What to search",
@@ -360,7 +369,16 @@ export const EN: Text = {
     searchSessions: "Sessions",
     searchArtifacts: "Artifacts",
     searchEmpty: (query: string) => `Nothing matches "${query}". Search matches names, titles and messages inside a session.`,
+    /** Why a name hit has no matching line when its body could not be read: the
+     *  words follow block A's verdict, so they say which gate refused it. */
+    searchUnsearchable: (reason: "binary" | "not_text" | "too_large") =>
+      reason === "binary" ? "Content not searchable (binary file)"
+        : reason === "too_large" ? "Content not searchable (over 2 MB)"
+          : "Content not searchable (not a text file)",
     searchFailed: "Search failed. Try again.",
+    searchShown: (shown: number, total: number) => `Showing ${shown} of ${total}`,
+    searchMore: "Load more",
+    searchMoreAny: "More results",
     collapseSidebar: "Collapse sidebar",
     expandSidebar: "Show sidebar",
     renameHint: "Double-click to rename",
@@ -381,6 +399,160 @@ export const EN: Text = {
     restore: "Restore",
     confirm: "Confirm",
     cancel: "Cancel",
+    export: "Export",
+  },
+
+  trajectory: {
+    export: "Export trajectory",
+    saveTitle: "Export trajectory (includes the full conversation and tool results; keep it safe)",
+    saveButton: "Save",
+    filterName: "Trajectory file (NDJSON)",
+    untitled: "Session",
+    fileSuffix: "trajectory",
+    exported: (name: string) => `Trajectory exported: ${name}`,
+    failed: "Could not export the trajectory",
+  },
+
+  trajectoryView: {
+    viewConversation: "Chat",
+    viewTrajectory: "Trajectory",
+    title: "Trajectory",
+    summary: (turns: number, entries: number, agents: number) => `${turns} turns · ${entries} records · ${agents} agents`,
+    refresh: "Refresh",
+    back: "Back to chat",
+    loading: "Reading the trajectory…",
+    loadError: "Could not read the trajectory",
+    retry: "Retry",
+    empty: "This session has no trajectory yet. Run a task and come back.",
+    untimed: "These records have no reliable time; they are listed in record order.",
+    integrity: (count: number) => `Recording completeness (${count})`,
+    loadEarlier: "Load earlier records",
+    loadingEarlier: "Loading earlier records…",
+    turn: (turn: number) => `Turn ${turn}`,
+    noTimeGroup: "No recorded time",
+    kind: {
+      system: "System",
+      context: "Context",
+      user: "User",
+      assistant: "Assistant",
+      tool: "Tool",
+      toolResult: "Tool result",
+      mcp: "MCP",
+      request: (number: number) => `Request ${number}`,
+      compacted: "Compacted",
+      trimmed: "History trimmed",
+      uncompared: "Not compared",
+      update: "Update",
+    },
+    requestMeta: (messages: number, tools: number) => `${messages} messages · ${tools} tools`,
+    retryBadge: "Retry",
+    firstBadge: "First request",
+    systemPromptRow: "System prompt",
+    toolsRow: (count: number) => `${count} tool definitions`,
+    compactedRow: (messages: number | undefined, pruned: number | undefined) =>
+      ["Context compacted", messages === undefined ? "" : `${messages} messages merged`, pruned === undefined ? "" : `${pruned} tool results pruned`].filter(Boolean).join(" · "),
+    trimmedRow: (messages: number | undefined, pruned: number | undefined) =>
+      ["Older history changed", messages === undefined ? "" : `${messages} messages dropped`, pruned === undefined ? "" : `${pruned} tool results pruned`].filter(Boolean).join(" · "),
+    uncomparedRow: "The previous request's input could not be read, so this request was not compared.",
+    updateRow: (systemChanged: boolean, toolsChanged: boolean) =>
+      [systemChanged ? "System prompt updated" : "", toolsChanged ? "Tool definitions updated" : ""].filter(Boolean).join(" · "),
+    duration: "Duration",
+    actualDuration: "Actual duration",
+    equalWidth: "Equal width",
+    turns: "Turns",
+    calls: "Calls",
+    collapseTurns: "Collapse every turn",
+    expandTurns: "Expand every turn",
+    collapseCalls: "Collapse every tool call and result",
+    expandCalls: "Expand every tool call and result",
+    search: "Search the trajectory",
+    searchPlaceholder: "Search titles, tools, agents, status or content",
+    searchEmpty: "No matching records.",
+    searchEarlier: "The matching record may be on an earlier page; load earlier records.",
+    timelineAria: "Trajectory timeline",
+    laneMain: "Main Agent",
+    subCalls: "Subcalls",
+    subCallsTitle: "Expand or collapse every sub-agent",
+    expandSubagent: (count: number) => `▸ ${count} records`,
+    collapseSubagent: "▾ Collapse",
+    subagentTitle: (label: string) => `Sub-agent · ${label}`,
+    subagentRecords: (count: number) => `${count} records`,
+    subagentLoading: "Reading the sub-agent's trajectory…",
+    subagentError: "Could not read the sub-agent's trajectory",
+    timeUnknown: "—",
+    inspector: {
+      overview: "Overview",
+      raw: "Raw JSON",
+      close: "Close inspector",
+      showAll: "Show all",
+      showLess: "Show less",
+      type: "Type",
+      agent: "Agent",
+      turn: "Turn",
+      status: "Status",
+      started: "Started",
+      ended: "Ended",
+      duration: "Duration",
+      request: "Request",
+      messages: "Messages",
+      tools: "Tool definitions",
+      rows: "New content",
+      snapshot: "This request's complete snapshot",
+      unavailable: "Nothing raw is available.",
+      requestRows: (count: number) => `${count} new rows`,
+      subagent: "Sub-agent",
+      subagentType: "Sub-agent type",
+      task: "Task",
+      result: "Result",
+      records: "Records",
+      event: "Event",
+      input: "Input",
+      output: "Output",
+      thinking: "Think",
+      systemPrompt: "System prompt",
+      toolList: "Tools",
+      content: "Content",
+      preview: "Preview",
+      args: "Arguments",
+      schema: "Schema",
+      timing: "Timing",
+      options: "Options",
+      usage: "Usage",
+      model: "Model",
+      toolCalls: "Tool calls",
+      loading: "Reading…",
+      noTools: "This request has no tool definitions.",
+      noArgs: "No arguments were recorded.",
+      noResult: "No result was recorded.",
+      noSchema: "No definition of this tool was found.",
+      noContent: "No content was recorded.",
+    },
+    contextSource: {
+      durable: (channel: string) => `Durable state · ${channel}`,
+      attachment: (source: string) => `Attachment · ${source}`,
+      runtime: "Runtime context",
+      systemReminder: "Session reminder",
+      other: (source: string) => source,
+    },
+    errors: {
+      index: "Could not read the trajectory index",
+      detail: "Could not read the record detail",
+      inputs: "Could not read the new input rows",
+    },
+  },
+  /** The accessible name of every dialog's top-right ×. The footer's Cancel
+   *  is a different action; two of them in one dialog are indistinguishable to
+   *  a screen reader or voice control (#1790). */
+  dialog: {
+    close: "Close",
+  },
+
+  /** The × on a notification dismisses that notification; it cancels nothing. */
+  toast: {
+    dismiss: "Dismiss notification",
+    /** #1828: notifications above the visible cap wait behind one control. */
+    more: (count: number) => `${count} more notification${count === 1 ? "" : "s"}`,
+    collapse: "Show fewer",
   },
 
   composer: {
@@ -391,8 +563,17 @@ export const EN: Text = {
     /** Shown under an Idea Tree token, which asks for a research task rather
      *  than a design goal. */
     ideaTreePlaceholder: "Describe the question to research and how to judge it",
+    /** Beside the disabled send button while the draft is only an Idea Tree
+     *  command: the command without a task cannot start a research (#1631). */
+    ideaTreeTaskMissing: "Add the research task to send: a bare Idea Tree command cannot start a research.",
     send: "Send",
+    sendNoModel: "Choose a model before sending",
+    sendBusy: "Sending, one moment",
     stop: "Stop",
+    /** The send key while a run is active: the message joins the queue behind
+     *  it instead of waiting for the turn to end. The stop button stays beside
+     *  it, so cancelling and queueing are both one click. */
+    queue: "Add to queue",
     /** The ✕ on the design command token; the dialog only suggested it. */
     clearCommand: "Remove command",
     modelSelect: "Choose a model",
@@ -410,6 +591,8 @@ export const EN: Text = {
     expertsBindingHint: "Binding applies this role's instructions to the main agent; the external runtime starts only when work is delegated explicitly with the Specialist's ID.",
     expertsDisabled: "Disabled",
     boundExpertDisabledHint: "Disabled for new selections; this session keeps its binding. Choose None to stop using it in subsequent turns.",
+    expertsBoundUnavailable: "Expert bound (unavailable)",
+    boundExpertUnavailableHint: "This session still holds an expert binding, but its name or availability cannot be read right now. Check or clear it in Settings → Experts; this is not treated as unbound.",
     expertsSearch: "Search by name",
     expertsEmpty: "No matching experts.",
     expertsLoading: "Loading experts…",
@@ -421,16 +604,15 @@ export const EN: Text = {
     permissionFull: "Full access",
     permissionFullDesc: "Access the internet and any file on your computer without restriction",
     /** The pill stays usable during a run (#1330): the switch applies to the
-     *  tool calls that have not run yet. It settles a waiting approval only
-     *  when the new policy covers it: `direct_code` keeps asking, even under
-     *  full access. */
+     *  tool calls that have not run yet. It settles every waiting approval the
+     *  new policy covers, including a direct-host command under full access. */
     permissionModeRunning: "Permission mode (this run is going; changes affect later tool calls)",
     /** Says what the server actually does: the switch waits for an executing
      *  tool to finish, then stops the session's kernels and shell sessions and
      *  loses their in-memory state; it settles a waiting approval only when the
      *  new policy covers it. Allow once is the safe path for a run that only
      *  needs the current request released. */
-    permissionRunningHint: "Still running: the change affects later tool calls and stops this session's kernels and shell sessions (their in-memory state is lost; an executing tool finishes first, then the switch takes effect); only approvals the new policy covers are settled, direct-on-machine requests still ask separately; to release only this request, use Allow once.",
+    permissionRunningHint: "Still running: the change affects later tool calls and stops this session's kernels and shell sessions (their in-memory state is lost; an executing tool finishes first, then the switch takes effect); only approvals the new policy covers are settled; to release only this request, use Allow once.",
     attachHint: (limit?: string) => limit === undefined
       ? "Files go into this session's workspace, where the agent can read them. You can also drag files onto the window."
       : `Files go into this session's workspace, where the agent can read them. A single file may be up to ${limit}. You can also drag files onto the window.`,
@@ -632,8 +814,14 @@ export const EN: Text = {
       : `The files go into the workspace, where the agent can read them. A single file may be up to ${limit}.`,
     archived: "This session is archived and cannot be written to.",
     readOnly: "This session is read-only and cannot be written to.",
+    /** The shell has not opened its Session yet: nothing is read-only, the
+     *  gesture just arrived too early. */
+    starting: "The workspace is still starting. Try again in a moment.",
     unlimited: "unlimited",
     busy: "Uploading…",
+    /** A second batch is refused while the first is on the wire; "Uploading…"
+     *  alone would have read as a status, not as an answer to the gesture. */
+    busyRefusal: "An attachment is still uploading. Add more when the current upload finishes.",
     tooLarge: (name: string, limit: string) => `${name} exceeds ${limit} and was not uploaded.`,
     tooMany: (max: number) => `A message holds at most ${max} attachments.`,
     failed: (name: string, reason: string) => `${name}: ${reason}`,
@@ -657,6 +845,7 @@ export const EN: Text = {
     configurationRefreshFailed: "Configuration requests could not refresh. The displayed state may be out of date; retry before confirming.",
     retryConfiguration: "Retry",
     copyAnswer: "Copy answer",
+    copyPrompt: "Copy prompt",
     usage: {
       label: "Usage", heading: "Usage this turn", models: "Models", input: "Input", output: "Output",
       cacheRead: "Cache read", cacheWrite: "Cache write", reasoning: "Reasoning",
@@ -709,10 +898,39 @@ export const EN: Text = {
      *  to the generic `blocked` word above. */
     blockedPermission: "Waiting for permission: approve or deny the request below",
     blockedConfiguration: "Waiting for configuration: apply or dismiss the change below",
+    endedOnExpired: (action: string, resource: string) =>
+      `This run ended on an unanswered authorization request and did not execute: ${action} · ${resource}`,
+    endedOnCancelled: (action: string, resource: string) =>
+      `This run was stopped while waiting for an authorization and did not execute: ${action} · ${resource}`,
     completed: "Completed",
     failed: "Failed",
     cancelled: "Cancelled",
     interrupted: "Interrupted",
+    /** The gray seat's aria label (queued rows + the composer in one card):
+     *  the list of runs waiting behind the live one. */
+    queuedPanelTitle: "Queued",
+    /** The grip's hover hint: dragging the row reorders the queue. */
+    queuedReorderHint: "Drag to reorder",
+    /** The pencil key: bring the queued prompt back to the composer. */
+    queuedEdit: "Back to the composer",
+    queuedCancel: "Remove from queue",
+    /** The queued run left the queue before it started. */
+    queuedCancelToastCancelled: "Removed from the queue.",
+    /** The scheduler took the run before the click landed; stopping the active
+     *  run is the only cancel left. */
+    queuedCancelToastStarted: "The queued run has already started. Use Stop to cancel it.",
+    /** The run reached a terminal state on its own before the click. */
+    queuedCancelToastFinished: "The queued run already finished.",
+    /** The pencil's recall was refused: the composer holds a sentence the
+     *  reader wrote, and a recall must not replace it. */
+    queuedEditDraftKept: "The composer already holds your text, so the row stayed; send or clear the field to recall it.",
+    /** The recall's cancel was already in flight when the reader typed: the
+     *  sentence went back to the end of the queue, and the field was kept. */
+    queuedEditLostToDraft: "You typed while the recall was in flight: the message went back to the end of the queue (the order may shift), and your text was kept.",
+    /** The live run ended inside the recall's window: there is nothing to
+     *  queue behind, so the sentence is appended to the draft and waits for
+     *  the reader to send it (F36). */
+    queuedEditNoLiveRun: "The turn has ended: the recalled message was appended to the composer, ready for you to send.",
     truncatedThinking: "This reasoning is long; only part of it is shown.",
     truncatedBody: "This content is long; only part of it is shown.",
     /** #1583: a tool-using turn stopped on a promise and was continued once. */
@@ -765,6 +983,46 @@ export const EN: Text = {
       dataset: "Dataset", figure: "Figure", html: "Page", json: "JSON", latex: "LaTeX",
       markdown: "Document", notebook: "Notebook", other: "File", report: "Report", structure: "Structure",
     },
+  },
+  /** The files a turn wrote that its artifact cards do not show, listed under
+   *  the answer once the run has ended (#1797). */
+  turnFiles: {
+    label: "Files written this turn",
+    editedName: (name: string) => `Edited ${name}`,
+    editedCount: (count: number) => `Edited ${count} files`,
+    created: "Created",
+    modified: "Modified",
+    summary: (created: number, modified: number) =>
+      [created > 0 ? `${created} created` : "", modified > 0 ? `${modified} modified` : ""].filter(Boolean).join(" · "),
+    kinds: {
+      dataset: "Data", figure: "Image", html: "Page", json: "JSON",
+      markdown: "Document", other: "File", script: "Script",
+    },
+    expand: (count: number) => `Show ${count} more`,
+    collapse: "Show less",
+    open: "Show the run's change",
+    diffTab: "Change",
+    diffBinary: "A binary file changed; its change cannot be shown as lines.",
+    diffCoarse: "The change is too large to line up line by line; only the added and removed counts are shown.",
+    diffEmpty: "No line changed.",
+    diffOversized: "The file is too large to compare here.",
+    diffUnavailable: "The content from before the run could not be read, so there is nothing to compare.",
+  },
+  /** The prose's own reading of the workspace: a relative image, a link to a
+   *  file, and a fenced block long enough to fold (#1797). */
+  markdown: {
+    imageLoading: (label: string) => `Loading image: ${label}`,
+    imageMissing: (label: string) => `Image not found: ${label}`,
+    imageFailed: (label: string) => `This image cannot be shown: ${label}`,
+    imageUnreadable: (label: string) => `Could not read this image: ${label}`,
+    imageOpen: "Open the image in the panel",
+    fileOpen: (path: string) => `Open ${path} in the panel`,
+    /** A fenced block with no info string. */
+    codeBlock: "Code",
+    codeCopied: "Copied",
+    codeCopy: "Copy code",
+    codeUnwrap: "Keep source columns",
+    codeWrap: "Wrap lines",
   },
   subagent: {
     lineLabel: "Subagent",
@@ -1018,6 +1276,11 @@ export const EN: Text = {
     decided: "Decided",
     execution: "Execution",
     toolCall: "Tool call",
+    expiredEyebrow: "Permission expired",
+    expiredNote:
+      "The wait ran out, this request no longer grants anything, and the action did not run. The card stays as a record of what was asked.",
+    waitUnlimited: "This run waits for your answer with no time limit.",
+    waitLimited: (seconds: number) => `This run waits at most ${seconds} s; after that the action does not run.`,
     actions: {
       artifact_download: "Download an artifact",
       code: "Run local code",
@@ -1122,10 +1385,11 @@ export const EN: Text = {
     retest: "Test again",
     finish: "Start using",
     testing: "Testing…",
-    testOk: (latency: number) => `✓ Basic check passed (${latency} ms)`,
-    // A pass proves the provider answers one minimal request — nothing about
-    // the session run path, thinking, or tool use (issue #824).
-    basicCheckNotice: "Basic check only: it does not verify the full session run path, thinking, or tool use.",
+    testOk: (latency: number) => `✓ Connected (${latency} ms)`,
+    // A pass proves only that the provider answered one minimal request. One
+    // visible line says what it does not cover; the full sentence stays in the
+    // row's title. #1535 supersedes #824's "Basic check passed" verdict.
+    basicCheckNotice: "Connectivity only; no session run, thinking or tool use.",
     missingKey: "Enter an API key first.",
     missingModel: "Choose or enter a model name first.",
     testCategories: {
@@ -1139,7 +1403,9 @@ export const EN: Text = {
       ok: "Connected.",
       provider_error: "The provider returned an error. Try again later.",
       rate_limited: "Rate limited; the key itself works.",
-      timeout: "The connection timed out.",
+      // A timeout says only that no response arrived in time: it does not mean
+      // the address or key is wrong (#1750).
+      timeout: "No response arrived within the test limit. This does not mean the address or key is wrong — the gateway or model may simply be slow to answer; raise the test timeout and retry.",
     },
     saveFailed: (message: string) => `Save failed: ${message}`,
   },
@@ -1163,6 +1429,32 @@ export const EN: Text = {
         action: "Replay",
       },
     },
+    /** 设置 › 关于. Read-only: the values come from the installation's own
+     *  version.json (through the shell) or, without a shell, from `/health`.
+     *  Every row can be copied, and the summary line is the text to paste into
+     *  an Issue. Missing fields say Unknown — never 0.0.0 or an empty row. */
+    about: {
+      heading: "Build identity",
+      appVersion: "Version",
+      appVersionHint: "The application version the installer declares, matching the release note.",
+      repoCommit: "Build commit",
+      repoCommitHint: "The Git commit this payload was built from; the full SHA opens on GitHub.",
+      builtAt: "Build time",
+      builtAtHint: "The UTC time written into version.json by the build machine, also shown in this device's time zone.",
+      platform: "Platform",
+      platformHint: "The system platform this payload targets.",
+      copy: "Copy",
+      copyRow: (label: string) => `Copy ${label}`,
+      copied: "Copied",
+      copyFailed: "Copy failed",
+      copySummary: "Copy version information",
+      unknown: "Unknown",
+      noShell: "Unknown (this page is not running inside the desktop shell)",
+      healthSource: "This page is not running inside the desktop shell; the build information below comes from the local /health service.",
+      shellSource: "From the desktop package's resources/version.json.",
+      loading: "Reading build information…",
+      builtAtValue: (local: string, utc: string) => `${local} (local time) · ${utc} (UTC)`,
+    },
     loading: "Loading…",
     retry: "Retry",
     edit: "Edit",
@@ -1174,6 +1466,10 @@ export const EN: Text = {
     cancel: "Cancel",
     model: {
       add: "Add model",
+      discardTitle: "Discard the unsaved changes?",
+      discardBody: "What is filled in here has not been saved.",
+      discardAccept: "Discard",
+      discardKeep: "Keep editing",
       addHint: "Pick a provider, enter its address and key, then choose a model from the list it reports.",
       save: "Save",
       default: "Primary",
@@ -1182,8 +1478,24 @@ export const EN: Text = {
       defaultFailed: "Could not make this the default model. Try again.",
       test: "Test connection",
       testFailed: (message: string) => `✕ ${message}`,
-      testOk: (latency: number) => `✓ Basic check passed (${latency} ms)`,
-      testOkNotice: "Basic check only: it does not verify the full session run path, thinking, or tool use.",
+      testOk: (latency: number) => `✓ Connected (${latency} ms)`,
+      testOkNotice: "Connectivity only: it does not verify the full session run path, thinking, or tool use.",
+      testOkShort: "Connectivity only; no session run, thinking or tool use.",
+      timeout: "Test timeout (seconds)",
+      timeoutHint: "How long one test may wait: a whole number of seconds from 1 to 60. It applies to this model only; without a value of its own, a model uses the default.",
+      timeoutInvalid: "The test timeout must be a whole number of seconds from 1 to 60.",
+      timeoutSaveFailed: "Could not save the test timeout. Try again.",
+      lastTest: "Last test",
+      lastTestPassed: "passed",
+      lastTestFailed: "failed",
+      lastTestLimit: (seconds: number) => `limit ${seconds} s`,
+      lastTestProviderStatus: (status: number) => `provider status ${status}`,
+      lastTestDestinationChanged: "The address or protocol changed after this test. Run it again.",
+      copyDiagnostics: "Copy diagnostics",
+      copied: "Copied",
+      copyFailed: "Copy failed. Try again.",
+      dismissResult: "Dismiss result",
+      dismissFailed: "Could not clear the last result. Try again.",
       requiresSignIn: "Sign-in required",
       delete: "Delete",
       deleteConfirm: (name: string) => `Delete the model "${name}"?`,
@@ -1386,7 +1698,6 @@ export const EN: Text = {
       toastGitFailed: "GitHub import failed.",
       toastProgress: (done: number, total: number) => `Importing (${done}/${total})`,
       toastRetry: "Retry",
-      toastClose: "Dismiss notice",
       git: {
         title: "Import from GitHub",
         description:
@@ -1778,6 +2089,12 @@ export const EN: Text = {
       title: "Settings",
       eyebrow: "Settings",
       navLabel: "Settings directory",
+      navSearch: "Search settings",
+      navSearchPlaceholder: "Search settings (press / to focus)",
+      navSearchClear: "Clear the search",
+      navSearchEmpty: (query: string) => `No settings page matches “${query}”`,
+      navSearchCount: (count: number) => `${count} settings ${count === 1 ? "page" : "pages"} match`,
+
       save: "Save",
       saving: "Saving…",
       categories: {
@@ -1788,6 +2105,7 @@ export const EN: Text = {
       },
       groups: {
         general: { label: "General", description: "Interface language and preferences for this device" },
+        about: { label: "About", description: "App version, build commit and build time" },
         memory: { label: "Scientific memory", description: "The memory service behind evidence and artifacts" },
         models: { label: "Models", description: "Profiles and provider credentials" },
         usage: { label: "Model usage", description: "Model tokens recorded by the connected service" },
@@ -1797,7 +2115,7 @@ export const EN: Text = {
         "sandbox-network": { label: "Sandbox network", description: "Network access for run_shell" },
         remote: { label: "Runtime environments", description: "Runner connections, resources, scientific environments and global package sources" },
         quotas: { label: "Run quotas", description: "Concurrency, output, workspace and upload limits" },
-        web: { label: "Web search", description: "JiuwenSwarm search services and webpage reading" },
+        web: { label: "Web search", description: "Search, webpage fetching and cache for the active backend" },
         proxies: { label: "Network proxies", description: "Default proxy, servers and module policies" },
         timeouts: { label: "Timeouts", description: "Wall-clock limits and unlimited mode" },
         "session-management": { label: "Session management", description: "Archived sessions, to restore or delete for good" },
@@ -2187,16 +2505,30 @@ export const EN: Text = {
           details: "Environment details",
         },
         web: {
-          help: "Configure search and webpage reading for JiuwenSwarm.",
+          help: "Configure web search, fetching and cache for the active backend; JiuwenSwarm uses only its compatible subset.",
           unsupported: "This page currently supports only the JiuwenSwarm backend.",
           free: "Free search",
           freeHint: "No key required. Keep an engine enabled to search without paid credentials.",
           paid: "Paid search services",
           paidHint: "Saved keys make services available to JiuwenSwarm paid search. The backend determines attempt order; calls may incur charges.",
+          paidNativeHint: "Enabled services with a saved key join search; the backend determines the attempt order. Calls may incur charges.",
+          deepseekEnable: "Enable DeepSeek search and fetching",
+          deepseekEnableHint: "Configure the DeepSeek API key first; when off, DeepSeek is not used for search or fetching.",
+          deepseekDisabled: "DeepSeek is not enabled; saving its key does not turn it on.",
           fetchHeading: "Webpage fetching",
           fetchProvider: "Fetch with",
           fetchDefault: "JiuwenSwarm default",
+          fetchNativeDefault: "Jina (default)",
           fetchCost: "Fetching with DeepSeek incurs charges.",
+          fetchNativeHint: "Configure the matching API key before fetching with a paid provider; DeepSeek also needs the switch above.",
+          fetchUnavailable: "The saved reader has no usable key or is not enabled; configure it above or choose another reader.",
+          cacheHeading: "Fetch and cache",
+          cacheHint: "Cached results are reused until they expire; 0 disables caching.",
+          searchCache: "Search cache (seconds)",
+          fetchCache: "Fetch cache (seconds)",
+          proxyHeading: "Proxy policy",
+          proxyMoved: "Web search and fetch use the proxy policy managed on the Network proxies page.",
+          nativeActivation: "Saving applies to later web operations; saved status does not verify service connectivity.",
           keyRequired: "Configure the DeepSeek API key above before using it.",
           deepseekKeyHint: "Saving enables search and shares the key with webpage fetching. Leave blank to keep the saved key.",
           searchInactive: "Search inactive",
@@ -2218,8 +2550,8 @@ export const EN: Text = {
           scope: "Proxy settings apply on the backend host.",
           swarmNote: "JiuwenSwarm search and webpage reading use separate network settings and are unaffected here.",
           test: "Test connection",
-          testOk: "Connected",
-          testFailed: "Connection failed",
+          testOk: "✓ Connected",
+          testFailed: "✕ Connection failed",
           systemTest: "Connection testing is unavailable for system proxies.",
           deleteBody: "A proxy in use cannot be deleted. Change the settings that reference it first.",
           modules: "Module proxies",
@@ -2248,7 +2580,7 @@ export const EN: Text = {
         kernelIdle: "Kernel idle timeout",
         kernelIdleHint: "How long a persistent kernel may sit idle before it is reclaimed.",
         permissionWait: "Approval wait timeout",
-        permissionWaitHint: "The longest wait for a user's approval.",
+        permissionWaitHint: "The longest wait for a user's approval. After it runs out the action does not run and the card stays, marked as expired. Set it to unlimited to wait until the user answers.",
         runnerExec: "Execution timeout",
         runnerExecHint: "The longest one code execution in the sandbox may take.",
         seconds: "seconds",
@@ -2339,6 +2671,12 @@ export const EN: Text = {
     backToGroups: "Back to artifacts and files",
     allArtifacts: "All artifacts",
     download: "Download",
+    fullscreen: "Read full screen",
+    exitFullscreen: "Exit full screen",
+    /** The three type sizes offered in full screen for Markdown and plain
+     *  text; the number is the size in CSS pixels. */
+    readerFont: "Text size",
+    readerFontSize: (size: number) => `Text size ${size} pixels`,
     version: "Version",
     searchArtifacts: "Search artifacts",
     searchFiles: "Search files",
@@ -2374,8 +2712,11 @@ export const EN: Text = {
    *
    *  The run card and the full panel share this block; the wording is written
    *  for the panel and shortened for the card, so a run is called the same
-   *  thing in both places. */
-  evolve: {
+   *  thing in both places. */  evolve: {
+    /** A provider failure cost the run expansions; the score came from fewer
+     *  attempts than planned (#1669). */
+    droppedExpansions: (count: number) => `${count} expansion${count === 1 ? "" : "s"} lost to a provider error (HTTP 422) — this score comes from fewer attempts.`,
+    droppedExpansionsFailed: (count: number) => `${count} expansion${count === 1 ? "" : "s"} lost to a provider error (HTTP 422).`,
     title: "Program evolution",
     open: "Program evolution",
     moreRuns: (count: number) => `${count} more`,
@@ -2404,6 +2745,7 @@ export const EN: Text = {
     /* The checkpoint card's own chrome. The title and body are the model's
        words and arrive in the conversation's language already. */
     checkpoint: {
+      cancel: "Cancel",
       eyebrow: (step: number, total?: number) => (total === undefined ? `Checkpoint ${step}` : `Checkpoint ${step}/${total}`),
       /* A card nobody is asked to approve is not a checkpoint: it records a step
          that is already done, so it is not called one and carries no badge. */
@@ -2443,11 +2785,27 @@ export const EN: Text = {
        create_evolve_run and no search was created. The conversation stops
        there with nothing to press, so it says the search has not started and
        writes out the sentence that continues it. The button sends exactly the
-       sentence the client sends when it can carry the design itself. */
+       sentence the client sends when it can carry the design itself.
+
+       A design started with pauses uses the same block for the same gap: when
+       the model wrote the checkpoint as prose there is no card and no confirm
+       button, though the design is in fact waiting for the reader. The block
+       says only that the card is missing and writes the confirmation sentence
+       out; the client never confirms on the reader's behalf. */
     stall: {
       title: "The search has not started",
       stopped: "Auto-continue stopped on this step: it was already carried once, so the client will not push it again.",
       unstarted: "This turn called create_evolve_run, but no search was created.",
+      confirmTitle: "This checkpoint has no card",
+      confirmDetail: (step: number, total?: number) =>
+        (total === undefined ? `The design is waiting for your confirmation: checkpoint ${step} arrived as plain text, with no button to press.`
+          : `The design is waiting for your confirmation: checkpoint ${step}/${total} arrived as plain text, with no button to press.`),
+      /* A prose checkpoint with a title and a reply instruction but no ask in
+         its closing paragraph cannot prove which step is waiting. Naming none
+         is the safe sentence: confirming the wrong step is worse than a
+         step-free nudge. */
+      confirmGenericDetail: "This checkpoint arrived as text without a card; send the sentence below to continue.",
+      confirmGenericReply: "Confirm and continue.",
       send: "Send this sentence to continue:",
       action: "Send this sentence",
     },
@@ -2485,13 +2843,13 @@ export const EN: Text = {
          travels with this one command (`--allow-direct`); it never becomes a
          setting someone sets once and forgets. */
       unisolatedBannerTitle: "This search runs candidate code without a sandbox",
-      unisolatedBannerBody: "This machine has no usable sandbox. Candidates run as you: they can read and write your files, reach the network, and have no CPU or memory limits. You will be asked once more when you click “Start designing”.",
+      unisolatedBannerBody: "This machine has no usable sandbox. Candidates run as you: they can read and write your files, reach the network, and have no CPU or memory limits. You will be asked once more when you click “Fill input”.",
       unisolatedConfirmTitle: "Run candidate code without a sandbox?",
       unisolatedConfirmBody: "The search will execute candidate programs directly: no sandbox, no CPU or memory limits, and access to your files and network. Continue only if you understand those risks and accept them.",
       unisolatedConfirmCancel: "Cancel",
       unisolatedConfirmClose: "Close",
       unisolatedConfirmContinue: "Continue anyway",
-      send: "Start designing",
+      send: "Fill input",
       cancel: "Cancel",
       blockedRunning: "This session is already running; wait for it to finish before starting another.",
       blockedSearch: "This session already has a search running. Open it from its card in the conversation, or wait for it to finish before starting another.",
@@ -2503,12 +2861,12 @@ export const EN: Text = {
        Windows and the actions that actually exist. */
     setup: {
       bannerTitle: "The optimization process is unavailable; results may not be what you expect",
-      bannerInstalling: "The optimization process is being prepared; you can start designing when it finishes",
+      bannerInstalling: "The optimization process is being prepared; you can fill the design into the input when it finishes",
       bannerAction: "View details",
       title: "The evolution runtime is unavailable",
-      introMissing: "This machine has not installed the evolution runtime yet. Once it is installed, this message and “Start designing” recover on their own.",
+      introMissing: "This machine has not installed the evolution runtime yet. This message disappears and “Fill input” becomes available once it is installed.",
       introError: "The evolution runtime did not start, or the local service could not authenticate to it.",
-      introInstalling: "The evolution runtime is being prepared. This message and “Start designing” recover when it finishes.",
+      introInstalling: "The evolution runtime is being prepared. This message disappears and “Fill input” becomes available when it finishes.",
       statusLabel: "Reported by the local service",
       whereTitle: "Start with the logs",
       logs: [
@@ -2537,6 +2895,9 @@ export const EN: Text = {
       installing: "Preparing…",
       install: "Prepare runtime",
       close: "Close",
+      /** The footer button. Every dialog's × is the plain "Close", so this one
+       *  says what it closes instead of repeating it (#1790). */
+      closeSheet: "Close runtime setup",
     },
 
     panel: {
@@ -2657,6 +3018,8 @@ export const EN: Text = {
   },
 
   ideaTree: {
+    fullscreen: "Full screen",
+    exitFullscreen: "Exit full screen",
     heading: "Idea Tree research",
     empty: "This session has no Idea Tree research yet.",
     unavailable: "The Idea Tree service is not ready: start the Evolve service and come back.",
@@ -2664,6 +3027,8 @@ export const EN: Text = {
     legacyCard: "Legacy hypothesis tree",
     legacyHint: "This session's tree comes from an earlier version. It is readable here; the desktop cannot advance it.",
     legacyCount: (nodes: number) => `${nodes} nodes`,
+    objectiveExpand: "Show all",
+    objectiveCollapse: "Show less",
     retry: "Retry",
     endConfirm: "Ending cannot be undone; the nodes it already grew stay.",
     status: {
@@ -2766,6 +3131,8 @@ export const EN: Text = {
       "rate-limited": "Model request limit reached",
       "semantic-error": "Unexpected run error",
       "server-error": "Model service error",
+      "stream-dropped": "Model stream stopped",
+      "stream-unreadable": "Model response unreadable",
       "transport-error": "Model connection failed",
       unauthorized: "Model authentication failed",
       "invalid-tool-call": "Invalid tool call",
@@ -2792,11 +3159,25 @@ export const EN: Text = {
     // The backend uses semantic-error as a catch-all; do not assert a cause.
     "semantic-error": "An unexpected issue prevented the task from completing. Retry; if this persists, open the technical details to investigate.",
     "server-error": "The model service returned a server error and the run has stopped. Retry later; if this persists, check the service status or switch models.",
+    "stream-dropped": "The model stream stopped before it produced a result, so the run did not finish. Retry; if this persists, open the technical details and include the request ID in your report.",
+    "stream-unreadable": "The model's response could not be read, so the run did not finish. Retry; if this persists, try another model.",
     "transport-error": "The model service could not be reached and the run has stopped. Check your network, proxy settings and model service URL, then retry.",
     unauthorized: "The model service rejected the credentials and the run has stopped. Check the API key and access permissions in System settings' model registry, then retry. If you use the HUAWEI ID credits model, sign in again from the account page first.",
     "invalid-tool-call": "The model's tool call arguments could not be parsed. That call was not executed and the run has stopped. Retry; if this persists, switch models.",
     "model-credential-missing": "This model has no saved API key, so the run cannot start. Add one in Settings › Models and try again.",
     unknown: "The task stopped before it could finish. Retry; if it fails again, open the technical details to investigate.",
+    retry: "Retry",
+    retryBlockedRunning: "A run is in progress; retry when it ends.",
+    retryBlockedReadOnly: "This transcript is read-only, so a message cannot be sent again.",
+    retryBlockedNoModel: "No model is available; add one in Settings and retry.",
+    /** The English wording of the class token the backend appends to a fixed upstream
+     *  string (`model stream <class>`). Same arrangement as `toolDiagnostics`: the
+     *  producer writes a stable token, the renderer re-generates the sentence in the
+     *  active language. It states what the gateway recorded, not a root cause. */
+    streamCause: {
+      "stream-dropped": "The gateway recorded the most recent model stream stopping partway through.",
+      "stream-unreadable": "The gateway recorded the most recent unreadable model response.",
+    },
     technicalDetails: "Technical details",
   },
 
@@ -2832,9 +3213,16 @@ export const EN: Text = {
     modelSignInRequired: "Sign in with HUAWEI ID to use the credits model",
     modelRequired: "No model is available yet. Configure one in Settings.",
     rename: "Rename failed",
+    /** The Session twin of the sentence below: messages, run records,
+     *  workspace files and tool outputs go; the Project's artifact and version
+     *  records do not, because `deleteSession` never filters them. */
     deleteWarning: (title: string) =>
-      `Deleting "${title}" also removes its workspace data, and cannot be undone.`,
+      `Deleting "${title}" is permanent: its messages, run records, workspace files and tool outputs go with it.`,
+    typeToConfirm: (name: string) => `Type the project name "${name}" to confirm`,
     archivedBanner: "This session is archived and read-only. Restore it to send messages and run again.",
+    archivedRestore: "Restore",
+    archivedRestoring: "Restoring…",
+    archivedBackToSessions: "Back to session management",
     archivedComposer: "An archived session cannot send messages. Restore it to continue.",
     draftNotSent: "The message was not sent: the conversation changed, and the text already in the composer was left untouched.",
     archiveBlockedByRun: "This session is running. Wait for it to finish before archiving or restoring.",
@@ -2934,8 +3322,18 @@ export const EN: Text = {
     history: {
       empty: "No feedback submitted yet",
       delete: "Delete",
+      refresh: "Refresh progress",
+      result: "Result",
       status: {
         submitted: "Submitted",
+        received: "Received",
+        "in-progress": "In progress",
+        resolved: "Completed",
+        declined: "Not planned",
+        closed: "Closed",
+        checking: "Checking…",
+        failed: "Could not check",
+        noRecord: "No record",
       },
     },
     pii: {

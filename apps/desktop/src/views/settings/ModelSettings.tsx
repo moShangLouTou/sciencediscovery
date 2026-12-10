@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type { ApiClient } from "../../api/client.js";
 import { CREDITS_PROVIDER_NAME } from "../../auth/credits-model.js";
 import {
+  clearModelTestResult,
   deleteModel,
   listProviderModels,
   testModel,
@@ -25,9 +26,17 @@ import {
 import type { ModelProfile, ModelProvider, ProviderModelList } from "../../api/types.js";
 import { useLoaded } from "../../app/use-loaded.js";
 import type { WorkspaceActions, WorkspaceState } from "../../app/use-workspace.js";
-import { formatStamp, TEXT } from "../../text.js";
+import { formatRelativeTime, formatStamp, TEXT } from "../../text.js";
+import { ConfirmDialog } from "../ConfirmDialog.js";
 import { ModelForm } from "../ModelForm.js";
+import { effectiveModelTimeoutMs, modelTimeoutChange, modelTimeoutSeconds, parseModelTimeoutSeconds } from "../model-timeout.js";
 import { modelTestFailure, modelTestFailureLine } from "../model-test-failure.js";
+import {
+  modelTestDestinationChanged,
+  modelTestDiagnostics,
+  modelTestProtocolLine,
+  modelTestRecordLine,
+} from "../model-test-record.js";
 import { providerName } from "../provider-name.js";
 import { ListSelect, type ListChoice } from "./ListSelect.js";
 import { Tag } from "./rows.js";
@@ -67,13 +76,45 @@ const TONES = ["tone-1", "tone-2", "tone-3", "tone-4", "tone-5", "tone-6"];
  * provider to ask, and keeps a free-text name.
  */
 export function ModelSettings({ actions, adding, client, onAddingChange, signedIn, state }: Props) {
+
+  /** Whether the add form holds edits a close would throw away, and whether the
+   *  question is on screen. 取消, Escape, the × and the backdrop all leave
+   *  through `requestClose`, so one guard covers the three ways out (#1837). */
+  const [formDirty, setFormDirty] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const requestClose = () => {
+    if (formDirty) setDiscardOpen(true);
+    else onAddingChange(false);
+  };
+
+  // The form is gone: nothing is left to lose, so neither the flag nor the
+  // question may outlive it.
+  useEffect(() => {
+    if (!adding) {
+      setFormDirty(false);
+      setDiscardOpen(false);
+    }
+  }, [adding]);
   const [probing, setProbing] = useState<string>();
-  const [probe, setProbe] = useState<Record<string, { ok: boolean; text: string }>>({});
+  /** The result this visit just produced, shown before the refreshed catalog
+   *  comes back. The stored `lastConnectivityTest` is the durable copy. */
+  const [probe, setProbe] = useState<Record<string, { ok: boolean; text: string; testedAt?: string }>>({});
+  /** The row whose diagnosis was just copied, for the button's 已复制 state. */
+  const [copiedId, setCopiedId] = useState<string>();
   /** Which row is open, and the name being typed into it. */
   const [openId, setOpenId] = useState<string>();
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [renameFailure, setRenameFailure] = useState<string>();
+  /** The probe limit being typed on the open row, in seconds. */
+  const [timeoutDraft, setTimeoutDraft] = useState("");
+  /** Whether the reader has edited that box since the row opened or the last
+   *  save. An untouched box that loses focus is not a request to store
+   *  anything: for a model without a value of its own it holds the inherited
+   *  limit. An edited one is, even when the typed number equals what was shown. */
+  const [timeoutEdited, setTimeoutEdited] = useState(false);
+  const [savingTimeout, setSavingTimeout] = useState(false);
+  const [timeoutFailure, setTimeoutFailure] = useState<string>();
   /** A failed delete, kept on the row it belongs to: once the dialog closes the
    *  row is the only thing that still identifies the action. */
   const [rowFailure, setRowFailure] = useState<{ id: string; message: string }>();
@@ -110,6 +151,12 @@ export function ModelSettings({ actions, adding, client, onAddingChange, signedI
     // field should start from the words on screen.
     setDraft(next ? providerName(profile.name) : "");
     setRenameFailure(undefined);
+    // The box shows the limit a test of this model waits for now, which may be
+    // the model's own value or one inherited from the deployment.
+    const displayedTimeout = next ? modelTimeoutSeconds(effectiveModelTimeoutMs(profile)) : "";
+    setTimeoutDraft(displayedTimeout);
+    setTimeoutEdited(false);
+    setTimeoutFailure(undefined);
   };
 
   const saveName = async (profile: ModelProfile) => {
@@ -130,16 +177,88 @@ export function ModelSettings({ actions, adding, client, onAddingChange, signedI
     }
   };
 
+  /**
+   * Save the probe limit of the open row.
+   *
+   * Seconds are what the reader types; milliseconds are what the service
+   * stores. A non-integer or out-of-range entry stays in the box with the
+   * reason beside it, so a typo is never written as a clamped value the reader
+   * did not ask for. An edited box is saved whenever its number differs from
+   * what the model stores. That includes a model which stores nothing and
+   * currently inherits the deployment's limit: typing the inherited number
+   * makes it the model's own, so the model stops following the deployment.
+   */
+  const saveTimeout = async (profile: ModelProfile) => {
+    // A save already on its way carries this box's number: the box cannot be
+    // edited while it is disabled, and losing focus when it is disabled is not
+    // a second request.
+    if (!timeoutEdited || savingTimeout) return;
+    const milliseconds = parseModelTimeoutSeconds(timeoutDraft);
+    if (milliseconds === undefined) {
+      setTimeoutFailure(TEXT.settings.model.timeoutInvalid);
+      return;
+    }
+    setTimeoutFailure(undefined);
+    const change = modelTimeoutChange(profile, milliseconds);
+    if (change === undefined) {
+      // The model already holds this number.
+      setTimeoutEdited(false);
+      return;
+    }
+    setSavingTimeout(true);
+    try {
+      await updateModel(client, profile, {
+        connectivityTimeoutMs: change,
+        model: profile.model,
+        name: profile.name,
+      });
+      // The edit ends only once the number is stored. Until then the box shows
+      // a limit the service may not hold yet, which a test started from this
+      // row has to know.
+      setTimeoutEdited(false);
+      await actions.refreshCatalog();
+    } catch (reason) {
+      setTimeoutFailure(reason instanceof Error ? reason.message : TEXT.settings.model.timeoutSaveFailed);
+    } finally {
+      setSavingTimeout(false);
+    }
+  };
+
+  /**
+   * Test the model from its row.
+   *
+   * A test started while the row's limit box is edited runs under the number
+   * in that box, not under whatever the service stored before: the save that
+   * follows an edit may still be on its way, or may have been refused. A box
+   * that is edited but is not a valid limit stops the test instead of quietly
+   * measuring another value. An untouched box adds nothing, and the service
+   * resolves the limit itself.
+   */
   const probeModel = async (profile: ModelProfile) => {
+    let editedLimitMs: number | undefined;
+    if (openId === profile.id && timeoutEdited) {
+      editedLimitMs = parseModelTimeoutSeconds(timeoutDraft);
+      if (editedLimitMs === undefined) {
+        setTimeoutFailure(TEXT.settings.model.timeoutInvalid);
+        return;
+      }
+    }
     setProbing(profile.id);
     try {
-      const result = await testModel(client, profile.id);
+      const result = await testModel(client, profile.id, false, editedLimitMs);
       setProbe((current) => ({
         ...current,
-        [profile.id]: result.ok
-          ? { ok: true, text: TEXT.settings.model.testOk(result.latencyMs) }
-          : { ok: false, text: TEXT.settings.model.testFailed(modelTestFailureLine(modelTestFailure(result))) },
+        [profile.id]: {
+          ok: result.ok,
+          testedAt: result.testedAt,
+          text: result.ok
+            ? TEXT.settings.model.testOk(result.latencyMs)
+            : TEXT.settings.model.testFailed(modelTestFailureLine(modelTestFailure(result))),
+        },
       }));
+      // The service stored the same result before answering; re-reading the
+      // catalog is what makes leaving the page lose nothing.
+      await actions.refreshCatalog().catch(() => undefined);
     } catch (reason) {
       // The probe threw instead of answering, so no category came back: the line
       // stays the generic one and the thrown sentence follows it as the detail.
@@ -157,6 +276,38 @@ export function ModelSettings({ actions, adding, client, onAddingChange, signedI
       }));
     } finally {
       setProbing(undefined);
+    }
+  };
+
+  /** Paste a stored result as plain text, for a chat or an issue. */
+  const copyDiagnostics = async (profile: ModelProfile) => {
+    const record = profile.lastConnectivityTest;
+    if (!record) return;
+    try {
+      await navigator.clipboard.writeText(modelTestDiagnostics(record, profile));
+      setCopiedId(profile.id);
+      window.setTimeout(() => setCopiedId((current) => (current === profile.id ? undefined : current)), 2_000);
+    } catch {
+      setRowFailure({ id: profile.id, message: TEXT.settings.model.copyFailed });
+    }
+  };
+
+  /** Forget the stored result without running another probe. */
+  const dismissResult = async (profile: ModelProfile) => {
+    setRowFailure(undefined);
+    try {
+      await clearModelTestResult(client, profile.id);
+      setProbe((current) => {
+        const next = { ...current };
+        delete next[profile.id];
+        return next;
+      });
+      await actions.refreshCatalog();
+    } catch (reason) {
+      setRowFailure({
+        id: profile.id,
+        message: reason instanceof Error ? reason.message : TEXT.settings.model.dismissFailed,
+      });
     }
   };
 
@@ -181,7 +332,15 @@ export function ModelSettings({ actions, adding, client, onAddingChange, signedI
             const open = openId === profile.id && !unavailable;
             // Extracted so JSX narrowing survives: repeated indexed access
             // (`probe[profile.id]`) does not narrow under noUncheckedIndexedAccess.
-            const probeResult = probe[profile.id];
+            // A result from this visit wins over the stored one; the stored one
+            // is what makes the row survive leaving and reopening the page.
+            const stored = profile.lastConnectivityTest;
+            const probeResult = probe[profile.id] ?? (stored === undefined ? undefined : {
+              ok: stored.ok,
+              testedAt: stored.testedAt,
+              text: modelTestRecordLine(stored),
+            });
+            const relative = probeResult?.testedAt === undefined ? "" : formatRelativeTime(probeResult.testedAt);
             return (
               <article
                 className={`model-row${open ? " is-open" : ""}${unavailable ? " is-unavailable" : ""}`}
@@ -204,23 +363,37 @@ export function ModelSettings({ actions, adding, client, onAddingChange, signedI
                     {unavailable ? <Tag tone="off">{TEXT.settings.model.requiresSignIn}</Tag> : null}
                   </span>
                   <small>
-                    {profile.model}
+                    <span className="model-row-name">{profile.model}</span>
                     {/* The row is one line with an ellipsis, so a failure's tail —
                       * the API's own diagnosis — is cut before it can be read. The
-                      * title carries the whole line the row cannot show; a passing
-                      * probe already spells its notice out inside the row. */}
+                      * title carries the whole line the row cannot show. */}
                     {probeResult ? (
-                      <span
-                        className="model-row-probe"
-                        title={probeResult.ok ? TEXT.settings.model.testOkNotice : probeResult.text}
-                      >
-                        {" · "}{probeResult.text}
-                        {/* Visible, not tooltip-only: a reader who never hovers
-                          still sees what the pass does not prove (#824). */}
+                      <>
+                        <span
+                          className={`model-row-probe ${probeResult.ok ? "is-ok" : "is-fail"}`}
+                          title={probeResult.ok ? TEXT.settings.model.testOkNotice : probeResult.text}
+                        >
+                          {/* The age leads, not trails: a failure sentence is long
+                            * enough to reach the ellipsis, and "when" is the half
+                            * of 「上次测试」 that would be cut first. */}
+                          {relative === "" ? null : (
+                            <em className="model-row-probe-note">{`${relative} · `}</em>
+                          )}
+                          {probeResult.text}
+                        </span>
+                        {/* The pass keeps a visible limit on what it proves, on its
+                          * own muted line so the verdict stays one short phrase. A
+                          * title alone is not reachable by keyboard or touch — the
+                          * reader who never hovers is exactly the one the caveat
+                          * exists for (#824, #1535). The full sentence stays in the
+                          * title. */}
                         {probeResult.ok ? (
-                          <em className="model-row-probe-note">{" · "}{TEXT.settings.model.testOkNotice}</em>
+                          <span
+                            className="model-row-probe-caveat"
+                            title={TEXT.settings.model.testOkNotice}
+                          >{TEXT.settings.model.testOkShort}</span>
                         ) : null}
-                      </span>
+                      </>
                     ) : null}
                   </small>
                 </button>
@@ -318,6 +491,76 @@ export function ModelSettings({ actions, adding, client, onAddingChange, signedI
                         </div>
                       </>
                     )}
+                    <label className="model-field">
+                      <span>{TEXT.settings.model.timeout}</span>
+                      <input
+                        className="field-input"
+                        disabled={savingTimeout}
+                        inputMode="numeric"
+                        onBlur={() => void saveTimeout(profile)}
+                        onChange={(event) => {
+                          setTimeoutDraft(event.target.value);
+                          setTimeoutEdited(true);
+                          setTimeoutFailure(undefined);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void saveTimeout(profile);
+                          }
+                        }}
+                        spellCheck={false}
+                        value={timeoutDraft}
+                      />
+                    </label>
+                    <small className="field-help">{TEXT.settings.model.timeoutHint}</small>
+                    {timeoutFailure ? <small className="row-note is-error">{timeoutFailure}</small> : null}
+                    {stored ? (
+                      <div className="model-test-record">
+                        <div className="model-test-record-title">
+                          <strong>{TEXT.settings.model.lastTest}</strong>
+                          <span className={stored.ok ? "is-ok" : "is-fail"}>
+                            {stored.ok ? TEXT.settings.model.lastTestPassed : TEXT.settings.model.lastTestFailed}
+                          </span>
+                          <small>{formatStamp(stored.testedAt)}</small>
+                        </div>
+                        <small className="model-test-record-line">{modelTestRecordLine(stored)}</small>
+                        <small>
+                          {`${stored.category} · ${stored.latencyMs} ms · ${TEXT.settings.model.lastTestLimit(Math.round(stored.timeoutMs / 1000))}`}
+                          {stored.providerStatus === undefined ? "" : ` · ${TEXT.settings.model.lastTestProviderStatus(stored.providerStatus)}`}
+                        </small>
+                        <small>
+                          {`${stored.destination.baseUrl} · ${stored.destination.apiProtocol}`}
+                          {stored.destination.apiVariant === undefined ? "" : ` / ${stored.destination.apiVariant}`}
+                        </small>
+                        {stored.protocols?.length ? (
+                          <ul className="model-test-record-matrix">
+                            {stored.protocols.map((protocol) => (
+                              <li key={protocol.apiProtocol}>{modelTestProtocolLine(protocol)}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                        {modelTestDestinationChanged(stored, profile) ? (
+                          <small className="row-note is-error">{TEXT.settings.model.lastTestDestinationChanged}</small>
+                        ) : null}
+                        <div className="model-row-detail-actions">
+                          <button
+                            className="secondary-button"
+                            onClick={() => void copyDiagnostics(profile)}
+                            type="button"
+                          >
+                            {copiedId === profile.id ? TEXT.settings.model.copied : TEXT.settings.model.copyDiagnostics}
+                          </button>
+                          <button
+                            className="secondary-button"
+                            onClick={() => void dismissResult(profile)}
+                            type="button"
+                          >
+                            {TEXT.settings.model.dismissResult}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
                 {rowFailure?.id === profile.id ? (
@@ -333,11 +576,12 @@ export function ModelSettings({ actions, adding, client, onAddingChange, signedI
         <SettingsModal
           hint={TEXT.settings.model.addHint}
           label={TEXT.settings.model.add}
-          onClose={() => onAddingChange(false)}
+          onClose={requestClose}
         >
           <ModelForm
             client={client}
-            onCancel={() => onAddingChange(false)}
+            onCancel={requestClose}
+            onDirtyChange={setFormDirty}
             onConfigured={() => {
               onAddingChange(false);
               void actions.refreshCatalog();
@@ -348,6 +592,24 @@ export function ModelSettings({ actions, adding, client, onAddingChange, signedI
             submitLabel={TEXT.settings.model.save}
           />
         </SettingsModal>
+      ) : null}
+
+      {discardOpen ? (
+        <ConfirmDialog
+          onDismiss={() => setDiscardOpen(false)}
+          request={{
+            accept: TEXT.settings.model.discardAccept,
+            body: TEXT.settings.model.discardBody,
+            dismiss: TEXT.settings.model.discardKeep,
+            // A plain decision wears no chip; only the empty string says "none".
+            eyebrow: "",
+            onAccept: () => {
+              setDiscardOpen(false);
+              onAddingChange(false);
+            },
+            title: TEXT.settings.model.discardTitle,
+          }}
+        />
       ) : null}
     </div>
   );
