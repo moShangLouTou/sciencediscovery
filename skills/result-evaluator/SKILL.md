@@ -57,6 +57,8 @@ Identify the evaluation context:
 
 Prerequisites: results must be available and parseable; methodology documentation and data traceability should be provided (evaluation quality degrades without them); criteria must be specified or inferable.
 
+When `handoff.json` records source snapshots, identify the engineer task ID, snapshot ID and exact reviewed paths in the evaluation output. Include the generated summary alongside the data, result tables, code and execution log in the check: counts, denominators, statistic labels and ratio directions must agree. Acceptance applies only to these inspected versions. A missing, stale or inconsistent summary requires correction; a shared snapshot is provenance, not proof of scientific correctness. Return the existing verdict and revision guidance with this version binding; do not modify the supplied analysis files.
+
 ### Step 2: Execute 4-Phase Evaluation Protocol
 
 #### Phase 1 — Criterion Alignment

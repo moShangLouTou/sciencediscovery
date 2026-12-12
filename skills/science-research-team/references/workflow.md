@@ -264,16 +264,16 @@ Run computational analysis through an evaluate-and-revise loop, then finalize th
    [criteria to apply to this round's result]
    ```
 
-2. Receive result-evaluator's output directly from the task result
+2. Deliver the code-engineer's code, data, results, execution log and generated analysis summary with explicit `inputSources`. Receive result-evaluator's output directly from the task result. Require the evaluator to identify the source task, snapshot ID and reviewed paths from `handoff.json`; missing or inconsistent files require correction before acceptance.
 3. Validate the output:
-   - **Decision present** — `decision` field is `ACCEPT_AND_PROCEED` or `REVISE_AND_RETRY`
+   - **Decision present** — use result-evaluator's `verdict` (`decision` is accepted for compatibility). Preserve `CONDITIONAL` and its limitations; do not silently promote it to unconditional acceptance.
    - **Revision guidance when REVISE** — if `REVISE_AND_RETRY`, revision guidance is present and actionable
 
    **On failure** — ask for re-emit (max 1 retry).
 
 #### Step 3.3 — Iterate or finalize
 
-1. If the decision is `ACCEPT_AND_PROCEED`:
+1. If the decision is `ACCEPT_AND_PROCEED` (or `CONDITIONAL` with its stated limitations retained):
    - go to Step 3.4
 2. If the decision is `REVISE_AND_RETRY` and the current round is below `max_engineer_evaluator_iterations`(default as 3):
    - Increment the round
@@ -317,6 +317,7 @@ Stitch the accepted output from code-engineer into a single Analysis Summary (se
 - Do Not change anything you recieved from code-engineer, you only need to integrate into the Summary format.
 - Save the integrated Analysis Summary as a readable file (e.g., `analysis_summary.md`).
 - Regenerate this summary from the accepted revision's actual results after every substantive revision. Check row/column counts, group counts, metric labels and file paths against that revision's generated summary and tables; do not reuse the previous round's summary. Keep the accepted engineer task ID and the exact supporting paths with the handoff.
+- Prefer the engineer's evaluated, generated summary directly when it already provides the required content. If integration introduces new wording or numbers, retain the evaluated summary as the source and include the integrated summary in the report consistency check; integration alone does not confer evaluation approval.
 
 ### Step 5 — Report writing
 
@@ -347,15 +348,16 @@ Always dispatch the report-writer to produce outputs. If the user specified outp
 - The output files are produced by the report-writer, not by you
 - Do NOT invent, rename, or add prefixes to user-requested output filenames — forward the exact filename/path verbatim
 - Keep coordinator handoffs lightweight: pass workspace summary and data file paths (`knowledge_summary.md`, `analysis_summary.md`, `evidence/*.csv`) directly to downstream subagents instead of re-reading every supporting table and copying large excerpts into task prompts
-- For revised analyses, use `inputSources` to deliver matching data, code, results and generated summary from the accepted engineer task together; use explicit `inputPaths` for additional parent files such as the knowledge summary. Do not also forward an older parent analysis summary. Each source snapshot is recorded in the child's `handoff.json`; this records file provenance, not scientific acceptance.
+- For revised analyses, use `inputSources` to deliver matching data, code, results and generated summary from the accepted engineer task together. Set `snapshotFromTaskId` to the evaluator task ID to reuse exactly its delivered source version, rather than taking a fresh snapshot of the engineer's current files. Select only paths that evaluator received. Use explicit `inputPaths` for additional parent files such as the knowledge summary; do not also forward an older parent analysis summary. Check the evaluation verdict separately: snapshot provenance is not scientific acceptance. If snapshot reuse is unavailable, use the exact immutable artifact/version IDs reviewed by the evaluator, or request a corrected handoff; never silently substitute current files.
 - Do NOT impose your own format or scope preferences — only forward what the user requested (or nothing, if the user requested nothing)
 
 #### Step 5.2 — Validate the Reports
 
 Keep review responsibilities strictly separated across stages:
 - **Scientific method & statistical correctness** belong to Step 3.2 (`result-evaluator`).
-- **Numeric/source consistency between the report and upstream artifacts** belongs to `report-writer` self-checks against `analysis_summary.md`, supporting tables, and `handoff.json`.
-- **Deliverable format & deterministic signoff** belong here in Step 5.2. When delegating to a custom reviewer or deterministic checker (`deliverable_check`), supply only the deliverable and explicit format/artifact rules — do **not** expand its scope with statistical recomputation, full literature re-verification, or extra research review requirements.
+- **Numeric/source consistency between the report and upstream artifacts** requires author self-checks AND one focused independent check of the completed report. Give that check the final report version, the evaluated input versions, and any integrated summary. Check key numbers, denominators, statistic labels (for example median vs range), ratio direction (for example observed/expected), and source support for the report's claims. Return concrete discrepancies with report locations and source paths. Do not repeat the scientific methods audit or reopen the full literature search. Use the same checker task for these related consistency checks; do not create separate reviewers for each number.
+- **Deliverable format & deterministic signoff** use the designated checker. When the user configured a custom reviewer to call only `deliverable_check`, preserve that scope verbatim. Run the independent report consistency check separately rather than expanding the custom reviewer's role.
+- On report correction, recheck the changed claims and dependent passages against the same evaluated inputs; reopen scientific evaluation only if data, code or methods change. A deterministic `ok: true` certifies only the checker's stated rules, not numeric/source consistency. Final acceptance requires both consistency and format checks to pass, or explicit unresolved gaps.
 
 Run the validations on the report:
    - **Match User's Requirements** — if the user specified an exact filename, path, or format, verify the declared artifact matches it verbatim before accepting

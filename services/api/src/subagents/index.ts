@@ -151,7 +151,7 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
   const files: Array<{ file: WorkspaceFile; sourceRoot: string; sourceWorkspaceId: string;
     sourceSnapshot: AgentStateRef; sourceSubagentId?: string }> = parentInputFiles.map(file =>
       ({ file, sourceRoot: workspaceRoot, sourceWorkspaceId, sourceSnapshot }));
-  const sourceSnapshots: Array<{ subagentId: string; workspaceId: string; snapshotId: string; paths: string[] }> = [];
+  const sourceSnapshots: NonNullable<NonNullable<Subagent["handoff"]>["sourceSnapshots"]> = [];
   const destinations = new Set(parentInputFiles.flatMap(file => [file.path, `inputs/${file.path}`]));
   for (const source of inputSources) {
     const assertSettled = () => {
@@ -168,10 +168,23 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
     assertSettled();
     const sourceRoot = store.agentWorkspacePath(sessionId, source.subagentId);
     const workspaceId = store.workspaceIdentity(sessionId, `subagent:${source.subagentId}`).id;
-    const snapshot = await committedWorkspaceSnapshot(versions, sourceRoot);
+    const paths = source.paths.map(normalizeSubagentInputPath);
+    let snapshot: AgentStateRef;
+    if (source.snapshotFromTaskId) {
+      const witness = store.getSubagent(sessionId, source.snapshotFromTaskId);
+      if (!witness || witness.id === subagentId || witness.status === "running") {
+        throw new Error("Snapshot source must be a finished task in this Session");
+      }
+      const receipt = witness.handoff?.sourceSnapshots?.find(item => item.subagentId === source.subagentId);
+      if (!receipt || receipt.workspaceId !== workspaceId || paths.some(path => !receipt.paths.includes(path))) {
+        throw new Error("Requested files were not delivered from this source to the snapshot task");
+      }
+      snapshot = receipt.snapshot;
+    } else {
+      snapshot = await committedWorkspaceSnapshot(versions, sourceRoot);
+    }
     assertSettled();
     const snapshotFiles = await workspaceSnapshotFiles(versions, snapshot);
-    const paths = source.paths.map(normalizeSubagentInputPath);
     for (const path of paths) {
       if (path === "handoff.json" || path.startsWith("subagents/") || path.startsWith("tracks/")) {
         throw new Error(`Input source path is reserved: ${path}`);
@@ -189,7 +202,8 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
             revisionId: revision.id, fileId: revision.fileId, origin: revision.origin, recordedAt: revision.createdAt,
           } } : {}) } });
     }
-    sourceSnapshots.push({ subagentId: source.subagentId, workspaceId, snapshotId: snapshot.digest, paths });
+    sourceSnapshots.push({ subagentId: source.subagentId, workspaceId, snapshot, paths,
+      ...(source.snapshotFromTaskId ? { snapshotFromTaskId: source.snapshotFromTaskId } : {}) });
   }
   await store.createAgentWorkspace(sessionId, subagentId);
   const owner = { sessionId, agentId: "main" };
@@ -268,7 +282,9 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
     createdAt: new Date().toISOString(),
     inputPaths,
     parentInputPaths: parentInputFiles.map((file) => file.path),
-    ...(sourceSnapshots.length ? { sourceSnapshots } : {}),
+    ...(sourceSnapshots.length ? { sourceSnapshots: sourceSnapshots.map(({ snapshot, ...source }) => ({
+      ...source, snapshotId: snapshot.digest,
+    })) } : {}),
     privateWorkspacePath,
     workspaceId,
     ...(skippedInputPaths.length ? { skippedInputPaths } : {}),
@@ -287,6 +303,7 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
   await store.recordWorkspaceFileRevisions(sessionId, provenanceInputs);
   return {
     workspaceId,
+    ...(sourceSnapshots.length ? { sourceSnapshots } : {}),
     inputPaths,
     manifestPath,
     privateWorkspacePath,

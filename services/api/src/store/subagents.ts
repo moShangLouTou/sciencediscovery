@@ -104,6 +104,9 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
         manifestPath: rawHandoff.manifestPath,
         privateWorkspacePath: rawHandoff.privateWorkspacePath,
         ...(typeof rawHandoff.workspaceId === "string" ? { workspaceId: rawHandoff.workspaceId } : {}),
+        ...(Array.isArray(rawHandoff.sourceSnapshots) ? {
+          sourceSnapshots: rawHandoff.sourceSnapshots.flatMap(normalizeSourceSnapshot),
+        } : {}),
         ...(Array.isArray(rawHandoff.skippedInputPaths) ? {
           skippedInputPaths: rawHandoff.skippedInputPaths.flatMap((item) => {
             if (!isRecord(item) || typeof item.path !== "string" || typeof item.reason !== "string") return [];
@@ -215,6 +218,29 @@ export function normalizeSubagentInputSources(value: unknown): SubagentInput["in
     if (!paths?.length) throw new Error("Subagent input source requires explicit file paths");
     count += paths.length;
     if (count > 50) throw new Error("Subagent input sources support at most 50 files");
-    return { subagentId, paths };
+    const snapshotFromTaskId = source.snapshotFromTaskId;
+    if (snapshotFromTaskId !== undefined && (typeof snapshotFromTaskId !== "string"
+      || !snapshotFromTaskId.trim() || snapshotFromTaskId.length > 128)) {
+      throw new Error("Snapshot source requires a finished task ID");
+    }
+    return { subagentId, paths, ...(typeof snapshotFromTaskId === "string" ? { snapshotFromTaskId: snapshotFromTaskId.trim() } : {}) };
   });
+}
+
+/** Persisted receipts are host metadata; malformed legacy entries cannot grant access. */
+function normalizeSourceSnapshot(value: unknown): NonNullable<NonNullable<Subagent["handoff"]>["sourceSnapshots"]> {
+  if (!isRecord(value) || typeof value.subagentId !== "string" || !value.subagentId
+    || typeof value.workspaceId !== "string" || !value.workspaceId || !isRecord(value.snapshot)
+    || value.snapshot.pool !== "agent-state" || !isSnapshotDigest(value.snapshot.digest)
+    || typeof value.snapshot.size !== "number" || !Number.isSafeInteger(value.snapshot.size) || value.snapshot.size < 0
+    || typeof value.snapshot.mediaType !== "string" || !Array.isArray(value.paths)
+    || !value.paths.length || !value.paths.every((path): path is string => typeof path === "string" && !!path)) return [];
+  return [{ subagentId: value.subagentId, workspaceId: value.workspaceId, paths: value.paths,
+    snapshot: { pool: "agent-state", digest: value.snapshot.digest,
+      size: value.snapshot.size, mediaType: value.snapshot.mediaType },
+    ...(typeof value.snapshotFromTaskId === "string" ? { snapshotFromTaskId: value.snapshotFromTaskId } : {}) }];
+}
+
+function isSnapshotDigest(value: unknown): value is `sha256:${string}` {
+  return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
 }

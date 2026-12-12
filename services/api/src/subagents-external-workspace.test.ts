@@ -154,8 +154,57 @@ test("explicit source handoffs reject missing, conflicting, foreign and unsettle
 test("subagent input sources reject malformed requests and preserve legacy inputs", () => {
   assert.equal(normalizeSubagentInputSources(undefined), undefined);
   for (const invalid of ["bad", [{}], [{ subagentId: "source", paths: [] }],
+    [{ subagentId: "source", paths: ["a"], snapshotFromTaskId: " " }],
+    [{ subagentId: "source", paths: ["a"], snapshotFromTaskId: 123 }],
     [{ subagentId: "source", paths: ["a"] }, { subagentId: "source", paths: ["b"] }],
     [{ subagentId: "a", paths: Array.from({ length: 50 }, (_, i) => `a${i}`) }, { subagentId: "b", paths: ["b"] }]]) {
     assert.throws(() => normalizeSubagentInputSources(invalid));
   }
+});
+
+test("report handoffs reuse the evaluator's delivered source version after the engineer workspace changes", async context => {
+  const { store, session, source, sourceRoot } = await retainedSource(context);
+  const evaluation = await store.createSubagent(session.id, "evaluate", { description: "Evaluate", prompt: "Review the package",
+    inputSources: [{ subagentId: source.id, paths: ["analysis.py", "data.csv", "summary.md"] }] });
+  const handoff = await prepareSubagentHandoff(store, session.id, evaluation.id, evaluation.input);
+  const closed = await store.updateSubagent({ ...evaluation, handoff, status: "completed" });
+  const persisted = normalizePersistedSubagent(JSON.parse(JSON.stringify(closed)));
+  assert.deepEqual(persisted?.handoff?.sourceSnapshots, handoff.sourceSnapshots);
+  assert.ok(persisted);
+  await store.updateSubagent(persisted);
+  await writeFile(join(sourceRoot, "data.csv"), "changed after evaluation\n");
+  await writeFile(join(sourceRoot, "summary.md"), "new, unevaluated summary\n");
+  const report = await prepareSubagentHandoff(store, session.id, "pinned-report", {
+    description: "Write report", prompt: "Use exactly the evaluated package",
+    inputSources: [{ subagentId: source.id, snapshotFromTaskId: evaluation.id, paths: ["data.csv", "summary.md"] }],
+  });
+  const root = store.agentWorkspacePath(session.id, "pinned-report");
+  assert.equal(await readFile(join(root, "data.csv"), "utf8"), "value\n44\n");
+  assert.equal(await readFile(join(root, "summary.md"), "utf8"), "Verified data has 44 columns.\n");
+  assert.equal(report.sourceSnapshots?.[0]?.snapshot.digest, handoff.sourceSnapshots?.[0]?.snapshot.digest);
+  const manifest = JSON.parse(await readFile(join(root, "handoff.json"), "utf8"));
+  assert.equal(manifest.sourceSnapshots[0].snapshotFromTaskId, evaluation.id);
+  assert.equal(manifest.sourceSnapshots[0].snapshotId, handoff.sourceSnapshots?.[0]?.snapshot.digest);
+});
+
+test("snapshot reuse cannot widen a prior delivery or borrow a receipt from another Session", async context => {
+  const { store, project, session, source } = await retainedSource(context);
+  const evaluation = await store.createSubagent(session.id, "evaluate", { description: "Evaluate", prompt: "Inspect data",
+    inputSources: [{ subagentId: source.id, paths: ["data.csv"] }] });
+  const handoff = await prepareSubagentHandoff(store, session.id, evaluation.id, evaluation.input);
+  const input = { description: "Report", prompt: "Use the evaluated files",
+    inputSources: [{ subagentId: source.id, snapshotFromTaskId: evaluation.id, paths: ["summary.md"] }] };
+  await store.updateSubagent({ ...evaluation, handoff, status: "running" });
+  await assert.rejects(prepareSubagentHandoff(store, session.id, "active-review", input), /finished task/);
+  await store.updateSubagent({ ...evaluation, handoff, status: "completed" });
+  await assert.rejects(prepareSubagentHandoff(store, session.id, "wider", input), /not delivered/);
+  await assert.rejects(prepareSubagentHandoff(store, session.id, "missing-receipt", {
+    ...input, inputSources: [{ subagentId: source.id, snapshotFromTaskId: source.id, paths: ["data.csv"] }],
+  }), /not delivered/);
+  const other = await store.createSession(project.id, "Other", {}, {}, { allowUnconfiguredModel: true });
+  const foreign = await store.createSubagent(other.id, "evaluate", { description: "Other", prompt: "Other" });
+  await store.updateSubagent({ ...foreign, handoff, status: "completed" });
+  await assert.rejects(prepareSubagentHandoff(store, session.id, "foreign-receipt", {
+    ...input, inputSources: [{ subagentId: source.id, snapshotFromTaskId: foreign.id, paths: ["data.csv"] }],
+  }), /finished task/);
 });

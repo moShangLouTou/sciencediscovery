@@ -3268,14 +3268,16 @@ test("a child that stopped on its turn budget says so even when it reports compl
 });
 
 test("task forwards retained file sources and reports the child's workspace identity", async () => {
-  const inputSources = [{ subagentId: "previous-analysis", paths: ["analysis.py", "results.json", "summary.md"] }];
+  const inputSources = [{ subagentId: "previous-analysis", snapshotFromTaskId: "evaluator", paths: ["analysis.py", "results.json", "summary.md"] }];
   const tools = createWorkspaceTools(process.cwd(), {
     enabledConnectorIds: [], executePython: async () => { throw new Error("unused"); },
     runSubagent: async (input): Promise<Subagent> => {
       assert.deepEqual(input.inputSources, inputSources);
       return { id: "successor", sessionId: "session", parentTurnId: "run", createdAt: new Date().toISOString(),
         input, status: "completed", steps: [], maxTurns: 10, turnCount: 2, timeoutSeconds: 60,
-        handoff: { workspaceId: "retained-workspace", inputPaths: [], manifestPath: "handoff.json", privateWorkspacePath: "subagents/successor" } };
+        handoff: { workspaceId: "retained-workspace", inputPaths: [], manifestPath: "handoff.json", privateWorkspacePath: "subagents/successor",
+          sourceSnapshots: [{ subagentId: "previous-analysis", workspaceId: "source-workspace", paths: inputSources[0].paths,
+            snapshotFromTaskId: "evaluator", snapshot: { pool: "agent-state", digest: `sha256:${"a".repeat(64)}`, size: 10, mediaType: "application/json" } }] } };
     },
   });
   const task = tools.find(tool => tool.name === "task");
@@ -3283,6 +3285,8 @@ test("task forwards retained file sources and reports the child's workspace iden
   const result = await task.execute("recover", { description: "Repair and publish", prompt: "Reuse the delivered files.", inputSources });
   const summary = JSON.parse((result.content[0] as { text: string }).text);
   assert.equal(summary.workspace_id, "retained-workspace");
+  assert.deepEqual(summary.input_snapshots, [{ subagent_id: "previous-analysis", snapshot_id: `sha256:${"a".repeat(64)}`,
+    paths: inputSources[0].paths, snapshot_from_task_id: "evaluator" }]);
   assert.match(task.description, /inputSources/);
 });
 

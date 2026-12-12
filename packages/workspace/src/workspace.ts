@@ -2755,6 +2755,8 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
       inputSources: Type.Optional(Type.Array(Type.Object({
         subagentId: Type.String({ minLength: 1, maxLength: 128 }),
         paths: Type.Array(Type.String({ minLength: 1, maxLength: 2_000 }), { minItems: 1, maxItems: 50 }),
+        snapshotFromTaskId: Type.Optional(Type.String({ minLength: 1, maxLength: 128,
+          description: "Reuse the exact source files delivered to this finished evaluator/task, even if the source workspace changed. Paths must be a subset of that delivery. This pins inputs; it does not certify approval." })),
       }), { maxItems: 8, description: "Files from finished tasks in this Session. Each source is copied from one committed workspace snapshot. Reuse retained scripts/results after an interruption; for reports select the accepted revision's data, code and generated summary together. Parent files require explicit inputPaths when inputSources is non-empty. Copied files are unverified until checked." })),
       max_turns: Type.Optional(Type.Integer({
         default: DEFAULT_SUBAGENT_MAX_TURNS,
@@ -2816,6 +2818,10 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
           .map((artifact) => ({ artifact_id: artifact.id, name: artifact.name, version: artifact.currentVersion }));
         const summary = { ...await summarizeSubagentResult(subagent, options.saveSubagentResult), artifacts,
           ...(subagent.handoff?.workspaceId ? { workspace_id: subagent.handoff.workspaceId } : {}),
+          ...(subagent.handoff?.sourceSnapshots?.length ? { input_snapshots: subagent.handoff.sourceSnapshots.map(source => ({
+            subagent_id: source.subagentId, snapshot_id: source.snapshot.digest, paths: source.paths,
+            ...(source.snapshotFromTaskId ? { snapshot_from_task_id: source.snapshotFromTaskId } : {}),
+          })) } : {}),
           artifact_read_hint: `Use ${projectArtifactReadTool} with artifact_id and version. Child workspace paths are not parent-local paths.` };
         return { content: [{ type: "text", text: JSON.stringify(summary) }], details: { subagent, summary } };
       },
