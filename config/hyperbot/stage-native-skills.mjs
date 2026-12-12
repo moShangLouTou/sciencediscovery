@@ -51,12 +51,12 @@ function decodeText(bytes) {
 }
 
 /** Split UTF-8 text into chunks that each stay within maxBytes. */
-function splitUtf8(text, maxBytes, maxParts) {
+function splitUtf8(text, maxBytes, maxParts, firstBytes = maxBytes) {
   const bytes = Buffer.from(text, "utf8");
   const parts = [];
   let offset = 0;
   while (offset < bytes.length && parts.length < maxParts) {
-    let end = Math.min(offset + maxBytes, bytes.length);
+    let end = Math.min(offset + (parts.length ? maxBytes : firstBytes), bytes.length);
     if (end < bytes.length) {
       // Prefer breaking on a newline within the last 25% of the window.
       const window = bytes.subarray(offset, end);
@@ -82,8 +82,8 @@ function splitUtf8(text, maxBytes, maxParts) {
     const head = Buffer.from(parts[parts.length - 1], "utf8").subarray(0, budget);
     parts[parts.length - 1] = Buffer.concat([head, marker]).toString("utf8");
   }
-  for (const part of parts) {
-    if (Buffer.byteLength(part, "utf8") > maxBytes) {
+  for (const [index, part] of parts.entries()) {
+    if (Buffer.byteLength(part, "utf8") > (index ? maxBytes : firstBytes)) {
       throw new Error("Native Skill resource split exceeded the byte budget");
     }
   }
@@ -143,13 +143,31 @@ export function planNativeSkill(name, files) {
     attached.push({ path, source, bytes });
   };
   let header = null;
+  let firstBody = "";
   let bodyParts = [];
   let truncated = false;
+  const continuation = (paths) => [
+    "",
+    "<!-- native-skill-continuation -->",
+    "The Skill instructions continue below. Before acting, finish reading these body pages in order with read_skill and the same name:",
+    ...paths.map(path => `- ${path}`),
+    "Other attached paths are this package's own resources; read only those needed for the task.",
+    "<!-- /native-skill-continuation -->",
+    "",
+  ].join("\n");
   if (split) {
     header = parseFrontmatter(text);
-    const body = splitUtf8(header.body, NATIVE_SKILL_RESOURCE_MAX_BYTES, NATIVE_SKILL_RESOURCE_LIMIT);
+    const prefix = `---\nname: ${name}\ndescription: ${header.description || name}\n---\n`;
+    // The first native read should contain real instructions, not just an index.
+    // Reserve the longest possible continuation so the main page always fits.
+    const firstBytes = NATIVE_SKILL_MAX_BYTES - Buffer.byteLength(prefix + continuation(
+      Array.from({ length: NATIVE_SKILL_RESOURCE_LIMIT }, (_, index) => `references/part-${String(index + 1).padStart(2, "0")}.md`),
+    ), "utf8");
+    if (firstBytes < 4) throw new Error(`Skill header for ${name} leaves no room for instructions`);
+    const body = splitUtf8(header.body, NATIVE_SKILL_RESOURCE_MAX_BYTES, NATIVE_SKILL_RESOURCE_LIMIT + 1, firstBytes);
     truncated = body.truncated;
-    bodyParts = body.parts.map((content, index) => ({
+    [firstBody = ""] = body.parts;
+    bodyParts = body.parts.slice(1).map((content, index) => ({
       path: `references/part-${String(index + 1).padStart(2, "0")}.md`, content,
     }));
     for (const part of bodyParts) declare(part.path, null, Buffer.byteLength(part.content, "utf8"));
@@ -190,22 +208,8 @@ export function planNativeSkill(name, files) {
   }
   let guide;
   if (split) {
-    guide = [
-      "---",
-      `name: ${name}`,
-      `description: ${header.description || name}`,
-      "---",
-      "",
-      `# ${name}`,
-      "",
-      "This Skill exceeds Hyperbot's single-file native Skill budget, so its body is split into attached resources.",
-      "Call `read_skill` again with the same `name` and one of these `path` values, in order:",
-      ...bodyParts.map(({ path }) => `- ${path}`),
-      ...(attached.some(({ source }) => source)
-        ? ["", "The other attached paths are this package's own resources; read each with `read_skill` and that path."]
-        : []),
-      "",
-    ].join("\n");
+    guide = `---\nname: ${name}\ndescription: ${header.description || name}\n---\n`
+      + continuation(bodyParts.map(({ path }) => path)) + firstBody;
     if (Buffer.byteLength(guide, "utf8") > NATIVE_SKILL_MAX_BYTES) {
       throw new Error(`Staged guide for ${name} still exceeds the native Skill budget`);
     }
@@ -239,8 +243,8 @@ async function readPackageResources(skillDir, directory, files) {
  * Build Hyperbot SkillDocument entries from ScienceDiscovery's bundled skills.
  * Documents are contributed as skillSources; platform skillCatalogPlugin exposes
  * read_skill (and search_skills when the catalog is large). Skills that fit the
- * native byte budget are staged as-is. Oversized skills are rewritten into a
- * short SKILL.md plus references/part-NN.md resources under cacheDir. Package
+ * native byte budget are staged as-is. Oversized skills retain the beginning
+ * in SKILL.md plus references/part-NN.md continuations under cacheDir. Package
  * resources under references/, assets/ and scripts/ are attached under their
  * package paths for as many slots as the catalog leaves.
  */

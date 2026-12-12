@@ -28,6 +28,16 @@ test("literature Specialist instructions require governed MCP retrieval", () => 
   assert.doesNotMatch(literature.instructions, /Prefer available scripts and real API calls/u);
 });
 
+test("research roles follow the selected runtime's Skill-loading route", () => {
+  for (const id of ["literature-searcher", "evidence-extractor", "code-engineer", "result-evaluator", "report-writer"]) {
+    const role = BUILTIN_SPECIALISTS.find(role => role.id === `builtin-${id}`);
+    assert.ok(role);
+    assert.match(role.instructions, /Hyperbot requires native read_skill/);
+    assert.match(role.instructions, /mounted-file reads only when the runtime explicitly supports/);
+    assert.doesNotMatch(role.instructions, /instead of paging read_skill|fall back to read_skill only if unavailable/);
+  }
+});
+
 
 test("all built-in specialist roles resolve their bundled methodology, including the stable screening alias", () => {
   assert.deepEqual(validateBuiltinSpecialistSkills(BUILTIN_SPECIALISTS, new Set(BUNDLED_SKILL_IDS)), []);

@@ -140,7 +140,7 @@ test("planNativeSkill carries the package resources that fit and reports the res
 
 test("planNativeSkill keeps a split body, its resources and the slot budget consistent", () => {
   const body = "x".repeat(9_000);
-  const paths = Array.from({ length: NATIVE_SKILL_RESOURCE_LIMIT - 2 },
+  const paths = Array.from({ length: NATIVE_SKILL_RESOURCE_LIMIT },
     (_, index) => `references/source-${String(index + 1).padStart(2, "0")}.md`);
   const files = new Map([
     ["SKILL.md", Buffer.from(`---\nname: probe\ndescription: Probe.\n---\n\n${body}`)],
@@ -151,23 +151,43 @@ test("planNativeSkill keeps a split body, its resources and the slot budget cons
   assert.equal(plan.split, true);
   assert.equal(plan.truncated, false);
   assert.deepEqual(plan.attached.map(({ path }) => path), [
-    "references/part-01.md", "references/part-02.md", "references/part-03.md",
+    "references/part-01.md",
     ...paths.slice(0, -1),
   ]);
   assert.deepEqual(plan.omitted, [
     { path: "references/part-01.md", reason: "conflict" },
     { path: paths.at(-1), reason: "budget" },
   ]);
-  assert.deepEqual(plan.staged.map(({ path }) => path), ["SKILL.md", "references/part-01.md", "references/part-02.md", "references/part-03.md"]);
+  assert.deepEqual(plan.staged.map(({ path }) => path), ["SKILL.md", "references/part-01.md"]);
   assert.ok(Buffer.byteLength(plan.guide, "utf8") <= NATIVE_SKILL_MAX_BYTES);
-  assert.match(plan.guide, /- references\/part-03\.md/);
+  assert.match(plan.guide, /- references\/part-01\.md/);
   assert.match(plan.guide, /this package's own resources/);
-  assert.deepEqual(plan.staged.slice(1).map(({ content }) => Buffer.byteLength(content, "utf8")), [4_096, 4_096, 809]);
+  const firstBody = plan.guide.split("<!-- /native-skill-continuation -->\n")[1];
+  assert.ok(firstBody.length > NATIVE_SKILL_RESOURCE_MAX_BYTES, "the first read uses the larger main-page budget");
+  assert.equal(firstBody + plan.staged[1].content, `\n${body}`, "instructions remain complete and ordered");
+});
+
+test("native first-page packing preserves every builtin body and Unicode without an index-only read", async () => {
+  const names = ["literature-searcher", "code-engineer", "result-evaluator", "report-writer"];
+  const cases = await Promise.all(names.map(async name => ({ name,
+    text: await readFile(join(root, "skills", name, "SKILL.md"), "utf8") })));
+  cases.push({ name: "unicode", text: `---\nname: unicode\ndescription: Unicode.\n---\n${"分组🧪と比較\n".repeat(1000)}` });
+  for (const { name, text } of cases) {
+    const plan = planNativeSkill(name, new Map([["SKILL.md", Buffer.from(text)]]));
+    assert.equal(plan.truncated, false, name);
+    const first = plan.guide.split("<!-- /native-skill-continuation -->\n")[1];
+    const rest = plan.staged.filter(file => /^references\/part-\d\d\.md$/.test(file.path));
+    assert.equal(first + rest.map(file => file.content).join(""), text.slice(text.indexOf("\n---\n") + 5), name);
+    const legacyReads = 1 + Math.ceil(Buffer.byteLength(text.slice(text.indexOf("\n---\n") + 5)) / NATIVE_SKILL_RESOURCE_MAX_BYTES);
+    assert.ok(1 + rest.length < legacyReads, `${name}: packing reduces required native reads`);
+    assert.ok(Buffer.byteLength(plan.guide) <= NATIVE_SKILL_MAX_BYTES);
+    for (const file of rest) assert.ok(Buffer.byteLength(file.content) <= NATIVE_SKILL_RESOURCE_MAX_BYTES);
+  }
 });
 
 test("planNativeSkill reports a body that cannot fit the native resource slots", () => {
   const files = new Map([
-    ["SKILL.md", Buffer.from(`---\nname: probe\ndescription: Probe.\n---\n\n${"x".repeat(NATIVE_SKILL_RESOURCE_LIMIT * NATIVE_SKILL_RESOURCE_MAX_BYTES + 1)}`)],
+    ["SKILL.md", Buffer.from(`---\nname: probe\ndescription: Probe.\n---\n\n${"x".repeat(NATIVE_SKILL_MAX_BYTES + NATIVE_SKILL_RESOURCE_LIMIT * NATIVE_SKILL_RESOURCE_MAX_BYTES + 1)}`)],
     ["references/a.md", Buffer.from("a")],
   ]);
   const plan = planNativeSkill("probe", files);

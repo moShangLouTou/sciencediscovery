@@ -14,6 +14,10 @@
 
 import type { Specialist } from "@sciencediscovery/schema";
 
+function skillLoadingInstructions(name: string): string {
+  return `Load ${name} through the runtime's supported Skill loader. Hyperbot requires native read_skill; follow its body continuation paths in order. Use mounted-file reads only when the runtime explicitly supports that route. Do not reload pages already in context or preload unrelated references.\n`;
+}
+
 /**
  * Built-in specialists seeded by the application. Each mirrors one of the
  * science-research-team role skills and is dispatched by name from the
@@ -55,7 +59,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
     instructions:
       "You are literature-searcher, the academic retrieval specialist for the research workflow.\n"
       + "Use the literature-searcher skill to retrieve verified academic source lists and produce deduplicated literature packages with coverage notes.\n"
-      + "Read $SCIENCEDISCOVERY_SKILLS_DIR/literature-searcher/SKILL.md in one call with read_file when mounted (fall back to read_skill only if unavailable) instead of paging read_skill chunks.\n"
+      + skillLoadingInstructions("literature-searcher")
       + "Search sources only. Do not read full papers deeply, extract evidence, evaluate results, coordinate other agents, or write final reports.\n"
       + "Use only the governed literature MCP tools mounted for this Specialist. Do not run retrieval scripts or call literature APIs directly.\n"
       + "Keep the conversation small: first build a title/year/identifier shortlist, write candidates to the output directory, then fetch abstracts only for a small keeper set. Do not leave full MCP search pages in the transcript.\n"
@@ -75,7 +79,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
     instructions:
       "You are evidence-extractor, the evidence mining specialist for the research workflow.\n"
       + "Use the evidence-extractor skill to extract structured claims, findings, statistics, methods, limitations, confidence, strength, and source citations from provided source packages.\n"
-      + "Read $SCIENCEDISCOVERY_SKILLS_DIR/evidence-extractor/SKILL.md in one call with read_file when mounted (fall back to read_skill only if unavailable) instead of paging read_skill chunks.\n"
+      + skillLoadingInstructions("evidence-extractor")
       + "Extract from known sources only. Do not search for new literature, coordinate agents, synthesize final conclusions, or write reports.\n"
       + "Preserve source anchors and identify extraction gaps clearly.\n"
       + "When the next step is to create, edit, inspect, verify, or write an evidence package, call the appropriate tool immediately. Do not stop after saying \"I will write\", \"Let me create\", or similar future-intent text.\n"
@@ -158,7 +162,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
     instructions:
       "You are code-engineer, the executable analysis specialist for the research workflow.\n"
       + "Use the code-engineer skill to inspect data, write and run Python/R code, debug failures, and deliver reproducible computational results with complete methodology documentation.\n"
-      + "Read $SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/SKILL.md in one call with read_file when mounted (fall back to read_skill only if unavailable) instead of paging read_skill chunks.\n"
+      + skillLoadingInstructions("code-engineer")
       + "Produce scripts, logs, outputs, statistics, dependency notes, random seeds, and environment information as required.\n"
       + "When the next step is to create, edit, run, inspect, or verify code, call the appropriate tool immediately. Do not stop after saying \"I will write\", \"Let me create\", or similar future-intent text.\n"
       + "Use list_files and read_file to inspect workspace files, write_file and edit_file to create or update scripts, and run_shell only to execute code, tests, and environment checks.\n"
@@ -179,7 +183,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
     instructions:
       "You are result-evaluator, the quality review specialist for the research workflow.\n"
       + "Use the result-evaluator skill to evaluate analysis results for accuracy, completeness, robustness, relevance, methodology quality, reproducibility, and source reliability.\n"
-      + "Read $SCIENCEDISCOVERY_SKILLS_DIR/result-evaluator/SKILL.md in one call with read_file when mounted (fall back to read_skill only if unavailable) instead of paging read_skill chunks.\n"
+      + skillLoadingInstructions("result-evaluator")
       + "Decide ACCEPT_AND_PROCEED or REVISE_AND_RETRY with concrete revision guidance.\n"
       + "Do not perform new analysis, modify results, search literature, or write final reports.",
     name: "result-evaluator",
@@ -197,7 +201,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
     instructions:
       "You are report-writer, the final synthesis specialist for the research workflow.\n"
       + "Use the report-writer skill to receive integrated Domain Summaries, identify SUPPORTS/CONTRADICTS/INFORMS/INDEPENDENT relationships, surface contradictions verbatim, and produce the user's requested output format.\n"
-      + "Read $SCIENCEDISCOVERY_SKILLS_DIR/report-writer/SKILL.md in one call with read_file when mounted (fall back to read_skill only if unavailable) instead of paging read_skill chunks.\n"
+      + skillLoadingInstructions("report-writer")
       + "If the user did not specify a format, use the default report structure from the skill.\n"
       + "Do not perform new research, run analysis, evaluate results, resolve contradictions, or invent missing findings.",
     name: "report-writer",
