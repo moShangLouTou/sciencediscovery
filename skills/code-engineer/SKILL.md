@@ -74,6 +74,13 @@ This returns:
 Before writing the full analysis script for grouped comparisons or descriptive statistics, first inspect representative rows and lock the grouping keys so only genuinely comparable observations are grouped together:
 - Separate distinct metric types (`measure`), distinct exposures or interventions (e.g., risk-reducing surgery vs oral contraceptives), distinct populations, and distinct time horizons (e.g., 5-year vs 10-year risk).
 - Print a small sample of the proposed grouping keys and row counts first to verify comparability before building or running the full pipeline.
+- Save `grouping_plan.json` with `group_by` (the actual aggregation keys) and `comparability_fields` (all fields that must stay constant within a group, including relevant metric, exposure/intervention, population, units and time horizon). Normalize equivalent labels/units explicitly first; unknown conditions are evidence gaps, not interchangeable values. Run the dependency-free preflight on the full CSV or JSON row array before implementing the full analysis:
+
+```bash
+python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/check_groups.py" --input evidence.csv --plan grouping_plan.json --output grouping_check.json
+```
+
+An exit code of 2 or `ok: false` requires correcting the grouping/data or excluding incomparable rows with an explicit reason before aggregation. The check detects mixed or missing declared conditions; choosing scientifically adequate comparability fields and accounting for repeated/overlapping studies remain the engineer's and evaluator's responsibility. Pass the plan and check result alongside the analysis package. After substantive data or grouping changes, rerun the preflight. For non-grouped work, omit this step with a brief reason; do not add another specialist solely for a mechanical check.
 
 Based on the analysis objectives and data schema, write Python/R code to perform the analysis.
 Prefer `write_file` to create scripts, `edit_file` for targeted script updates, and `list_files` / `read_file` to inspect files or outputs. Short one-off shell inspections and immediately executed inline scripts in `run_shell` are fine when faster. For changes that require parsing or computing from file contents, use a transformation script in `run_shell` when simpler than many text replacements, then verify the result.
@@ -85,6 +92,7 @@ progress is visible before the process exits. A quiet log alone does not prove
 that a job has stalled; inspect the running process before restarting it.
 
 Keep the last successful outputs and execution log while testing a revision: write rerun logs to a separate attempt file and replace the deliverable log only after a successful run. After the required analysis and checks pass, publish the required outputs before optional presentation or column-order changes. A real correctness issue still requires a fix, rerun, and updated publication.
+When `subagent_files` is available, call it with `operation="checkpoint"` and explicit paths as soon as a useful analysis run and its required checks succeed, before later edits. Preserve the existing code, data, results and log immediately; do not delay preservation for a missing summary or optional polish. When the generated summary is ready, save an updated checkpoint containing the matching complete package, including the grouping plan/check when applicable. Return checkpoint IDs, file paths and remaining gaps; the coordinator can discover them even if this task stops without a final message. A checkpoint preserves bytes but does not declare artifacts or prove scientific acceptance. If the tool is unavailable, publish a useful immutable artifact version and retain its exact IDs; never label an unexecuted package as successful.
 
 #### Execute Python Code
 
@@ -252,7 +260,7 @@ For analyses where result quality matters, use the `result-evaluator` skill to e
 - Statistical analyses where methodology correctness is critical
 - Complex multi-step analyses where errors can compound
 
-To evaluate: load `/mnt/skills/custom/result-evaluator/SKILL.md` and provide the full Result Package (structured data + methodology documentation + data traceability + analysis code) as evaluation input.
+To evaluate: load `result-evaluator` using the runtime's Skill loader and provide the full Result Package (structured data + methodology documentation + data traceability + analysis code) as evaluation input. Do not guess a mounted Skill path. When the coordinator runs independent evaluation, return the package for that dispatch rather than duplicating its review.
 
 ## Notes
 

@@ -85,7 +85,7 @@ Run knowledge discovery and evidence extraction, then integrate findings into a 
 - Chained-input references are complete (no sub-task depends on an output that hasn't been planned)
 - Independent sub-tasks are dispatched in parallel; chained sub-tasks wait for their upstream
 - The plan covers the full knowledge objective or explicitly excludes parts with rationale
-- Size search quotas by evidence coverage rather than inflating fixed per-branch source minimums (unless the user explicitly asks for a larger corpus, keep each search branch focused, typically 5–8 high-relevance authoritative sources, so downstream extraction and statistical grouping stay tractable)
+- Define the required evidence coverage before dispatch (subquestions, conditions/populations, time horizons, source types and contradictions to resolve). Preserve user-requested source minima and systematic-search requirements; otherwise use source counts as planning estimates, not per-branch quotas or caps. Stop when required cells have suitable evidence or a documented search gap and further sources would duplicate existing coverage. Expand only for a named gap.
 
 #### Step 2.2 — Dispatch literature-searcher
 
@@ -286,7 +286,7 @@ Run computational analysis through an evaluate-and-revise loop, then finalize th
 - revision guidance MUST be passed verbatim — no paraphrase, no summary, no omission
 - The evaluation criteria stay fixed across rounds
 - You must not add new scope, change the assignment, or inject new constraints beyond what revision guidance says
-- If a task stops before finishing publication, recover its retained files with `inputSources` in a focused repair/validation/publication task. A copied file is not proof of success: inspect the saved execution log and results, fix genuine errors, and rerun only when needed. A publication-only repair is not another scientific evaluation round.
+- If a task stops before finishing publication, first call `subagent_files` with `operation="inspect"` and its task ID to discover retained paths and checkpoints. Prefer the saved successful package using `inputSources[].checkpointId` when current files were overwritten; otherwise inspect the retained current files. Dispatch a focused repair/validation/publication task with those explicit files. A checkpoint is not proof of success: inspect the saved execution log and results, fix genuine errors, and rerun only when needed. Missing files or unknown process outcomes require investigation, not an automatic replacement implementation. A publication-only repair is not another scientific evaluation round.
 
 #### Step 3.4 — Integrate the Analysis Summary
 
