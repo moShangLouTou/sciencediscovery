@@ -256,6 +256,7 @@ import {
   formatSubagentExecutionPrompt,
   isSubagentPrivateWorkspacePath,
   prepareSubagentHandoff,
+  createSubagentFilesTool,
   validateSubagentStructuredResult,
 } from "../subagents/index.js";
 import {
@@ -2408,6 +2409,7 @@ async function executeAgentRun(
               return await skillLibraryCatalog.publishProposals(input.proposalIds);
             },
             localRunnerAllowed: store.effectiveRunnerIds(sessionId).includes("local"),
+            extraTools: [createSubagentFilesTool(store, sessionId, subagent.id)],
             remoteRunners: workspaceRunners(subagentWorkspaceRoot, childExecution.identity.executionId, childExecution.permission, subagent.id, handoff.privateWorkspacePath),
             runSubagent: async () => {
               throw new Error("Nested subagents are disabled");
@@ -2822,6 +2824,7 @@ async function executeAgentRun(
   // Register lazy configuration callbacks only after every captured tool dependency
   // is initialized. MCP construction above may synchronously emit readiness.
   const leadExtraTools = [
+    createSubagentFilesTool(store, sessionId),
     ...ideaTreeTools,
     ...authorityTools,
     ...createConfigurationAgentTools({ store, sessionId, runId,

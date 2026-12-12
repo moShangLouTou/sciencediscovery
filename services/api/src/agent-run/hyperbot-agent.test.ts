@@ -476,7 +476,10 @@ test("a disclosure an earlier run paid for is not paid again in the same Session
 test("Hyperbot forwards retained subagent file sources through its task host tool", async (context) => {
   const dataDir = await mkdtemp(join(tmpdir(), "sd-hb-source-handoff-"));
   context.after(() => rm(dataDir, { recursive: true, force: true }));
-  const inputSources = [{ subagentId: "analysis-round-2", snapshotFromTaskId: "evaluator", paths: ["analysis.py", "results.json", "summary.md"] }];
+  const inputSources = [
+    { subagentId: "analysis-round-2", snapshotFromTaskId: "evaluator", paths: ["analysis.py", "results.json", "summary.md"] },
+    { subagentId: "retained-log", checkpointId: "saved-run", paths: ["run.log"] },
+  ];
   const unused = async () => { throw new Error("execution unused"); };
   const tools = await prepareHyperbotTools({
     config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir },

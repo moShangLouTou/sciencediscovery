@@ -223,7 +223,13 @@ export function normalizeSubagentInputSources(value: unknown): SubagentInput["in
       || !snapshotFromTaskId.trim() || snapshotFromTaskId.length > 128)) {
       throw new Error("Snapshot source requires a finished task ID");
     }
-    return { subagentId, paths, ...(typeof snapshotFromTaskId === "string" ? { snapshotFromTaskId: snapshotFromTaskId.trim() } : {}) };
+    const checkpointId = source.checkpointId;
+    if (checkpointId !== undefined && (typeof checkpointId !== "string" || !checkpointId.trim() || checkpointId.length > 128)) {
+      throw new Error("Checkpoint source requires a checkpoint ID");
+    }
+    if (checkpointId !== undefined && snapshotFromTaskId !== undefined) throw new Error("Choose either a checkpoint or a snapshot task");
+    return { subagentId, paths, ...(typeof snapshotFromTaskId === "string" ? { snapshotFromTaskId: snapshotFromTaskId.trim() } : {}),
+      ...(typeof checkpointId === "string" ? { checkpointId: checkpointId.trim() } : {}) };
   });
 }
 
@@ -238,6 +244,7 @@ function normalizeSourceSnapshot(value: unknown): NonNullable<NonNullable<Subage
   return [{ subagentId: value.subagentId, workspaceId: value.workspaceId, paths: value.paths,
     snapshot: { pool: "agent-state", digest: value.snapshot.digest,
       size: value.snapshot.size, mediaType: value.snapshot.mediaType },
+    ...(typeof value.checkpointId === "string" ? { checkpointId: value.checkpointId } : {}),
     ...(typeof value.snapshotFromTaskId === "string" ? { snapshotFromTaskId: value.snapshotFromTaskId } : {}) }];
 }
 

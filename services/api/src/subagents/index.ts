@@ -13,6 +13,9 @@
 // limitations under the License.
 
 import { stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { Type } from "typebox";
+import type { AgentTool } from "@sciencediscovery/tools";
 
 import { resolveWorkspaceFile } from "@sciencediscovery/workspace";
 import type { Subagent, SubagentBrief, SubagentInput, WorkspaceFile, WorkspaceFileRevisionInput } from "@sciencediscovery/schema";
@@ -20,7 +23,7 @@ import type { Subagent, SubagentBrief, SubagentInput, WorkspaceFile, WorkspaceFi
 import { validateSubagentOutputValue } from "../subagent-brief.js";
 import { SessionStore } from "../store.js";
 import { normalizeSubagentInputSources } from "../store/subagents.js";
-import { committedWorkspaceSnapshot, isExternalWorkspaceRoot, workspaceSnapshotFiles, VersionStore, withWorkspaceMutation, type AgentStateRef } from "@sciencediscovery/cas";
+import { committedWorkspaceSnapshot, isExternalWorkspaceRoot, workspaceSnapshotFiles, VersionStore, RefStore, withWorkspaceMutation, type AgentStateRef } from "@sciencediscovery/cas";
 
 /** Session-workspace prefix holding each subagent's private handoff scratch space. */
 export const SUBAGENT_PRIVATE_WORKSPACE_PREFIX = "subagents/";
@@ -39,6 +42,101 @@ export const MAX_SUBAGENT_HANDOFF_FILE_BYTES = 64_000_000;
 export const MAX_SUBAGENT_HANDOFF_TOTAL_BYTES = 128_000_000;
 
 const SUBAGENT_RAW_STRUCTURED_RESULT_LIMIT = 20_000;
+
+interface FileCheckpoint {
+  sessionId: string;
+  subagentId: string;
+  createdAt: string;
+  paths: string[];
+  snapshot: AgentStateRef;
+}
+
+function checkpointPrefix(sessionId: string, subagentId: string): string {
+  return `subagent-files/${encodeURIComponent(sessionId)}/${encodeURIComponent(subagentId)}/`;
+}
+
+async function readFileCheckpoint(store: SessionStore, sessionId: string, subagentId: string, id: string): Promise<FileCheckpoint> {
+  const versions = new VersionStore(store.dataDir);
+  const refs = await RefStore.open(versions);
+  try {
+    const ref = refs.head(checkpointPrefix(sessionId, subagentId) + id);
+    if (!ref) throw new Error("File checkpoint not found for this source in this Session");
+    const { value } = await versions.readRecord<FileCheckpoint>(ref, "SubagentFileCheckpoint");
+    if (value.sessionId !== sessionId || value.subagentId !== subagentId) throw new Error("File checkpoint owner mismatch");
+    return value;
+  } finally { refs.close(); }
+}
+
+function assertNoPendingSourceWork(store: SessionStore, sessionId: string, subagentId: string): void {
+  if (store.shellExecutions.list({ sessionId, agentId: `subagent:${subagentId}` }).some(execution =>
+    ["queued", "running", "unknown"].includes(execution.state) || execution.finalization === "pending")) {
+    throw new Error("Source has running or unconfirmed work; inspect it before preserving or handing off files");
+  }
+}
+
+/** The host supplies ownSubagentId; tool arguments never grant sibling write access. */
+export function createSubagentFilesTool(store: SessionStore, sessionId: string, ownSubagentId?: string): AgentTool {
+  const parameters = Type.Object({
+    operation: Type.Union([Type.Literal("inspect"), Type.Literal("checkpoint")]),
+    subagent_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    paths: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2_000 }), { minItems: 1, maxItems: 50 })),
+    offset: Type.Optional(Type.Integer({ minimum: 0 })),
+  });
+  const tool: AgentTool<typeof parameters> = { name: "subagent_files", label: "Retain or inspect task files", parameters,
+    description: "A child can checkpoint explicit files from its own workspace after a successful run and before further edits. The immutable checkpoint retains code/data/results/log/summary without declaring Artifacts or certifying correctness. A coordinator can inspect a finished task's retained paths and checkpoint IDs (50 files and 10 checkpoints per page; use offset and the returned next offsets). Recover with task.inputSources and checkpointId; complete only needed repair, validation and publication. Never guess paths or rebuild before inspecting existing work.",
+    execute: async (_id, input) => {
+      store.assertSessionWritable(sessionId);
+      const targetId = ownSubagentId ?? input.subagent_id;
+      if (!targetId || (ownSubagentId && input.subagent_id && input.subagent_id !== ownSubagentId)) throw new Error("Task file access is outside this tool's scope");
+      const child = store.getSubagent(sessionId, targetId);
+      if (!child?.handoff?.workspaceId) throw new Error("Independent subagent not found in this Session");
+      const root = store.agentWorkspacePath(sessionId, child.id);
+      if (input.operation === "checkpoint" && !ownSubagentId) throw new Error("Only a child can checkpoint its own files");
+      if (input.operation === "checkpoint" && child.status !== "running") throw new Error("Checkpoint files while this task is running");
+      if (input.operation === "inspect" && child.status === "running") throw new Error("Inspect files after the source task finishes");
+      assertNoPendingSourceWork(store, sessionId, child.id);
+      const versions = new VersionStore(store.dataDir);
+      const snapshot = await committedWorkspaceSnapshot(versions, root);
+      assertNoPendingSourceWork(store, sessionId, child.id);
+      const files = (await workspaceSnapshotFiles(versions, snapshot)).filter(file =>
+        file.path !== "handoff.json" && !file.path.startsWith("subagents/") && !file.path.startsWith("tracks/"));
+      const refs = await RefStore.open(versions);
+      try {
+        let result: unknown;
+        if (input.operation === "checkpoint") {
+          const sources = normalizeSubagentInputSources([{ subagentId: child.id, paths: input.paths }]);
+          const paths = sources?.[0]?.paths.map(normalizeSubagentInputPath) ?? [];
+          let bytes = 0;
+          for (const path of paths) {
+            const file = files.find(file => file.path === path);
+            if (!file) throw new Error(`Checkpoint input file is absent or reserved: ${path}`);
+            bytes += file.content.size;
+            if (file.content.size > MAX_SUBAGENT_HANDOFF_FILE_BYTES || bytes > MAX_SUBAGENT_HANDOFF_TOTAL_BYTES) throw new Error("Checkpoint exceeds handoff size limits");
+          }
+          const id = randomUUID();
+          const record = await versions.putRecord("SubagentFileCheckpoint", {
+            sessionId, subagentId: child.id, createdAt: new Date().toISOString(), paths, snapshot,
+          } satisfies FileCheckpoint);
+          await refs.commit(versions, checkpointPrefix(sessionId, child.id) + id, null, record);
+          result = { checkpoint_id: id, snapshot_id: snapshot.digest, paths, verified: false };
+        } else {
+          const checkpoints = await Promise.all(refs.list(checkpointPrefix(sessionId, child.id)).map(async ({ name, target }) => {
+            const { value } = await versions.readRecord<FileCheckpoint>(target, "SubagentFileCheckpoint");
+            return { checkpoint_id: name.slice(checkpointPrefix(sessionId, child.id).length), created_at: value.createdAt,
+              snapshot_id: value.snapshot.digest, paths: value.paths, verified: false };
+          }));
+          const offset = input.offset ?? 0;
+          result = { subagent_id: child.id, files: files.slice(offset, offset + 50).map(file => ({ path: file.path, size: file.content.size })),
+            total_files: files.length, next_offset: offset + 50 < files.length ? offset + 50 : null,
+            checkpoints: checkpoints.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(offset, offset + 10),
+            total_checkpoints: checkpoints.length, checkpoint_next_offset: offset + 10 < checkpoints.length ? offset + 10 : null };
+        }
+        return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+      } finally { refs.close(); }
+    },
+  };
+  return tool;
+}
 
 export function subagentInputReferenceText(input: SubagentInput | undefined): string {
   const brief = input?.brief;
@@ -170,7 +268,11 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
     const workspaceId = store.workspaceIdentity(sessionId, `subagent:${source.subagentId}`).id;
     const paths = source.paths.map(normalizeSubagentInputPath);
     let snapshot: AgentStateRef;
-    if (source.snapshotFromTaskId) {
+    if (source.checkpointId) {
+      const checkpoint = await readFileCheckpoint(store, sessionId, source.subagentId, source.checkpointId);
+      if (paths.some(path => !checkpoint.paths.includes(path))) throw new Error("Requested files are outside this checkpoint");
+      snapshot = checkpoint.snapshot;
+    } else if (source.snapshotFromTaskId) {
       const witness = store.getSubagent(sessionId, source.snapshotFromTaskId);
       if (!witness || witness.id === subagentId || witness.status === "running") {
         throw new Error("Snapshot source must be a finished task in this Session");
@@ -203,6 +305,7 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
           } } : {}) } });
     }
     sourceSnapshots.push({ subagentId: source.subagentId, workspaceId, snapshot, paths,
+      ...(source.checkpointId ? { checkpointId: source.checkpointId } : {}),
       ...(source.snapshotFromTaskId ? { snapshotFromTaskId: source.snapshotFromTaskId } : {}) });
   }
   await store.createAgentWorkspace(sessionId, subagentId);

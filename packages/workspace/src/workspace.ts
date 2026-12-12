@@ -2757,6 +2757,8 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
         paths: Type.Array(Type.String({ minLength: 1, maxLength: 2_000 }), { minItems: 1, maxItems: 50 }),
         snapshotFromTaskId: Type.Optional(Type.String({ minLength: 1, maxLength: 128,
           description: "Reuse the exact source files delivered to this finished evaluator/task, even if the source workspace changed. Paths must be a subset of that delivery. This pins inputs; it does not certify approval." })),
+        checkpointId: Type.Optional(Type.String({ minLength: 1, maxLength: 128,
+          description: "Recover a retained checkpoint returned by subagent_files, even if current files were overwritten. Cannot combine with snapshotFromTaskId. Checkpoint preservation does not certify analysis correctness." })),
       }), { maxItems: 8, description: "Files from finished tasks in this Session. Each source is copied from one committed workspace snapshot. Reuse retained scripts/results after an interruption; for reports select the accepted revision's data, code and generated summary together. Parent files require explicit inputPaths when inputSources is non-empty. Copied files are unverified until checked." })),
       max_turns: Type.Optional(Type.Integer({
         default: DEFAULT_SUBAGENT_MAX_TURNS,
@@ -2791,7 +2793,7 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
       description: [
         "Run one focused subagent task and wait for its terminal result. Supply description and prompt. Independent calls may run concurrently; nested delegation is disabled by default.",
         `The child workspace is isolated: deliver parent inputs via inputPaths. For long deliverables, request declare_artifact plus a concise handoff with artifact ID/version, findings and gaps. Read returned artifacts with ${projectArtifactReadTool} or copy them with workspace_transfer; child paths are not parent-local files, and an undeclared path is not an artifact reference. Request full inline output only when the user needs it.`,
-        "Use inputSources to hand retained files from finished tasks to a successor without rebuilding completed work. For revised analyses, deliver the accepted task's matching data, code and generated summary together; do not mix them with an earlier parent summary.",
+        "Use inputSources to hand retained files from finished tasks to a successor without rebuilding completed work. After an interruption, discover subagent_files to inspect saved paths and checkpoints before rebuilding; use checkpointId for a retained version. For revised analyses, deliver the accepted task's matching data, code and generated summary together; do not mix them with an earlier parent summary.",
       ].join(" "),
       execute: async (toolCallId, params, signal) => {
         // A call without its instructions never starts a subagent. It is
@@ -2820,6 +2822,7 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
           ...(subagent.handoff?.workspaceId ? { workspace_id: subagent.handoff.workspaceId } : {}),
           ...(subagent.handoff?.sourceSnapshots?.length ? { input_snapshots: subagent.handoff.sourceSnapshots.map(source => ({
             subagent_id: source.subagentId, snapshot_id: source.snapshot.digest, paths: source.paths,
+            ...(source.checkpointId ? { checkpoint_id: source.checkpointId } : {}),
             ...(source.snapshotFromTaskId ? { snapshot_from_task_id: source.snapshotFromTaskId } : {}),
           })) } : {}),
           artifact_read_hint: `Use ${projectArtifactReadTool} with artifact_id and version. Child workspace paths are not parent-local paths.` };

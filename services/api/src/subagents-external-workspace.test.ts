@@ -22,8 +22,9 @@ import type { TestContext } from "node:test";
 import { ProvenanceRecorder } from "@sciencediscovery/provenance";
 
 import { SessionStore } from "./store.js";
-import { prepareSubagentHandoff } from "./subagents/index.js";
+import { createSubagentFilesTool, prepareSubagentHandoff } from "./subagents/index.js";
 import { normalizePersistedSubagent, normalizeSubagentInputSources } from "./store/subagents.js";
+import { prepareHyperbotTools } from "./agent-run/hyperbot-tools.js";
 
 async function fixture(context: TestContext): Promise<{ store: SessionStore; outside: string }> {
   const dataDir = await mkdtemp(join(tmpdir(), "subagent-external-"));
@@ -156,6 +157,9 @@ test("subagent input sources reject malformed requests and preserve legacy input
   for (const invalid of ["bad", [{}], [{ subagentId: "source", paths: [] }],
     [{ subagentId: "source", paths: ["a"], snapshotFromTaskId: " " }],
     [{ subagentId: "source", paths: ["a"], snapshotFromTaskId: 123 }],
+    [{ subagentId: "source", paths: ["a"], checkpointId: " " }],
+    [{ subagentId: "source", paths: ["a"], checkpointId: 123 }],
+    [{ subagentId: "source", paths: ["a"], checkpointId: "saved", snapshotFromTaskId: "evaluator" }],
     [{ subagentId: "source", paths: ["a"] }, { subagentId: "source", paths: ["b"] }],
     [{ subagentId: "a", paths: Array.from({ length: 50 }, (_, i) => `a${i}`) }, { subagentId: "b", paths: ["b"] }]]) {
     assert.throws(() => normalizeSubagentInputSources(invalid));
@@ -207,4 +211,99 @@ test("snapshot reuse cannot widen a prior delivery or borrow a receipt from anot
   await assert.rejects(prepareSubagentHandoff(store, session.id, "foreign-receipt", {
     ...input, inputSources: [{ subagentId: source.id, snapshotFromTaskId: foreign.id, paths: ["data.csv"] }],
   }), /finished task/);
+});
+
+test("a retained task checkpoint survives overwritten success files and is discoverable without a final child message", async context => {
+  const { store, session, source, sourceRoot } = await retainedSource(context);
+  const settled = store.getSubagent(session.id, source.id);
+  assert.ok(settled);
+  await store.updateSubagent({ ...settled, status: "running" });
+  await writeFile(join(sourceRoot, "run.log"), "execution succeeded\n");
+  const childTool = createSubagentFilesTool(store, session.id, source.id);
+  const saved = await childTool.execute("save", { operation: "checkpoint", paths: ["analysis.py", "data.csv", "summary.md", "run.log"] });
+  const checkpoint = toolJson(saved);
+  assert.equal(checkpoint.verified, false);
+  await writeFile(join(sourceRoot, "analysis.py"), "broken script\n");
+  await writeFile(join(sourceRoot, "run.log"), "later execution failed\n");
+  await store.updateSubagent(settled);
+  const inspect = await createSubagentFilesTool(store, session.id).execute("inspect", { operation: "inspect", subagent_id: source.id });
+  const found = toolJson(inspect);
+  assert.ok(found.files.some((file: { path: string }) => file.path === "analysis.py"));
+  assert.equal(found.checkpoints[0].checkpoint_id, checkpoint.checkpoint_id);
+  assert.equal(found.checkpoints[0].verified, false);
+  const handoff = await prepareSubagentHandoff(store, session.id, "recover-checkpoint", {
+    description: "Recover", prompt: "Verify and publish the saved success package",
+    inputSources: [{ subagentId: source.id, checkpointId: found.checkpoints[0].checkpoint_id, paths: checkpoint.paths }],
+  });
+  const root = store.agentWorkspacePath(session.id, "recover-checkpoint");
+  assert.equal(await readFile(join(root, "analysis.py"), "utf8"), "print('already executed')\n");
+  assert.equal(await readFile(join(root, "run.log"), "utf8"), "execution succeeded\n");
+  assert.equal(handoff.sourceSnapshots?.[0]?.snapshot.digest, checkpoint.snapshot_id);
+  assert.equal(handoff.sourceSnapshots?.[0]?.checkpointId, checkpoint.checkpoint_id);
+  assert.equal(await readFile(join(sourceRoot, "analysis.py"), "utf8"), "broken script\n", "recovery leaves the source unchanged");
+});
+
+test("task file checkpoints enforce owner, file selection and settled execution boundaries", async context => {
+  const { store, project, session, source, sourceRoot } = await retainedSource(context);
+  const leader = createSubagentFilesTool(store, session.id);
+  await assert.rejects(leader.execute("save", { operation: "checkpoint", subagent_id: source.id, paths: ["data.csv"] }), /Only a child/);
+  const settled = store.getSubagent(session.id, source.id);
+  assert.ok(settled);
+  await store.updateSubagent({ ...settled, status: "running" });
+  const tool = createSubagentFilesTool(store, session.id, source.id);
+  await assert.rejects(tool.execute("sibling", { operation: "checkpoint", subagent_id: "sibling", paths: ["data.csv"] }), /outside.*scope/);
+  await assert.rejects(tool.execute("reserved", { operation: "checkpoint", paths: ["handoff.json"] }), /absent or reserved/);
+  await assert.rejects(tool.execute("missing", { operation: "checkpoint", paths: ["absent.csv"] }), /absent or reserved/);
+  await assert.rejects(leader.execute("active", { operation: "inspect", subagent_id: source.id }), /after.*finishes/);
+  const saved = await tool.execute("save", { operation: "checkpoint", paths: ["data.csv"] });
+  const checkpoint = toolJson(saved);
+  await store.updateSubagent(settled);
+  const input = { description: "Recover", prompt: "Recover", inputSources: [{ subagentId: source.id, checkpointId: checkpoint.checkpoint_id, paths: ["analysis.py"] }] };
+  await assert.rejects(prepareSubagentHandoff(store, session.id, "wider-checkpoint", input), /outside this checkpoint/);
+  await assert.rejects(prepareSubagentHandoff(store, session.id, "missing-checkpoint", {
+    ...input, inputSources: [{ subagentId: source.id, checkpointId: "absent", paths: ["data.csv"] }],
+  }), /checkpoint not found/);
+  const other = await store.createSession(project.id, "Other", {}, {}, { allowUnconfiguredModel: true });
+  await assert.rejects(createSubagentFilesTool(store, other.id).execute("foreign", { operation: "inspect", subagent_id: source.id }), /not found/);
+  const mocked = context.mock.method(store.shellExecutions, "list", () => [{ id: "pending", sessionId: session.id,
+    agentId: `subagent:${source.id}`, runnerId: "local", workspaceId: settled.handoff?.workspaceId ?? "unknown", turnId: "run",
+    state: "unknown", queuedAt: new Date().toISOString(), accepted: true, provenance: "unconfirmed" }]);
+  await assert.rejects(leader.execute("pending", { operation: "inspect", subagent_id: source.id }), /running or unconfirmed/);
+  await store.updateSubagent({ ...settled, status: "running" });
+  await assert.rejects(tool.execute("pending-save", { operation: "checkpoint", paths: ["data.csv"] }), /running or unconfirmed/);
+  mocked.mock.restore();
+  // Files are paged without requiring the failed child to have reported paths.
+  await store.updateSubagent(settled);
+  await Promise.all(Array.from({ length: 55 }, (_, index) => writeFile(join(sourceRoot, `result-${index}.txt`), "result")));
+  const first = toolJson(await leader.execute("page", { operation: "inspect", subagent_id: source.id }));
+  assert.equal(first.files.length, 50);
+  assert.equal(first.next_offset, 50);
+  const second = toolJson(await leader.execute("page", { operation: "inspect", subagent_id: source.id, offset: first.next_offset }));
+  assert.equal(new Set([...first.files, ...second.files].map((file: { path: string }) => file.path)).size, first.total_files);
+});
+
+function toolJson(result: { content: Array<{ type: string; text?: string }> }) {
+  const text = result.content.find(item => item.type === "text")?.text;
+  assert.ok(typeof text === "string");
+  return JSON.parse(text);
+}
+
+test("Hyperbot's host catalog discovers and executes the scoped task file recovery tool", async context => {
+  const { store, session, source } = await retainedSource(context);
+  const unused = async () => { throw new Error("execution unused"); };
+  const tools = await prepareHyperbotTools({
+    config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir: store.dataDir },
+    enabledConnectorIds: [], sessionId: session.id, workspaceRoot: store.workspacePath(session.id),
+    executeShell: unused, executePython: unused, extraTools: [createSubagentFilesTool(store, session.id)],
+  }, new AbortController().signal, () => {}, undefined, undefined, name => name === "subagent_files");
+  try {
+    assert.equal(tools.catalog.find(tool => tool.name === "subagent_files")?.discover, true);
+    const result = await tools.execute({ callId: "inspect", modelToolCallId: "inspect", name: "subagent_files",
+      parameters: { operation: "inspect", subagent_id: source.id } });
+    assert.equal(result.ok, true);
+    assert.match(result.content, /analysis\.py/);
+    const denied = await tools.execute({ callId: "save", modelToolCallId: "save", name: "subagent_files",
+      parameters: { operation: "checkpoint", subagent_id: source.id, paths: ["data.csv"] } });
+    assert.equal(denied.ok, false, "the leader's bridge cannot create a child's checkpoint");
+  } finally { await tools.dispose(); }
 });

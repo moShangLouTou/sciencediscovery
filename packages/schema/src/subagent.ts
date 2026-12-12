@@ -46,6 +46,8 @@ export interface SubagentInput {
     paths: string[];
     /** Reuse only files that this finished task received from the named source. */
     snapshotFromTaskId?: string;
+    /** A retained file checkpoint created by the source task before later edits. */
+    checkpointId?: string;
   }>;
   maxTurns?: number;
   prompt: string;
@@ -63,6 +65,7 @@ export interface SubagentHandoff {
     snapshot: { pool: "agent-state"; digest: `sha256:${string}`; size: number; mediaType: string };
     paths: string[];
     snapshotFromTaskId?: string;
+    checkpointId?: string;
   }>;
   /** Stable independent Workspace identity; absent on legacy parent-directory handoffs. */
   workspaceId?: string;
