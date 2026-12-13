@@ -71,6 +71,20 @@ test("expanded staging preserves bundle limits and does not grow the legacy mand
   assert.throws(() => planNativeSkill("probe", giant, { documentBytes: 1_000_000, resourceBytes: 4096 }), /Invalid/);
 });
 
+test("long Markdown references use negotiated pages without losing their original path or text", () => {
+  const text = "条件🧪\n".repeat(2000);
+  const files = new Map([
+    ["SKILL.md", Buffer.from("---\nname: probe\ndescription: Probe\n---\nUse references/workflow.md\n")],
+    ["references/workflow.md", Buffer.from(text)],
+  ]);
+  const old = planNativeSkill("probe", files);
+  const current = planNativeSkill("probe", files, nativeSkillReadLimits(capability));
+  assert.ok(current.attached.length < old.attached.length);
+  assert.equal(current.attached[0].path, "references/workflow.md");
+  assert.equal(current.staged.map(chunk => chunk.content.replace(/\n…continued in [^\n]+\n$/, "")).join(""), text);
+  assert.ok(current.staged.every(chunk => Buffer.byteLength(chunk.content) <= 16_384));
+});
+
 test("stageNativeSkills fits in Hyperbot limits and splits oversized bodies", async () => {
   const cacheDir = await mkdtemp(join(tmpdir(), "sd-stage-skills-"));
   try {

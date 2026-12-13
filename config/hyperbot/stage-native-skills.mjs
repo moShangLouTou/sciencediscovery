@@ -108,8 +108,8 @@ function splitUtf8(text, maxBytes, maxParts, firstBytes = maxBytes) {
  * keeps the package path so a link to it still resolves; each chunk points at
  * its successor. Returns undefined when the text cannot fit the slot budget.
  */
-function chunkMarkdown(path, text) {
-  const { parts, truncated } = splitUtf8(text, NATIVE_SKILL_RESOURCE_MAX_BYTES - CONTINUATION_BYTES, NATIVE_SKILL_RESOURCE_LIMIT);
+function chunkMarkdown(path, text, resourceBytes = NATIVE_SKILL_RESOURCE_MAX_BYTES) {
+  const { parts, truncated } = splitUtf8(text, resourceBytes - CONTINUATION_BYTES, NATIVE_SKILL_RESOURCE_LIMIT);
   if (truncated) return undefined;
   const extension = posix.extname(path);
   const stem = posix.basename(path, extension);
@@ -219,7 +219,7 @@ export function planNativeSkill(name, files, readLimits) {
       continue;
     }
     // Only Markdown is split: a partial script must never pass for a runnable one.
-    const chunks = posix.extname(path).toLowerCase() === ".md" ? chunkMarkdown(path, content) : undefined;
+    const chunks = posix.extname(path).toLowerCase() === ".md" ? chunkMarkdown(path, content, resourceBytes) : undefined;
     if (!chunks) { omitted.push({ path, reason: "oversized" }); continue; }
     if (chunks.length > free || chunks.reduce((size, chunk) => size + Buffer.byteLength(chunk.content), 0) > remainingBytes()) { omitted.push({ path, reason: "budget" }); continue; }
     if (chunks.some(chunk => taken.has(chunk.path.toLowerCase()))) { omitted.push({ path, reason: "conflict" }); continue; }
