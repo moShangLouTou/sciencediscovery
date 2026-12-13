@@ -16,6 +16,14 @@ from [Hyperbot PR #111](https://github.com/ThinkFlowLab/hyperbot/pull/111).
 The server revision also fixes webpage evidence receipts and supports 12 attached
 Skill resources. Repacking the client archives at this revision produces the
 same bytes.
+The SD extension checks the optional `@hyperbot/skills.skillReadCapabilities`
+export before enabling larger native Skill files. Servers without that export
+(including this pinned revision) keep the legacy split documents. A capable
+server receives explicit per-document read limits, capped by SD at 32 KiB for
+the main file, 16 KiB per resource and 64 KiB for the complete native bundle.
+Oversized main files retain legacy body splitting. This changes file admission,
+not the run's inline/page limits or context-window budget, and continues to use
+native `read_skill` for authorization, revision checks and load observations.
 Pinning these client archives keeps the SDK and the server on the same host
 execution and attachment contracts.
 

@@ -12,6 +12,19 @@ export const NATIVE_SKILL_MAX_BYTES = 7168;
 /** Per-resource budget used by @hyperbot/skills. */
 export const NATIVE_SKILL_RESOURCE_MAX_BYTES = 4096;
 export const NATIVE_SKILL_RESOURCE_LIMIT = 12;
+const MAX_NATIVE_DOCUMENT_BYTES = 32_768;
+const MAX_NATIVE_RESOURCE_BYTES = 16_384;
+const MAX_NATIVE_BUNDLE_BYTES = 65_536;
+
+/** Older servers export no capability, so their staging limits stay unchanged. */
+export function nativeSkillReadLimits(capability) {
+  if (!capability || capability.version !== 1
+    || !Number.isSafeInteger(capability.maxDocumentBytes) || capability.maxDocumentBytes < NATIVE_SKILL_MAX_BYTES
+    || !Number.isSafeInteger(capability.maxResourceBytes) || capability.maxResourceBytes < NATIVE_SKILL_RESOURCE_MAX_BYTES
+    || !Number.isSafeInteger(capability.maxBundleBytes) || capability.maxBundleBytes < MAX_NATIVE_BUNDLE_BYTES) return undefined;
+  return { documentBytes: Math.min(capability.maxDocumentBytes, MAX_NATIVE_DOCUMENT_BYTES),
+    resourceBytes: Math.min(capability.maxResourceBytes, MAX_NATIVE_RESOURCE_BYTES) };
+}
 /** @hyperbot/skills drops a whole Skill whose resource path is longer than this. */
 export const NATIVE_SKILL_RESOURCE_PATH_MAX = 88;
 /** The only paths @hyperbot/skills accepts as an attached resource. */
@@ -128,19 +141,28 @@ function resourceOrder(paths) {
  * reported in `omitted` instead. `staged` lists the files to write under the
  * cache; a resource with no staged file is served from the package itself.
  */
-export function planNativeSkill(name, files) {
+export function planNativeSkill(name, files, readLimits) {
+  const documentBytes = readLimits?.documentBytes ?? NATIVE_SKILL_MAX_BYTES;
+  const resourceBytes = readLimits?.resourceBytes ?? NATIVE_SKILL_RESOURCE_MAX_BYTES;
+  if (!Number.isSafeInteger(documentBytes) || documentBytes < NATIVE_SKILL_MAX_BYTES || documentBytes > MAX_NATIVE_DOCUMENT_BYTES
+    || !Number.isSafeInteger(resourceBytes) || resourceBytes < NATIVE_SKILL_RESOURCE_MAX_BYTES || resourceBytes > MAX_NATIVE_RESOURCE_BYTES) throw new Error("Invalid native Skill read limits");
   const main = files.get("SKILL.md");
   if (!main) throw new Error(`${name}: missing SKILL.md`);
   if (main.byteLength < 1) throw new Error(`${name}: SKILL.md is empty`);
   const text = decodeText(main);
-  const split = main.byteLength > NATIVE_SKILL_MAX_BYTES;
+  const split = main.byteLength > documentBytes;
   const staged = [];
   const attached = [];
   const omitted = [];
   const taken = new Set();
+  let attachedBytes = 0;
+  // Bigger source files keep the legacy body split instead of silently
+  // increasing how much mandatory instruction text can fit in one Skill.
+  const remainingBytes = () => MAX_NATIVE_BUNDLE_BYTES - (split ? NATIVE_SKILL_MAX_BYTES : main.byteLength) - attachedBytes;
   const declare = (path, source, bytes) => {
     taken.add(path.toLowerCase());
     attached.push({ path, source, bytes });
+    attachedBytes += bytes;
   };
   let header = null;
   let firstBody = "";
@@ -190,16 +212,16 @@ export function planNativeSkill(name, files) {
       omitted.push({ path, reason: "empty" });
       continue;
     }
-    if (bytes.byteLength <= NATIVE_SKILL_RESOURCE_MAX_BYTES) {
+    if (bytes.byteLength <= resourceBytes) {
       if (taken.has(path.toLowerCase())) { omitted.push({ path, reason: "conflict" }); continue; }
-      if (free < 1) { omitted.push({ path, reason: "budget" }); continue; }
+      if (free < 1 || bytes.byteLength > remainingBytes()) { omitted.push({ path, reason: "budget" }); continue; }
       declare(path, path, bytes.byteLength);
       continue;
     }
     // Only Markdown is split: a partial script must never pass for a runnable one.
     const chunks = posix.extname(path).toLowerCase() === ".md" ? chunkMarkdown(path, content) : undefined;
     if (!chunks) { omitted.push({ path, reason: "oversized" }); continue; }
-    if (chunks.length > free) { omitted.push({ path, reason: "budget" }); continue; }
+    if (chunks.length > free || chunks.reduce((size, chunk) => size + Buffer.byteLength(chunk.content), 0) > remainingBytes()) { omitted.push({ path, reason: "budget" }); continue; }
     if (chunks.some(chunk => taken.has(chunk.path.toLowerCase()))) { omitted.push({ path, reason: "conflict" }); continue; }
     for (const chunk of chunks) {
       staged.push({ ...chunk, source: path });
@@ -248,7 +270,7 @@ async function readPackageResources(skillDir, directory, files) {
  * resources under references/, assets/ and scripts/ are attached under their
  * package paths for as many slots as the catalog leaves.
  */
-export async function stageNativeSkills({ skillsRoot, cacheDir, grants, omit = NATIVE_SKILL_OMIT, limit = NATIVE_SKILL_LIMIT }) {
+export async function stageNativeSkills({ skillsRoot, cacheDir, grants, omit = NATIVE_SKILL_OMIT, limit = NATIVE_SKILL_LIMIT, readLimits }) {
   if (!grants?.length) throw new Error("Native Skills require at least one Bot/user grant");
   // Hyperbot's skill catalog rejects any file URL whose path is not already
   // realpath'd ("Indirect skill path"). On macOS /tmp and /var are symlinks, so
@@ -268,7 +290,7 @@ export async function stageNativeSkills({ skillsRoot, cacheDir, grants, omit = N
     const skillDir = join(resolvedSkillsRoot, name);
     const files = new Map([["SKILL.md", await readFile(join(skillDir, "SKILL.md"))]]);
     for (const root of RESOURCE_ROOTS) await readPackageResources(skillDir, root, files);
-    const plan = planNativeSkill(name, files);
+    const plan = planNativeSkill(name, files, readLimits);
     for (const { path, content } of plan.staged) {
       const file = join(resolvedCacheDir, name, path);
       await mkdir(dirname(file), { recursive: true, mode: 0o700 });
@@ -279,6 +301,7 @@ export async function stageNativeSkills({ skillsRoot, cacheDir, grants, omit = N
       name,
       file: pathToFileURL(plan.split ? staged.get("SKILL.md") : join(skillDir, "SKILL.md")),
       grants: grants.map((grant) => ({ ...grant })),
+      ...(readLimits ? { readLimits: { ...readLimits } } : {}),
       resources: plan.attached.map(({ path, source }) => ({
         path,
         file: pathToFileURL(staged.get(path) ?? join(skillDir, source)),

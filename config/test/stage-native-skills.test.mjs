@@ -12,11 +12,64 @@ import { createTest } from "../../test/support/tagged/compat.mjs";
 import {
   NATIVE_SKILL_LIMIT, NATIVE_SKILL_MAX_BYTES, NATIVE_SKILL_OMIT, NATIVE_SKILL_RESOURCE_LIMIT,
   NATIVE_SKILL_RESOURCE_MAX_BYTES, NATIVE_SKILL_RESOURCE_PATH, NATIVE_SKILL_RESOURCE_PATH_MAX,
-  planNativeSkill, stageNativeSkills,
+  nativeSkillReadLimits, planNativeSkill, stageNativeSkills,
 } from "../hyperbot/stage-native-skills.mjs";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "os:macos", "arch:amd64", "arch:arm64"] });
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+const capability = { version: 1, maxDocumentBytes: 32_768, maxResourceBytes: 16_384, maxBundleBytes: 65_536 };
+
+test("native read capacity is enabled only for a compatible server capability", () => {
+  for (const missing of [undefined, null, {}, { ...capability, version: 2 }, { ...capability, maxBundleBytes: 1 },
+    { ...capability, maxDocumentBytes: NaN }, { ...capability, maxResourceBytes: 1 }]) {
+    assert.equal(nativeSkillReadLimits(missing), undefined);
+  }
+  assert.deepEqual(nativeSkillReadLimits(capability), { documentBytes: 32_768, resourceBytes: 16_384 });
+  assert.deepEqual(nativeSkillReadLimits({ ...capability, maxDocumentBytes: 1_000_000 }),
+    { documentBytes: 32_768, resourceBytes: 16_384 }, "a server cannot make SD stage unlimited documents");
+});
+
+test("capable servers receive full research Skills while old servers keep their split documents", async t => {
+  const cacheDir = await mkdtemp(join(tmpdir(), "sd-skill-capacity-"));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+  const readLimits = nativeSkillReadLimits(capability);
+  const documents = await stageNativeSkills({ skillsRoot: join(root, "skills"), cacheDir,
+    grants: [{ botId: "bot", userId: "user" }], readLimits });
+  for (const name of ["evidence-extractor", "literature-searcher", "code-engineer", "result-evaluator", "report-writer"]) {
+    const document = documents.find(document => document.name === name);
+    assert.ok(document);
+    const original = await readFile(join(root, "skills", name, "SKILL.md"));
+    assert.equal(planNativeSkill(name, new Map([["SKILL.md", original]])).split, true);
+    assert.equal(planNativeSkill(name, new Map([["SKILL.md", original]]), readLimits).split, false);
+    assert.deepEqual(await readFile(document.file), original, "the native loader gets the complete original file");
+    assert.deepEqual(document.readLimits, readLimits);
+    assert.equal(document.resources.some(resource => /^references\/part-/.test(resource.path)), false);
+  }
+  for (const document of documents) {
+    let bytes = (await readFile(document.file)).byteLength;
+    assert.ok(bytes <= readLimits.documentBytes);
+    for (const resource of document.resources) {
+      const body = await readFile(resource.file);
+      assert.ok(body.byteLength <= readLimits.resourceBytes);
+      bytes += body.byteLength;
+    }
+    assert.ok(bytes <= capability.maxBundleBytes, document.name);
+  }
+});
+
+test("expanded staging preserves bundle limits and does not grow the legacy mandatory-body capacity", () => {
+  const readLimits = nativeSkillReadLimits(capability);
+  const main = Buffer.from(`---\nname: probe\ndescription: Probe\n---\n${"x".repeat(30_000)}`);
+  const plan = planNativeSkill("probe", new Map([["SKILL.md", main],
+    ...["a", "b", "c"].map(name => [`references/${name}.md`, Buffer.from("r".repeat(16_000))])]), readLimits);
+  assert.equal(plan.split, false);
+  assert.equal(plan.attached.length, 2);
+  assert.deepEqual(plan.omitted, [{ path: "references/c.md", reason: "budget" }]);
+  const giant = new Map([["SKILL.md", Buffer.from(`---\nname: probe\ndescription: Probe\n---\n${"x".repeat(40_000)}`)]]);
+  assert.deepEqual(planNativeSkill("probe", giant, readLimits), planNativeSkill("probe", giant));
+  assert.throws(() => planNativeSkill("probe", giant, { documentBytes: 1_000_000, resourceBytes: 4096 }), /Invalid/);
+});
 
 test("stageNativeSkills fits in Hyperbot limits and splits oversized bodies", async () => {
   const cacheDir = await mkdtemp(join(tmpdir(), "sd-stage-skills-"));

@@ -9,6 +9,8 @@ export const NATIVE_SKILL_RESOURCE_PATH_MAX: number;
 export const NATIVE_SKILL_RESOURCE_PATH: RegExp;
 export const NATIVE_SKILL_OMIT: readonly string[];
 export const NATIVE_SKILL_IGNORED_DIRECTORIES: ReadonlySet<string>;
+export interface NativeSkillReadLimits { documentBytes: number; resourceBytes: number }
+export function nativeSkillReadLimits(capability: unknown): NativeSkillReadLimits | undefined;
 
 export interface NativeSkillPlan {
   split: boolean;
@@ -20,7 +22,7 @@ export interface NativeSkillPlan {
 }
 
 /** `files` maps package-relative POSIX paths to their bytes, or to null for a file too large to read. */
-export function planNativeSkill(name: string, files: ReadonlyMap<string, Uint8Array | null>): NativeSkillPlan;
+export function planNativeSkill(name: string, files: ReadonlyMap<string, Uint8Array | null>, readLimits?: NativeSkillReadLimits): NativeSkillPlan;
 
 export interface NativeSkillGrant {
   botId: string;
@@ -29,6 +31,7 @@ export interface NativeSkillGrant {
 }
 
 export interface StagedSkillDocument {
+  readLimits?: NativeSkillReadLimits;
   name: string;
   file: URL;
   grants: NativeSkillGrant[];
@@ -41,4 +44,5 @@ export function stageNativeSkills(options: {
   grants: readonly NativeSkillGrant[];
   omit?: readonly string[];
   limit?: number;
+  readLimits?: NativeSkillReadLimits;
 }): Promise<StagedSkillDocument[]>;

@@ -9,7 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { singlePageReader } from "./single-page-reader.mjs";
 import { noteRelayFailure, searchFeedback } from "./search-feedback.mjs";
-import { stageNativeSkills } from "./stage-native-skills.mjs";
+import { nativeSkillReadLimits, stageNativeSkills } from "./stage-native-skills.mjs";
 
 function setting(name) {
   const value = process.env[name]?.trim();
@@ -42,7 +42,7 @@ const { trustedHostExecutionPlugin } = await import(pathToFileURL(requireHyperbo
 const { toolServices } = await import(pathToFileURL(requireHyperbot.resolve("@hyperbot/core")).href);
 const { deepSeekSearchPlugin, webSearchToolPlugin } = await import(pathToFileURL(requireHyperbot.resolve("@hyperbot/web-search")).href);
 const skillsEntry = await resolveHyperbotPackage(requireHyperbot, hyperbotHome, "@hyperbot/skills");
-const { nativeSkillsPlugin } = await import(pathToFileURL(skillsEntry).href);
+const { nativeSkillsPlugin, skillReadCapabilities } = await import(pathToFileURL(skillsEntry).href);
 const { appId, userId, botId } = JSON.parse(await readFile(setting("SCIENCE_HYPERBOT_BINDING_FILE"), "utf8"));
 if (!appId || !userId || !botId) throw new Error("Invalid ScienceDiscovery Hyperbot binding");
 
@@ -95,6 +95,7 @@ const nativeSkills = nativeSkillsPlugin(await stageNativeSkills({
   skillsRoot,
   cacheDir,
   grants: [{ botId, userId, applicationId: appId }],
+  readLimits: nativeSkillReadLimits(skillReadCapabilities),
 }));
 
 export default {
