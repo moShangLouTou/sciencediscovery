@@ -43,7 +43,7 @@ const contract: WorkflowContract = selected;
 type Scripted = (input: SubagentInput) => Record<string, unknown>;
 
 /** A real store supplies the workflow projection; the scripted runner stands in for the model. */
-async function harness(context: { after(fn: () => Promise<void>): void }, active: WorkflowContract | null = contract) {
+async function harness(context: { after(fn: () => Promise<void>): void }, active: WorkflowContract | null = contract, request = "Group the BRCA1 evidence") {
   const root = await mkdtemp(join(tmpdir(), "sd-workflow-controller-"));
   const store = new SessionStore(root);
   context.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
@@ -68,6 +68,7 @@ async function harness(context: { after(fn: () => Promise<void>): void }, active
     contract: () => active ?? undefined,
     tasks: (): WorkflowTask[] => store.listSubagentStates(session.id, new Set(["run"])),
     getTask: (id: string) => store.getSubagent(session.id, id),
+    request,
     run: async (input: SubagentInput, resume) => {
       inputs.push(input);
       resumes.push(resume ?? null);
@@ -364,4 +365,35 @@ test("without an active workflow every call is the lead's own", async context =>
   assert.deepEqual(h.controller.normalize(call), { kind: "run", input: call, initiatedBy: "model" });
   assert.equal(await h.controller.tick(), undefined);
   assert.equal(h.controller.state(), undefined);
+});
+
+test("a delegation that adds a count of evidence the user never asked for is refused; the user's own count is passed on", async context => {
+  const asked = "综述 2020—2025 年 BRCA1 致病性胚系变异与女性乳腺癌风险的证据";
+  const h = await harness(context, contract, asked);
+  const call = { specialistId: extractor, description: "Extract", prompt: "Extract effect sizes from at least 12 studies" };
+  const refused = h.controller.normalize(call);
+  assert.ok(refused.kind === "refuse");
+  assert.match(refused.reason, /^The task's prompt says "[^"]*at least 12 studies"\. That is a minimum or target number of studies which the user's request does not state\./);
+  assert.match(refused.reason, /Remove the count, or state it exactly as the user's request does/);
+  // A stage that is not due is refused for that reason, not for what its text says.
+  assert.deepEqual(h.controller.normalize({ ...call, specialistId: writer }), { kind: "reject" });
+  const stated = await harness(context, contract, `${asked}，至少 12 项研究`);
+  const passed = stated.controller.normalize(call);
+  assert.ok(passed.kind === "run" && passed.initiatedBy === "model");
+  assert.equal(passed.input.prompt, call.prompt, "the lead's text is never rewritten");
+});
+
+test("a call for a stage the host runs is never refused: the lead's text is not what runs", async context => {
+  const retrieval = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: { ...declaration,
+    required_specialist_ids: [searcher, ...declaration.required_specialist_ids], after: { ...declaration.after, [extractor]: [searcher] } } } }]);
+  assert.ok(retrieval);
+  const h = await harness(context, retrieval);
+  await h.put({ id: "search", specialistId: searcher,
+    input: { description: "Retrieve evidence", prompt: "Find sources", specialistId: searcher },
+    delivery: { status: "missing", files: [], artifacts: [], missing: [], assessedAt: "2026-12-14T00:00:00.000Z" } });
+  const call = h.controller.normalize({ specialistId: searcher, description: "Search again", prompt: "Find at least 50 papers" });
+  assert.ok(call.kind === "run");
+  assert.equal(call.initiatedBy, "host");
+  assert.deepEqual(call.resume, { taskId: "search", maxTurns: 20 });
+  assert.match(call.input.prompt, /Write the missing package files now/);
 });

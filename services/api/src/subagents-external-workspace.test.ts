@@ -681,7 +681,7 @@ test("host-run stages pass the ordinary guards and pin the same evidence as a le
   }
   const hostInputs: SubagentInput[] = [];
   const controller = createWorkflowController({ contract: () => contract, tasks: () => store.listSubagentStates(session.id, scope), getTask: get,
-    run: async (input, resume) => { assert.equal(resume, undefined); hostInputs.push(input); return start(input, true); } });
+    request: "Group the parent evidence", run: async (input, resume) => { assert.equal(resume, undefined); hostInputs.push(input); return start(input, true); } });
   const childRoot = (task: Subagent) => store.agentWorkspacePath(session.id, task.id);
   const read = (task: Subagent, path: string) => readFile(join(childRoot(task), path), "utf8");
   const next = async (): Promise<Subagent> => {

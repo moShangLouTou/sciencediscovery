@@ -229,6 +229,7 @@ import { createAnalysisDispatcher, createDispatchFailureGuard } from "../agent-r
 import { selectedWorkflowContract, workflowRunIds } from "../agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "../agent-run/workflow-state.js";
 import { createWorkflowController, workflowAdvanceFeedback, workflowRefusalGuidance } from "../agent-run/workflow-controller.js";
+import { originalRequestContext } from "../agent-run/delegation-scope.js";
 import { finalizeStructuredResult } from "../agent-run/structured-finalization.js";
 import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs } from "../agent-run/analysis-preflight.js";
 import { availableWorkflowProfiles, createWorkflowActivation, type WorkflowProfiles } from "../agent-run/workflow-profiles.js";
@@ -1393,6 +1394,8 @@ async function executeAgentRun(
       ].join("\n")),
     ].join("\n")
     : undefined;
+  /** What the user asked, without the notices and feedback addressed to the lead alone. */
+  const userRequest = messagePromptContent(userMessage);
   const promptUserMessage = {
     ...userMessage,
     content: [
@@ -2047,6 +2050,8 @@ async function executeAgentRun(
       const dispatch = context?.initiatedBy === "host" || continuation ? undefined : workflowController.normalize(input);
       const hostStep = context?.initiatedBy === "host" || dispatch?.kind === "run" && dispatch.initiatedBy === "host";
       if (dispatch?.kind === "run") input = dispatch.input;
+      // A delegation that adds a count of evidence the user never asked for is refused before any guard or record.
+      if (dispatch?.kind === "refuse") throw new Error(dispatch.reason);
       // A delivery resume continues a finished task on its saved context instead of starting a new one.
       const resumeId = context?.resume?.taskId ?? (dispatch?.kind === "run" ? dispatch.resume?.taskId : undefined);
       const resumeTurns = context?.resume?.maxTurns ?? (dispatch?.kind === "run" ? dispatch.resume?.maxTurns : undefined);
@@ -2653,7 +2658,8 @@ async function executeAgentRun(
         };
         const subagentExecutionPrompt = [formatSubagentExecutionPrompt(subagent.input, handoff),
           researchRoleContext(specialist?.id, specialist?.allowedTools, workflowContract),
-          analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope)].filter(Boolean).join("\n\n");
+          analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope),
+          originalRequestContext(specialist?.id, workflowContract, userRequest)].filter(Boolean).join("\n\n");
         const history = resumed?.contextRef
           ? closedModelContext((await versions.readRecord<{ history: AgentHistoryMessage[] }>(resumed.contextRef, "SubagentContext")).value.history) : [];
         const subagentRunOptions: Parameters<typeof runSubagentTask>[0] = {
@@ -3030,6 +3036,7 @@ async function executeAgentRun(
     contract: () => workflowContract,
     tasks: () => workflowContract ? store.listSubagentStates(sessionId, workflowScope) : [],
     getTask: id => store.getSubagent(sessionId, id),
+    request: userRequest,
     run: (input, resume) => agentOptions.runSubagent!(input, requestExecution.abortSignal, { initiatedBy: "host",
       ...(resume ? { resume: { taskId: resume.resumeTaskId, maxTurns: resume.maxTurns } } : {}) }),
   });

@@ -208,3 +208,20 @@ Every task result of an active workflow carries a `workflow` object: the stage, 
 An incomplete delivery is resumed once: the host continues the same task on its saved context for up to 20 model turns and asks only for the missing files. A second incomplete delivery is reported as a blocker instead of being resumed again. INSUFFICIENT describes the evidence, not the work: it never stands for a file that was asked for and not written, and it is reported for a role only while it is that role's latest delivery.
 
 A refused `task` call reaches the lead together with the stages that may still be dispatched, or with the instruction to stop and report the blockers.
+
+## 15. Delegation scope and delivery within the turn budget
+
+In an active workflow every expert receives the user's original request as host-owned context, separate from the lead's task text (`delegation-scope.ts`). The request is the source of the scientific objective and of the user's constraints; the task is the lead's delegation of part of it. A quantity, scope or method that neither the request nor the expert's own role requires is not an acceptance condition.
+
+A lead dispatch is refused when its `prompt` or `brief` states a minimum or a target count of evidence that the user's request does not state, for example "at least 12 papers", "no fewer than 10 studies", "target 18–30 papers" or "至少 12 篇文献". The same count in the user's request is the lead's to pass on. Descriptive counts, upper bounds, year ranges and counts of other things, such as columns, page sizes or concurrent tasks, are not affected. The refusal names the sentence and how to correct it; the lead's text is never rewritten. A stage the host runs itself is not judged this way, because the lead's text is not what runs.
+
+A search, an extraction or an implementation spends its turn budget on delivery in steps (`research-progress.ts`). Each hint is sent once, when the share of the execution's model turns that has been used reaches:
+
+| Share used | Hint |
+| --- | --- |
+| 50% | Check what is already saved in the workspace, and write results to the requested output files as they are verified |
+| 70% | Write the requested output files from the results at hand, and extend them only for a gap that can be named |
+| 85% | Start no new search or analysis, and check that every requested output file exists |
+| 95% | Finish with the final result: what was delivered, what is missing and which questions stay open |
+
+The hints restrict no tool and do not change the turn limit, and none is sent after the expert has published. A delivery resume gets the same steps on its own budget of 20 turns. These shares are starting values, to be calibrated on real runs.

@@ -3,6 +3,7 @@
 
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
 import { redeliveryPrompt } from "./delivery-contract.js";
+import { unstatedQuantity } from "./delegation-scope.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 import { workflowRole } from "./workflow-contract.js";
 import {
@@ -21,12 +22,18 @@ export interface WorkflowControllerOptions {
   getTask(id: string): Subagent | undefined;
   /** Runs one child through the ordinary dispatch path with a host-authored objective and host-bound inputs. */
   run(input: SubagentInput, resume?: { resumeTaskId: string; maxTurns: number }): Promise<Subagent>;
+  /** The request the lead is answering. A delegation may state a count of evidence only when this request does. */
+  request: string;
   stepLimit?: number;
 }
 
-/** How the lead's own `task` call proceeds: unchanged, with host-owned bindings, or through the ordinary guards. */
+/**
+ * How the lead's own `task` call proceeds: unchanged, with host-owned bindings, through the ordinary
+ * guards, or not at all because the delegation adds something the user never asked for.
+ */
 export type WorkflowDispatch =
   | { kind: "run"; input: SubagentInput; initiatedBy: "model" | "host"; resume?: { taskId: string; maxTurns: number } }
+  | { kind: "refuse"; reason: string }
   | { kind: "reject" };
 
 export interface WorkflowAdvance {
@@ -206,6 +213,12 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     }
   }
 
+  /** A stage that is the lead's to author. Its objective may not contain a count of evidence the user never asked for. */
+  function lead(stage: WorkflowAction, input: SubagentInput, contract: WorkflowContract): WorkflowDispatch {
+    const reason = unstatedQuantity(input, options.request);
+    return reason ? { kind: "refuse", reason } : { kind: "run", input: assisted(stage, input, contract), initiatedBy: "model" };
+  }
+
   /** Called before any guard sees the lead's call. */
   function normalize(input: SubagentInput): WorkflowDispatch {
     const contract = options.contract();
@@ -221,13 +234,13 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     if (due) return { kind: "run", input: build(due), initiatedBy: "host" };
     if (config && role === config.engineerId) {
       const implement = current.nextActions.find(action => action.kind === "implement" && !action.automatic);
-      if (implement && (input.analysisPhase === "implement" || input.planReviewTaskId)) return { kind: "run", input: assisted(implement, input, contract), initiatedBy: "model" };
+      if (implement && (input.analysisPhase === "implement" || input.planReviewTaskId)) return lead(implement, input, contract);
       const planning = current.nextActions.find(action => action.kind === "plan");
-      if (planning && input.analysisPhase !== "implement") return { kind: "run", input: assisted(planning, input, contract), initiatedBy: "model" };
+      if (planning && input.analysisPhase !== "implement") return lead(planning, input, contract);
       return { kind: "reject" };
     }
     const target = current.nextActions.find(action => (action.kind === "dispatch" || action.kind === "write_report") && action.role === role);
-    return target ? { kind: "run", input: assisted(target, input, contract), initiatedBy: "model" } : { kind: "reject" };
+    return target ? lead(target, input, contract) : { kind: "reject" };
   }
 
   async function advance(): Promise<WorkflowAdvance | undefined> {
