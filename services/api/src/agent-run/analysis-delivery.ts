@@ -9,7 +9,7 @@ import { normalizeSubagentInputSources } from "../store/subagents.js";
 import { deliveryManifestRole } from "./delivery-contract.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 
-const roles = ["code", "data", "results", "summary"];
+const roles = ["code", "data", "results", "summary", "validation"];
 const manifest: JsonSchema = { type: "object", additionalProperties: false, required: roles,
   properties: {
     ...Object.fromEntries([...roles, "supporting"].map(key => [key, {
@@ -50,20 +50,26 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Keep the exact file names. A mixed summary may also carry coordinator-requested narrative. */
-export function checkManifest(result: unknown, files: ReadonlySet<string>) {
-  if (!record(result) || !Array.isArray(result.summary)) throw new Error("Missing analysis summary file list");
-  const notes = Array.isArray(result.notes) ? [...result.notes] : [];
-  const summary = result.summary.filter(item => {
+/** Keep the exact file names. A mixed list may also carry narrative, which becomes a note instead of a missing file. */
+function listedPaths(result: Record<string, unknown>, key: string, files: ReadonlySet<string>, notes: string[]): string[] {
+  return (Array.isArray(result[key]) ? result[key] : []).filter((item): item is string => {
     if (typeof item !== "string" || files.has(item) || item.trim().split(/\s+/).length < 4
       || /\.\w+$/.test(item) || item.startsWith("/") || item.includes("../")) return true;
     notes.push(item);
     return false;
   });
-  const normalized = { ...result, summary, ...(notes.length ? { notes } : {}) };
+}
+
+/** The summary and the validation record must each name an existing file: "the results were checked" is not a record. */
+export function checkManifest(result: unknown, files: ReadonlySet<string>) {
+  if (!record(result)) throw new Error("Missing analysis manifest");
+  const notes = Array.isArray(result.notes) ? [...result.notes] : [];
+  const summary = listedPaths(result, "summary", files, notes);
+  const validation = listedPaths(result, "validation", files, notes);
+  const normalized = { ...result, summary, validation, ...(notes.length ? { notes } : {}) };
   const inventory = JSON.stringify([...files].filter(path => !path.startsWith("inputs/")).slice(0, 80)).slice(0, 4000);
-  const hint = `Return existing paths only, including an actual summary file. Put narrative and IDs in notes. Available files: ${inventory}`;
-  if (!summary.length || notes.length > 64) throw new Error(hint);
+  const hint = `Return existing paths only, including an actual summary file and an actual validation record. Put narrative and IDs in notes. Available files: ${inventory}`;
+  if (!summary.length || !validation.length || notes.length > 64) throw new Error(hint);
   const paths = manifestPaths(normalized);
   if (paths.some(path => !files.has(path))) throw new Error(`Manifest includes unavailable files. ${hint}`);
   return normalized;
@@ -159,7 +165,7 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
     }
     return structured({ ...input, inputSources: normalizeSubagentInputSources(sources) }, manifest,
       (prior ? "Resume retained work. Inspect existing code, logs and results first. Repair only failed checks, verify and publish. " : "")
-      + "Checkpoint successful files before edits. Regenerate the summary from the final results. Publish requested artifacts before finalizing. Return ONLY existing relative paths in code, data, results, summary and supporting. Example summary: [\"analysis_summary.md\"]. Include runnable inputs and grouping_plan.json. Put requested findings, artifact IDs or gaps only in notes.");
+      + "Checkpoint successful files before edits. Regenerate the summary from the final results. Publish requested artifacts before finalizing. Return ONLY existing relative paths in code, data, results, summary, validation and supporting. Example summary: [\"analysis_summary.md\"]. validation lists the logs or check outputs that show the results were verified; write one before finalizing. Include runnable inputs and grouping_plan.json. Put requested findings, artifact IDs or gaps only in notes.");
   }
   if (input.analysisPhase) return input;
   const writing = role === "builtin-report-writer";
@@ -211,7 +217,7 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
     }
     return structured({ ...input, inputSources: normalizeSubagentInputSources(inputs),
       ...(parentPaths.length ? { inputPaths: parentPaths, inputSnapshotFromTaskId: latest.id } : {}) }, evaluation,
-      "Publish any requested full evaluation artifact with the original verdict, limitations and revision guidance before returning the host disposition. Check code, comparability, statistical results, summary counts, denominators, units, ratio direction and reproducibility. ACCEPT only consistent outputs. REPAIR local defects. REPLAN only for evidence or grouping changes. BLOCKED for unresolved prerequisites. Give concrete findings.");
+      "Publish any requested full evaluation artifact with the original verdict, limitations and revision guidance before returning the host disposition. Check code, comparability, statistical results, summary counts, denominators, units, ratio direction, the validation record and reproducibility. ACCEPT only consistent outputs. REPAIR local defects. REPLAN only for evidence or grouping changes. BLOCKED for unresolved prerequisites. Give concrete findings.");
   }
   if (!decision || decision.delivery?.disposition !== "ACCEPT" || selected?.snapshotFromTaskId && selected.snapshotFromTaskId !== decision.id) {
     throw new Error("Report writing requires the latest accepted evaluation snapshot");

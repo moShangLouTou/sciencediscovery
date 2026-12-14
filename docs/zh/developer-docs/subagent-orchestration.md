@@ -279,7 +279,7 @@ subagents/<subagentId>/
 | 激活合同中的角色 | 评估方式 | 就绪条件 |
 | --- | --- | --- |
 | `builtin-literature-searcher`、`builtin-evidence-extractor` | 宿主拥有的交付结果：覆盖结论、已交付文件和缺失输出 | 声明的每个文件都存在于工作区快照中，且没有缺失的被要求文件；或在被要求的文件都不缺失时，角色报告 INSUFFICIENT |
-| `builtin-code-engineer`，带 `analysis_preflight` 的实现 | 封存包 | manifest 已封存 |
+| `builtin-code-engineer`，带 `analysis_preflight` 的实现 | 封存包 | manifest 已封存，并列出代码、数据、结果、摘要和验证记录，且都是已存在的文件 |
 | `builtin-code-engineer`、`builtin-report-writer`（其他工作流） | 结构检查 | 交付了 Artifact 或输出文件 |
 | 自定义角色 | 不评估 | 任务正常结束 |
 

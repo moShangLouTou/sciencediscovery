@@ -564,7 +564,7 @@ test("mixed parent and task evidence remains pinned through planning, review and
   assert.equal(implementation.input.inputSnapshotFromTaskId, review.id);
   await writeFile(join(root, "grouping_plan.json"), JSON.stringify(proposal));
   await assertImplementedPlan(implementation.input, root, contract, get, scope);
-  const manifest = { code: ["analysis.py"], data: ["derived.csv"], results: ["results.csv"], summary: ["summary.md"] };
+  const manifest = { code: ["analysis.py"], data: ["derived.csv"], results: ["results.csv"], summary: ["summary.md"], validation: ["validation.log"] };
   const engineer = { description: "Repair", prompt: "Repair the summary", specialistId: "builtin-code-engineer" };
   const evaluator = { description: "Evaluate", prompt: "Inspect implementation", specialistId: "builtin-result-evaluator" };
   const writer = { description: "Write", prompt: "Use the accepted results", specialistId: "builtin-report-writer" };
@@ -574,7 +574,10 @@ test("mixed parent and task evidence remains pinned through planning, review and
   await writeFile(join(root, "derived.csv"), "value\n44");
   await writeFile(join(root, "results.csv"), "count\n44");
   await writeFile(join(root, "summary.md"), "45 columns");
+  await writeFile(join(root, "validation.log"), "checked 44 rows against derived.csv");
   await assert.rejects(sealAnalysisBundle(store, implementation, { ...manifest, summary: ["absent.md"] }), /absent/);
+  await assert.rejects(sealAnalysisBundle(store, implementation, { ...manifest, validation: [] }), /validation/,
+    "a package without a validation record is not a deliverable");
   async function complete(task: typeof implementation) {
     const validation = validateSubagentStructuredResult(task.input.brief, JSON.stringify(manifest));
     assert.equal(validation.resultValidation?.status, "passed");
@@ -602,6 +605,18 @@ test("mixed parent and task evidence remains pinned through planning, review and
     });
     assert.deepEqual(corrected.validation.structuredResult, manifest);
   }
+  // "The results were checked" is a claim, not a record: the manifest must name a file that shows it.
+  const unverified = await finalizeStructuredResult({
+    input: implementation.input, implementationFiles: inventory, result: { finalMessages: [] },
+    output: JSON.stringify({ ...manifest, validation: ["All checks passed against the source counts"] }),
+    enabled: true, signal: new AbortController().signal, remaining: () => ({ turns: 1, ms: 5000 }),
+    onRepairFailure: message => assert.fail(message),
+    repair: async ({ prompt }) => {
+      assert.match(prompt, /an actual validation record/);
+      return { result: { finalMessages: [] }, output: JSON.stringify(manifest) };
+    },
+  });
+  assert.deepEqual(unverified.validation.structuredResult, manifest);
   const first = await complete(implementation);
   await writeFile(join(root, "results.csv"), "corrupted");
   const evaluation = await dispatch(evaluator);
@@ -745,10 +760,11 @@ test("host-run stages pass the ordinary guards and pin the same evidence as a le
   const implementation = await start(implement.input, false);
   assert.equal(implementation.input.planReviewTaskId, approval.id);
   assert.equal(await read(implementation, "parent.csv"), "value\n10\n");
-  const manifest = { code: ["analysis.py"], data: ["derived.csv"], results: ["results.csv"], summary: ["summary.md"] };
+  const manifest = { code: ["analysis.py"], data: ["derived.csv"], results: ["results.csv"], summary: ["summary.md"], validation: ["validation.log"] };
   const root = childRoot(implementation);
   await writeFile(join(root, "grouping_plan.json"), JSON.stringify({ ...proposal, group_by: ["metric", "exposure"] }));
-  const files: Array<[string, string]> = [["analysis.py", "print(44)"], ["derived.csv", "value\n44"], ["results.csv", "count\n44\n"], ["summary.md", "44 columns"]];
+  const files: Array<[string, string]> = [["analysis.py", "print(44)"], ["derived.csv", "value\n44"], ["results.csv", "count\n44\n"], ["summary.md", "44 columns"],
+    ["validation.log", "44 rows checked against derived.csv"]];
   for (const [path, content] of files) await writeFile(join(root, path), content);
   await assertImplementedPlan(implementation.input, root, contract, get, scope);
   const seal = async (task: Subagent) => {

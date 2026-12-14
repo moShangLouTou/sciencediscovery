@@ -193,7 +193,7 @@ Execution and delivery are separate facts. When a task ends, the host assesses w
 | Role in the active contract | Assessment | Ready when |
 | --- | --- | --- |
 | `builtin-literature-searcher`, `builtin-evidence-extractor` | Host-owned delivery result: coverage, delivered files and missing outputs | Every declared file exists in the workspace snapshot and no requested file is missing; or, with nothing requested missing, the role reports INSUFFICIENT |
-| `builtin-code-engineer`, implementation with `analysis_preflight` | Sealed package | The manifest was sealed |
+| `builtin-code-engineer`, implementation with `analysis_preflight` | Sealed package | The manifest was sealed and lists the code, data, results, summary and a validation record, each an existing file |
 | `builtin-code-engineer`, `builtin-report-writer` (other workflows) | Structure | An Artifact or an output file was delivered |
 | Custom roles | None | The task ended normally |
 
