@@ -280,3 +280,15 @@ test('the macOS signing choice is on for the schedule, off for a dispatch, and r
   assert.match(jobBlock(ci, 'policy'), /CI_REQUESTED_MACOS_SIGN: \$\{\{ inputs\['macos-signed'\] \}\}/);
   assert.match(ci, /\n      macos-signed:\n        description: >-\n[\s\S]*?\n        type: boolean\n        default: false/);
 });
+
+test('skip-real is off by default, ignored on schedule, and forwarded as a boolean to ci.yml', () => {
+  assert.match(nightly, /skip-real:\n\s+description: .*\n\s+type: boolean\n\s+default: false/);
+  const stamp = jobBlock(nightly, 'stamp');
+  assert.match(stamp, /skip_real: \$\{\{ steps\.decide\.outputs\.skip_real \}\}/);
+  assert.match(stamp, /skip_real=false/);
+  assert.match(stamp, /INPUT_SKIP_REAL: \$\{\{ inputs\['skip-real'\] \}\}/);
+  const gate = jobBlock(nightly, 'gate');
+  assert.match(gate, /skip-real: \$\{\{ needs\.stamp\.outputs\.skip_real == 'true' \}\}/);
+  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  assert.match(jobBlock(ci, 'policy'), /CI_SKIP_REAL: \$\{\{ inputs\['skip-real'\] \}\}/);
+});

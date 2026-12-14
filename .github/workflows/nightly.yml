@@ -61,6 +61,10 @@ on:
         description: "Sign, notarize and staple the macOS DMG (needs SD_MAC_* secrets, ~35-45 min longer; the 00:00 UTC+8 schedule always does)"
         type: boolean
         default: false
+      skip-real:
+        description: "Skip real-model E2E and ST jobs (for manual runs on forks without E2E_LLM_* secrets)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -132,6 +136,7 @@ jobs:
       # job's `if:` and `with:`, so there is one place that says what a night is.
       publish: ${{ steps.decide.outputs.publish }}
       sign_macos: ${{ steps.decide.outputs.sign_macos }}
+      skip_real: ${{ steps.decide.outputs.skip_real }}
     steps:
       - id: stamp
         # The date is the run's own, in the same zone as the cron above, so a
@@ -152,18 +157,22 @@ jobs:
           EVENT: ${{ github.event_name }}
           INPUT_PUBLISH: ${{ inputs['push-to-gitcode'] }}
           INPUT_SIGN: ${{ inputs['sign-macos'] }}
+          INPUT_SKIP_REAL: ${{ inputs['skip-real'] }}
         run: |
           set -euo pipefail
           if [[ "${EVENT}" == "schedule" ]]; then
             publish=true
             sign_macos=true
+            skip_real=false
           else
             publish="${INPUT_PUBLISH:-false}"
             sign_macos="${INPUT_SIGN:-false}"
+            skip_real="${INPUT_SKIP_REAL:-false}"
           fi
           echo "publish=${publish}" >> "$GITHUB_OUTPUT"
           echo "sign_macos=${sign_macos}" >> "$GITHUB_OUTPUT"
-          echo "event ${EVENT}: push-to-gitcode=${publish} sign-macos=${sign_macos}"
+          echo "skip_real=${skip_real}" >> "$GITHUB_OUTPUT"
+          echo "event ${EVENT}: push-to-gitcode=${publish} sign-macos=${sign_macos} skip-real=${skip_real}"
 
   gate:
     name: Gate
@@ -188,6 +197,7 @@ jobs:
       # A workflow_call boolean rejects a raw `needs.*.outputs.*` string, so
       # compare it: the expression, not the output, is the boolean.
       macos-signed: ${{ needs.stamp.outputs.sign_macos == 'true' }}
+      skip-real: ${{ needs.stamp.outputs.skip_real == 'true' }}
 
   st-external:
     name: External ST

@@ -68,7 +68,7 @@ export function route(
   backend = 'hyperbot',
   paths = null,
   packagePlatform = 'linux-windows',
-  { selfHostedMergeQueue = false, trustedPr = false, desktopSpecFiles, signMacos = false } = {},
+  { selfHostedMergeQueue = false, trustedPr = false, desktopSpecFiles, signMacos = false, skipReal = false } = {},
 ) {
   if (!['pr', 'merge', 'daily', 'release', 'package'].includes(requested)) throw new Error(`Unknown CI profile: ${requested}`);
   // A fork cannot obtain credentials by changing a profile input. Queue
@@ -113,7 +113,8 @@ export function route(
     profile, backend: selectedBackend, test_layers: !packaging,
     desktop_specs, desktop_ui_st, web_ui_st_specs,
     st_paths: JSON.stringify(stPaths), st_suites: JSON.stringify(stSuites), desktop_system: JSON.stringify(system),
-    mocked: !packaging && (profile !== 'pr' || web_ui_st_specs !== 'none'), real: !packaging && profile !== 'pr',
+    mocked: !packaging && (profile !== 'pr' || web_ui_st_specs !== 'none'),
+    real: !packaging && profile !== 'pr' && !(skipReal === true && event === 'workflow_dispatch'),
     package_platform: packaging ? packagePlatform : '',
     macos_signed,
     binary: distribution || selected.includes('binary'), distribution, docker: distribution,
@@ -189,6 +190,7 @@ export function routingOptions(env, payload) {
     // A dispatch asks for the signed chain; route() still clamps it to the
     // profiles that build a desktop installer at all.
     signMacos: env.CI_REQUESTED_MACOS_SIGN === 'true',
+    skipReal: env.CI_SKIP_REAL === 'true',
   };
 }
 
@@ -223,10 +225,11 @@ export function gate(profile, needs) {
     ['desktop-system', needs.policy?.outputs?.desktop_system !== '[]'],
   ]);
   for (const [job, selected] of optional) if (selected) required.push(job);
-  const realJob = profile === 'merge' ? 'real-merge' : profile === 'pr' ? null : 'real-scheduled';
+  const realEnabled = needs.policy?.outputs?.real !== 'false';
+  const realJob = !realEnabled || profile === 'pr' ? null : profile === 'merge' ? 'real-merge' : 'real-scheduled';
   if (realJob) required.push(realJob);
   const scheduled = desktopProfiles.includes(profile);
-  if (scheduled) required.push('st-real');
+  if (scheduled && realEnabled) required.push('st-real');
   // Linux and Docker distributions run on PRs and nightly/release. Both
   // desktop installers are required for nightly and release gates.
   if (distributionProfiles.includes(profile)) required.push('binary', 'docker');
@@ -234,7 +237,8 @@ export function gate(profile, needs) {
   const problems = required.filter(name => needs[name]?.result !== 'success').map(name => `${name}: ${needs[name]?.result ?? 'missing'}`);
   // A scheduled job may not quietly run (or fail) outside the selected policy.
   const inactive = ['real-merge', 'real-scheduled'].filter(name => name !== realJob);
-  if (!scheduled) inactive.push('st-real', 'windows-desktop', 'macos-desktop');
+  if (!scheduled || !realEnabled) inactive.push('st-real');
+  if (!scheduled) inactive.push('windows-desktop', 'macos-desktop');
   for (const [job, selected] of optional) if (!selected) inactive.push(job);
   if (profile === 'pr') {
     if (!expectsWeb) inactive.push('e2e-plan', 'e2e');

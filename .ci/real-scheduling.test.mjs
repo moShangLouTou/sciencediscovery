@@ -449,3 +449,20 @@ test('accounting and the final gate reject failures and unexpected paid jobs', (
   assert.equal(eligible(condition(publish), {}, { ...tagPush, event: 'workflow_dispatch' }), false);
   assert.equal(eligible(condition(publish), {}, { ...tagPush, refType: 'branch' }), false);
 });
+
+test('skipReal disables real jobs on workflow_dispatch while schedule and merge_group ignore it', () => {
+  assert.equal(route('workflow_dispatch', 'daily', undefined, null, undefined, { skipReal: true }).real, false);
+  assert.equal(route('workflow_dispatch', 'release', undefined, null, undefined, { skipReal: true }).real, false);
+  assert.equal(route('schedule', 'daily', undefined, null, undefined, { skipReal: true }).real, true);
+  assert.equal(route('merge_group', 'merge', undefined, null, undefined, { skipReal: true }).real, true);
+  assert.equal(route('push', 'release', undefined, null, undefined, { skipReal: true }).real, true);
+
+  const needs = results('daily');
+  needs.policy.outputs.real = 'false';
+  needs['real-scheduled'].result = 'skipped';
+  needs['st-real'].result = 'skipped';
+  assert.equal(runnable('real-scheduled', needs), false);
+  assert.equal(runnable('st-real', needs), false);
+  assert.deepEqual(gate('daily', needs), []);
+  assert.ok(gate('daily', { ...needs, 'windows-desktop': { result: 'skipped' } }).length > 0);
+});
