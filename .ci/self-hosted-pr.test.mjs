@@ -85,7 +85,7 @@ test('routingOptions reads CI_SELF_HOSTED_MERGE_QUEUE and GITHUB_ACTOR', () => {
   const env = { GITHUB_ACTOR: 'alice' };
   assert.deepEqual(
     { ...routingOptions(env, prEvent()), trustReason: undefined },
-    { selfHostedMergeQueue: false, trustedPr: true, trustReason: undefined, signMacos: false },
+    { selfHostedMergeQueue: false, trustedPr: true, trustReason: undefined, signMacos: false, skipReal: false },
   );
   assert.equal(routingOptions({ GITHUB_ACTOR: 'mallory' }, prEvent()).trustedPr, false);
   assert.equal(routingOptions({ CI_SELF_HOSTED_MERGE_QUEUE: 'true' }, {}).selfHostedMergeQueue, true);
@@ -93,6 +93,10 @@ test('routingOptions reads CI_SELF_HOSTED_MERGE_QUEUE and GITHUB_ACTOR', () => {
   assert.equal(routingOptions({ CI_REQUESTED_MACOS_SIGN: 'true' }, prEvent()).signMacos, true);
   assert.equal(routingOptions({ CI_REQUESTED_MACOS_SIGN: 'false' }, prEvent()).signMacos, false);
   assert.equal(routingOptions({}, prEvent()).signMacos, false);
+  // The nightly skip-real dispatch switch arrives as an env var from ci.yml.
+  assert.equal(routingOptions({ CI_SKIP_REAL: 'true' }, prEvent()).skipReal, true);
+  assert.equal(routingOptions({ CI_SKIP_REAL: 'false' }, prEvent()).skipReal, false);
+  assert.equal(routingOptions({}, prEvent()).skipReal, false);
 });
 
 test('a trusted pull request uses the self-hosted pool without a repo variable', () => {
