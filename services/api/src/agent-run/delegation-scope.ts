@@ -17,10 +17,15 @@ const REQUEST_LIMIT = 4_000;
 export function originalRequestContext(role: string | undefined, contract: WorkflowContract | undefined, request: string): string | undefined {
   if (!role || !contract?.required.includes(role) || !request.trim()) return undefined;
   const text = request.trim();
+  const coordinated = contract.required.includes("builtin-literature-searcher") && contract.required.includes("builtin-evidence-extractor")
+    && (role === "builtin-literature-searcher" || (role === "builtin-evidence-extractor" && contract.outputs?.has(role)));
+  // Templated assignments replace a potential 20k lead prompt. Spend that space on the actual request.
+  const limit = coordinated ? 20_000 : REQUEST_LIMIT;
   return [
     "Original user request. The host supplies it; the lead agent did not write it. It is the source of the scientific objective and of the user's constraints, and the task above is the lead agent's delegation of part of it.",
     "Use it to judge how much work the user asked for. A quantity, scope or method that neither this request nor your own role requires is not an acceptance condition. Your task, your role and the output format stated above still govern what you do now.",
-    text.length > REQUEST_LIMIT ? `${text.slice(0, REQUEST_LIMIT)}\n[Truncated by the host; ${text.length - REQUEST_LIMIT} characters omitted.]` : text,
+    text.length > limit ? [text.slice(0, limit / 2), "[Truncated by the host: " + (text.length - limit) + " characters omitted.]",
+      text.slice(-limit / 2)].join("\n") : text,
   ].join("\n\n");
 }
 

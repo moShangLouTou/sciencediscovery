@@ -157,7 +157,7 @@ export function workflowRole(task: WorkflowTask): string {
 
 /** A task is a finished contribution only when it ended normally and met its delivery contract. */
 export function delivered(task: WorkflowTask): boolean {
-  return task.status === "completed" && task.turnCount > 0 && task.resultValidation?.status !== "failed"
+  return task.status === "completed" && (task.turnCount > 0 || !!task.delivery?.audit) && !task.delivery?.audit?.missing?.length && task.resultValidation?.status !== "failed"
     && task.delivery?.status !== "partial" && task.delivery?.status !== "missing";
 }
 

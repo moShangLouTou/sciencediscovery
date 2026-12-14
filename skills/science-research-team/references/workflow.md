@@ -55,7 +55,7 @@ Give the writer the active domain summaries and the exact output contract, namin
 
 After author self-checks, obtain one independent consistency check against the same inputs. Check key numbers, denominators, statistic labels, ratio direction, citations and unsupported claims. Request precise discrepancies with report locations and source paths. Recheck changed claims and dependent passages after correction. Reopen scientific evaluation only if data, code or methods change.
 
-Keep designated format review separate. The host dispatches a dedicated `deliverable_check` reviewer automatically with the exact published text and version. Follow `workflow.next` and never repeat a successful check. Other custom reviewers receive the inputs their contract requires. An `ok: true` covers only the declared rules. Require both consistency and required signoff for acceptance. Never rewrite the accepted report.
+Keep designated format review separate. For a dedicated reviewer the host calls `deliverable_check` directly on the exact published version and records the tool receipt without a model turn. Follow `workflow.next` and never repeat a successful check. Other custom reviewers receive the inputs their contract requires. An `ok: true` covers only the declared rules. Require both consistency and required signoff for acceptance. Never rewrite the accepted report.
 
 ## Delivery
 

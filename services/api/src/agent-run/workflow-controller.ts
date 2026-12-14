@@ -110,7 +110,7 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     switch (action.kind) {
       case "verify_report":
         return { specialistId: action.role, description: "Verify the published report",
-          prompt: "Call the designated deliverable_check once. Use the host-bound report_text token. Return its actual result and the supplied artifact and version IDs." };
+          prompt: "Verify the current report version with the configured section checker." };
       case "correct_report": {
         const writer = task(action.writerId);
         const files = writer.delivery?.files ?? [];
@@ -243,6 +243,29 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
 
   /** A stage that is the lead's to author. Its objective may not contain a count of evidence or a method the user never asked for. */
   function lead(stage: WorkflowAction, input: SubagentInput, contract: WorkflowContract): WorkflowDispatch {
+    // Scope coordinated evidence work before interpreting any prose from the lead.
+    if (stage.kind === "dispatch" && options.request.trim() && contract.required.includes("builtin-literature-searcher")
+      && contract.required.includes("builtin-evidence-extractor")) {
+      const search = stage.role === "builtin-literature-searcher";
+      const configured = Object.keys(contract.outputs?.get(stage.role) ?? {});
+      if (search || (stage.role === "builtin-evidence-extractor" && configured.length)) {
+        const assigned = assisted(stage, input, contract);
+        const assignment = {
+          objective: search ? "Retrieve and screen traceable sources for the original user request."
+            : "Extract requested observations from supplied sources with traceable locations.",
+          requiredOutputs: configured.length ? configured : requestedPublications(assigned),
+          availableInputs: "See the host handoff manifest for supplied inputs.",
+          acceptanceCriteria: search
+            ? ["Cover the requested evidence or document remaining gaps.", "Leave extraction to the evidence specialist."]
+            : ["Use supported values only.", "Record gaps without reopening the literature search."],
+        };
+        return { kind: "run", initiatedBy: "model", input: { ...assigned, specialistId: stage.role,
+          description: search ? "Retrieve requested evidence" : "Extract requested evidence", prompt: JSON.stringify(assignment),
+          brief: { goal: assignment.objective,
+            outputRequirements: assignment.requiredOutputs.length ? assignment.requiredOutputs : ["Deliver a traceable source package."],
+            collaborationRules: ["Report evidence gaps honestly."], constraints: assignment.acceptanceCriteria } } };
+      }
+    }
     const reason = unstatedQuantity(input, options.request)
       ?? (methodStage(stage) ? unstatedMethod(input, options.request) : undefined);
     return reason ? { kind: "refuse", reason } : { kind: "run", input: assisted(stage, input, contract), initiatedBy: "model" };
@@ -267,7 +290,7 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     if (due) return { kind: "run", input: build(due), initiatedBy: "host" };
     if (config && role === config.engineerId) {
       const implement = current.nextActions.find(action => action.kind === "implement" && !action.automatic);
-      if (implement && (input.analysisPhase === "implement" || input.planReviewTaskId)) return lead(implement, input, contract);
+      if (implement && (!input.analysisPhase || input.analysisPhase === "implement")) return lead(implement, input, contract);
       const planning = current.nextActions.find(action => action.kind === "plan");
       if (planning && input.analysisPhase !== "implement") return lead(planning, input, contract);
       return { kind: "reject" };
@@ -287,7 +310,7 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
         : await options.run(build(action));
       executed.push(child);
       if (child.status !== "completed" && !(action.kind === "verify_report"
-        && child.error?.includes("deliverable_check reported missing sections"))) break;
+        && child.delivery?.audit?.missing?.length)) break;
     }
     const current = state();
     return executed.length && current ? { executed, state: current } : undefined;
@@ -302,28 +325,14 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
       if (dispatch.kind === "refuse") throw new Error(dispatch.reason);
       if (dispatch.kind === "reject") throw new Error("The requested role or phase is not due in this workflow.");
       if (dispatch.initiatedBy === "host") throw new Error("The host owns this stage and will advance it automatically.");
-      const assigned = dispatch.input;
-      // In a coordinated knowledge workflow the lead specifies the outputs. The search specialist
-      // gets its question from the user and chooses its own connectors and query variants.
-      const required = options.contract()?.required;
-      if (assigned.specialistId === "builtin-literature-searcher" && required?.includes(assigned.specialistId)
-        && required.includes("builtin-evidence-extractor") && options.request.trim() && options.request.length <= 4000) {
-        const configured = Object.keys(options.contract()?.outputs?.get(assigned.specialistId) ?? {});
-        const assignment = {
-          objective: "Retrieve and screen traceable sources for the original user request.",
-          requiredOutputs: configured.length ? configured : requestedPublications(assigned),
-          availableInputs: "See the host handoff manifest for supplied inputs.",
-          acceptanceCriteria: ["Cover the requested evidence or document remaining gaps.", "Leave extraction to the evidence specialist."],
-        };
-        return { ...assigned, description: "Retrieve requested evidence", prompt: JSON.stringify(assignment),
-          brief: { goal: assignment.objective,
-            outputRequirements: assignment.requiredOutputs.length ? assignment.requiredOutputs : ["Deliver a traceable source package."],
-            collaborationRules: ["Report evidence gaps honestly."],
-            constraints: assignment.acceptanceCriteria, ...(assigned.brief?.inputRequirements ? { inputRequirements: assigned.brief.inputRequirements } : {}) } };
-      }
-      return assigned;
+      return dispatch.input;
     },
     state,
+    reportWriter(role: string): Subagent {
+      const action = state()?.nextActions.find(item => item.kind === "verify_report" && item.role === role);
+      if (action?.kind !== "verify_report") throw new Error("Report verification is not due for this role");
+      return task(action.writerId);
+    },
     /** Runs the due host stages one at a time. Parallel task calls share one queue, so a stage is never started twice. */
     tick(): Promise<WorkflowAdvance | undefined> {
       const run = queue.then(advance);
@@ -343,7 +352,7 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
           status: child.status, ...(child.delivery ? { delivery: child.delivery.status } : {}),
           ...(child.structuredResult && typeof child.structuredResult === "object" && "disposition" in child.structuredResult
             ? { disposition: child.structuredResult.disposition } : {}),
-          ...(child.delivery?.audit ? { audit: { ...child.delivery.audit, ok: true, missing: [] } } : {}),
+          ...(child.delivery?.audit ? { audit: { ...child.delivery.audit, ok: child.status === "completed", missing: child.delivery.audit.missing ?? [] } } : {}),
           ...(child.error ? { error: child.error.slice(0, 300) } : {}) })) } : {}),
         next: current.nextActions.map(action => ({ action: action.kind,
           ...(role(action) ? { specialist_id: role(action) } : {}),

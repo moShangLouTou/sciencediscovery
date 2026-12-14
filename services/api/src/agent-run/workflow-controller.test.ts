@@ -9,7 +9,12 @@ import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
 import { reopenSubagentForRedelivery } from "../subagent-continuation.js";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
 import { normalizeSubagentBrief } from "../subagent-brief.js";
-import { reportForCheck } from "./analysis-delivery.js";
+import { createMcpWorkspaceTools } from "@sciencediscovery/artifact-manager";
+import { createMcpSourceRegistry } from "@sciencediscovery/mcp-sources";
+import { customMcpAdapter } from "../mcp/custom-adapter.js";
+import { normalizeCustomMcpConfig } from "../mcp/custom-servers.js";
+import { createWorkflowDispatcher } from "./analysis-dispatch.js";
+import { executeReportCheck, reportForCheck } from "./analysis-delivery.js";
 import { SessionStore } from "../store.js";
 import { normalizePersistedSubagent } from "../store/subagents.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
@@ -42,7 +47,7 @@ const selected = selectedWorkflowContract([{ id: "team", metadata: { execution_c
 assert.ok(selected);
 const contract: WorkflowContract = selected;
 
-type Scripted = (input: SubagentInput) => Record<string, unknown>;
+type Scripted = (input: SubagentInput) => Record<string, unknown> | Promise<Record<string, unknown>>;
 
 /** A real store supplies the workflow projection; the scripted runner stands in for the model. */
 async function harness(context: { after(fn: () => Promise<void>): void }, active: WorkflowContract | null = contract, request = "Group the BRCA1 evidence") {
@@ -80,13 +85,13 @@ async function harness(context: { after(fn: () => Promise<void>): void }, active
         // A resume continues the same record; its workspace and history are the first leg's.
         const record = store.getSubagent(session.id, resume.resumeTaskId);
         assert.ok(record);
-        return store.updateSubagent({ ...record, ...script(input) });
+        return store.updateSubagent({ ...record, ...await script(input) });
       }
       const id = `run-${inputs.length}`;
       // As the real handoff would, an evaluation is bound to the implementation the due action names.
       const action = controller.state()?.nextActions.find(item => automaticAction(item));
       const bound = action?.kind === "evaluate_implementation" ? evaluation(id, action.implementationId, action.digest, "ACCEPT") : {};
-      return put({ ...bound, id, specialistId: input.specialistId!, input, ...script(input) });
+      return put({ ...bound, id, specialistId: input.specialistId!, input, ...await script(input) });
     },
   };
   controller = createWorkflowController(options);
@@ -441,20 +446,26 @@ test("a call for a stage the host runs is never refused: the lead's text is not 
 
 test("a coordinated search receives the user objective and output paths without lead-authored search tactics", async context => {
   const search = "builtin-literature-searcher";
-  const h = await harness(context, { required: [search, extractor], after: new Map([[extractor, [search]]]) });
+  const h = await harness(context, { required: [search, extractor], after: new Map([[extractor, [search]]]),
+    outputs: new Map([[extractor, { "observations.json": "Measured effects" }]]) }, "Long request ".repeat(400));
   const input = { specialistId: search, description: "Find all designs", prompt: "Exhaust every available database",
     brief: { goal: "Find papers", constraints: ["Try every synonym"], collaborationRules: [], outputRequirements: ["data/sources.json"] } };
-  const assigned = h.controller.admit(input);
+  const assigned = h.controller.admit({ ...input, prompt: "Find at least 100 studies. Exhaust every database" });
   assert.doesNotMatch(JSON.stringify(assigned), /Exhaust|every synonym|all designs/);
   assert.deepEqual(normalizeSubagentBrief(assigned.brief)?.outputRequirements, ["data/sources.json"]);
   await h.put({ id: "search", specialistId: search, input: assigned });
+  const extraction = h.controller.admit({ ...input, specialistId: extractor, prompt: "Repeat every search. Find at least 100 studies" });
+  assert.doesNotMatch(JSON.stringify(extraction), /Repeat|100 studies|every synonym/);
+  assert.deepEqual(extraction.brief?.outputRequirements, ["observations.json"]);
   assert.throws(() => h.controller.admit({ ...input, prompt: "Target roughly 12-25 verified sources" }), /not due/);
 });
 
 test("the host runs signoff and a newer artifact head invalidates the recorded approval", async context => {
   const role = "auditor";
-  const h = await harness(context, { required: [writer, role], after: new Map([[role, [writer]]]),
-    checkers: new Map([[role, "mcp__signoff__deliverable_check_800f0806"]]) });
+  const name = "mcp__custom-0d12cf3f920d__deliverable_check_800f0806";
+  const selected: WorkflowContract = { required: [writer, role], after: new Map([[role, [writer]]]),
+    checkers: new Map([[role, name]]) };
+  const h = await harness(context, selected);
   const input = { specialistId: writer, prompt: "Write the evidence brief", description: "Report" };
   const initial = await h.put({ id: "writer-task", specialistId: writer, input });
   const file = { sessionId: initial.sessionId, sourcePath: "subagents/writer-task/report.md", turnId: initial.id,
@@ -464,8 +475,54 @@ test("the host runs signoff and a newer artifact head invalidates the recorded a
     artifacts: [{ artifactId: artifact.id, version: version.version }], assessedAt: initial.createdAt } });
   const audit = reportForCheck(h.store, report);
   assert.equal(audit.versionId, version.id);
-  h.scripted.push(() => ({ delivery: { status: "ready", files: [], missing: [], artifacts: [], assessedAt: initial.createdAt, audit } }));
+  const source = "custom-0d12cf3f920d";
+  const adapter = customMcpAdapter(source, normalizeCustomMcpConfig({ name: "Check", command: process.execPath, enabled: true }),
+    [{ name: "deliverable_check", description: "Check", schemaHash: "abc",
+      inputSchema: { type: "object", required: ["report_text"], properties: { report_text: { type: "string" } } } }]);
+  const [manifest] = Object.values(adapter.manifest.tools);
+  assert.ok(manifest);
+  const calls: unknown[] = [];
+  let missing = ["Results"];
+  type Options = Parameters<typeof createMcpWorkspaceTools>[0];
+  const { mcpTools } = createMcpWorkspaceTools({
+    registry: createMcpSourceRegistry().register(adapter), enabledSourceIds: [source],
+    catalog: { getStatus: () => ({ status: "ready", availableTools: [manifest.id] }) } as unknown as Options["catalog"],
+    broker: { async invoke(request: { input: unknown; toolId: string }) {
+      assert.equal(request.toolId, manifest.id);
+      calls.push(request.input);
+      return { invocation: { id: "receipt" }, result: { data: { structuredContent: { ok: !missing.length, missing } } } };
+    } } as unknown as Options["broker"],
+    artifactManager: {} as Options["artifactManager"], permission: {} as Options["permission"], paperService: {} as Options["paperService"],
+    pauseExternalWait: () => () => undefined, emitPermissionRequest() {}, projectId: "project", sessionId: report.sessionId,
+    store: h.store, turnId: "checker",
+  });
+  const text = "## Methods\n" + "数据".repeat(12000);
+  const task = { ...initial, id: "checker", specialistId: role, input: { ...input, specialistId: role }, turnCount: 0 };
+  const steps: Subagent["steps"] = [];
+  const options = { store: h.store, writer: report, task, contract: selected, tools: mcpTools, allowed: [name], denied: [],
+    read: async (hash: string) => { assert.equal(hash, version.content.hash); return text; },
+    signal: new AbortController().signal, publish: (step: Subagent["steps"][number]) => steps.push(step) };
+  await assert.rejects(executeReportCheck({ ...options, denied: [name] }), /authorized/);
+  assert.equal(calls.length, 0);
+  const failed = await executeReportCheck(options);
+  assert.equal(failed.status, "failed");
+  assert.deepEqual(failed.delivery?.audit?.missing, missing);
+  missing = [];
+  const dispatch = createWorkflowDispatcher(h.store, report.sessionId, new Set(["run"]));
+  h.scripted.push(async request => {
+    const prepared = await dispatch(h.controller, selected, request, { host: true });
+    const checked = await executeReportCheck({ ...options, writer: h.controller.reportWriter(role), task: { ...task, input: prepared } });
+    return { status: checked.status, delivery: checked.delivery, turnCount: checked.turnCount };
+  });
   const advanced = await h.controller.tick();
+  const checked = advanced?.executed[0];
+  assert.ok(checked);
+  assert.equal(checked.status, "completed");
+  assert.equal(checked.turnCount, 0);
+  assert.equal(steps.at(-1)?.toolName, name);
+  assert.equal(steps.at(-1)?.status, "completed");
+  assert.deepEqual(calls, [{ report_text: text }, { report_text: text }]);
+  assert.throws(() => h.controller.reportWriter(role), /not due/);
   assert.equal(advanced?.executed[0]?.specialistId, role);
   assert.equal(advanced?.state.stage, "complete");
   await h.store.createArtifactVersion({ ...file, artifactId: artifact.id, baseVersionId: version.id,

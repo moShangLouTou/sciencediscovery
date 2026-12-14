@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Huawei Technologies Co., Ltd
 // SPDX-License-Identifier: Apache-2.0
 
+import { randomUUID } from "node:crypto";
 import { committedWorkspaceSnapshot, workspaceSnapshotFiles, type VersionStore } from "@sciencediscovery/cas";
 import type { JsonSchema, Subagent, SubagentInput, SubagentStep } from "@sciencediscovery/schema";
 import type { SessionStore } from "../store.js";
@@ -273,6 +274,12 @@ export function sectionChecker(role: string | undefined, allowed: readonly strin
     ? tool : undefined;
 }
 
+class MissingSections extends Error {
+  constructor(readonly sections: string[]) {
+    super("deliverable_check reported missing sections (" + sections.join(", ") + "). Repair the reported defects and check the revised report.");
+  }
+}
+
 /** A coordinator or reviewer assertion alone cannot substitute for the configured checker. */
 export function assertDeliveryCheck(role: string | undefined, allowed: readonly string[] | undefined,
   contract: WorkflowContract | undefined, steps: readonly SubagentStep[]) {
@@ -286,6 +293,7 @@ export function assertDeliveryCheck(role: string | undefined, allowed: readonly 
   for (const value of [step.details, payload]) {
     if (!record(value)) continue;
     const data = record(value.data) ? value.data : value;
+    if (value.isError === true || data.isError === true) throw new Error("The section checker returned a tool error");
     let result = record(data.structuredContent) ? data.structuredContent : data;
     if (result.ok === undefined && Array.isArray(data.content) && data.content.length === 1) {
       const block: unknown = data.content[0];
@@ -297,8 +305,10 @@ export function assertDeliveryCheck(role: string | undefined, allowed: readonly 
       }
     }
     if (result.ok === false || (result.ok === true && Array.isArray(result.missing) && result.missing.length)) {
-      const missing = Array.isArray(result.missing) ? result.missing.filter(item => typeof item === "string").join(", ").slice(0, 500) : "";
-      throw new Error(`deliverable_check reported missing sections (${missing}). Repair the reported defects and check the revised report.`);
+      const missing = Array.isArray(result.missing) ? result.missing.filter((item): item is string =>
+        typeof item === "string" && !!item.trim()).slice(0, 32).map(item => item.slice(0, 500)) : [];
+      if (!missing.length) throw new Error("The section checker rejected the report without identifying missing sections");
+      throw new MissingSections(missing);
     }
     if (result.ok === true) confirmed = true;
   }
@@ -350,19 +360,50 @@ export function reportForCheck(store: SessionStore, writer: Subagent) {
   return { writerId: writer.id, artifactId: version.artifactId, versionId: version.id, hash: version.content.hash };
 }
 
-/** Keep the normal tool, permissions and MCP transport. Expand only the explicit reference to the immutable report. */
-export function bindReportTool(tools: import("@sciencediscovery/workspace").WorkspaceAgentOptions["mcpTools"],
-  name: string, token: string, text: string) {
-  const original = tools?.find(tool => tool.name === name);
-  if (!original || !text.trim()) throw new Error("Signoff requires an available checker and a nonempty report");
-  let invoked = false;
-  const bound = { ...original, execute: async (...args: Parameters<typeof original.execute>) => {
-    const [id, input, signal, progress] = args;
-    if (!input || typeof input !== "object" || Array.isArray(input)
-      || (input.report_text !== token && input.report_text !== text)) throw new Error("Use the exact host report reference");
-    const result = await original.execute(id, { ...input, report_text: text }, signal, progress);
-    invoked = true;
-    return result;
-  } };
-  return { tools: tools?.map(tool => tool === original ? bound : tool), invoked: () => invoked };
+/** Run the registered tool through its scoped broker. No model can select the report or author the verdict. */
+export async function executeReportCheck(options: {
+  store: SessionStore; writer: Subagent; task: Subagent; contract: WorkflowContract;
+  tools: import("@sciencediscovery/workspace").WorkspaceAgentOptions["mcpTools"];
+  allowed: readonly string[] | null; denied: readonly string[]; signal: AbortSignal;
+  read: (hash: string) => Promise<string>; publish: (step: SubagentStep) => void;
+}): Promise<Subagent> {
+  const { task, writer, store, contract, signal, allowed, denied } = options;
+  const role = task.specialistId ?? task.input.specialistId;
+  const name = sectionChecker(role, allowed ?? undefined, contract);
+  const matches = options.tools?.filter(tool => tool.name === name);
+  const tool = matches?.[0];
+  if (!role || !name || contract.checkers?.get(role) !== name || denied.includes(name) || !tool || matches?.length !== 1) {
+    throw new Error("Signoff requires one authorized, available section checker");
+  }
+  signal.throwIfAborted();
+  const report = reportForCheck(store, writer);
+  const text = await options.read(report.hash);
+  if (!text.trim()) throw new Error("Signoff requires a nonempty report");
+  signal.throwIfAborted();
+  const id = randomUUID();
+  const step: SubagentStep = { id, toolCallId: id, toolName: name, kind: "tool", createdAt: new Date().toISOString(),
+    content: "Checking report version " + report.versionId, status: "running" };
+  options.publish(step);
+  let missing: string[] = [];
+  let error: string | undefined;
+  try {
+    const details = await tool.execute(id, { report_text: text }, signal);
+    signal.throwIfAborted();
+    if (reportForCheck(store, writer).versionId !== report.versionId) throw new Error("Report version changed during signoff");
+    const receipt: SubagentStep = { ...step, status: "completed", details };
+    try { assertDeliveryCheck(role, allowed ?? undefined, contract, [receipt]); }
+    catch (failure) {
+      if (!(failure instanceof MissingSections)) throw failure;
+      missing = failure.sections;
+      error = failure.message;
+    }
+    options.publish({ ...receipt, content: JSON.stringify({ ...report, ok: !error, missing }) });
+  } catch (failure) {
+    options.publish({ ...step, status: "failed", content: failure instanceof Error ? failure.message : "Signoff failed" });
+    throw failure;
+  }
+  const finishedAt = new Date().toISOString();
+  return { ...task, finishedAt, status: error ? "failed" : "completed", error,
+    delivery: { status: error ? "missing" : "ready", assessedAt: finishedAt, files: [], missing: [], artifacts: [],
+      audit: { ...report, missing } } };
 }

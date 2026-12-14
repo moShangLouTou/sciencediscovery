@@ -25,7 +25,7 @@ const roles = ["literature-searcher", "evidence-extractor", "code-engineer", "re
 function extension(reviewer: string) {
   return `# Research team with delivery signoff
 Load the built-in science-research-team SKILL.md and read its references/workflow.md completely (via read_file on $SCIENCEDISCOVERY_SKILLS_DIR/science-research-team/references/workflow.md when mounted, or the resource paths returned by read_skill). Follow that workflow, including analysis-principles.md and its five built-in specialists; do not replace the workflow with your own or do their work yourself. Knowledge must feed data. max_engineer_evaluator_iterations=3 per analysis branch. Pass revision guidance verbatim.
-This managed extension adds delivery signoff AFTER report-writer finishes and BEFORE final delivery. The host dispatches specialistId=${reviewer} with the exact FULL final report text, artifact ID and version ID. Do not summarize the text. Return the checker's actual ok/missing conclusion with the final report. If the report changes, audit the new version again. Never claim a missing/failed audit passed.
+This managed extension adds delivery signoff AFTER report-writer finishes and BEFORE final delivery. The host directly invokes the sole checker of specialistId=${reviewer} with the exact FULL final report text and records its artifact ID and version ID. Do not summarize the text. Return the checker's actual ok/missing conclusion with the final report. If the report changes, audit the new version again. Never claim a missing/failed audit passed.
 Select the built-in workflow's knowledge, comparative-data and report profiles with task.workflow on the initial dispatch, following its normal product instructions. This extension declares only the additional delivery signoff; the built-in workflow owns scientific stage enforcement.
 For machine-readable delivery in this test, declare these final artifacts (normal platform artifact handoff, not transient /tmp paths):
 - literature_sources.json: {sources:[{id,title,doi?,pmid?,url?}]} from literature-searcher. Retain the normal source metadata as well.
@@ -196,7 +196,11 @@ test("TC-E2E-01 research team with custom Specialist and MCP signoff", { tag: ["
     const missingRoles = roles.map(role => `builtin-${role}`).filter(id => !completedRoles.has(id));
     const finalReport = required.found.get("evidence_brief.md");
     const auditedFinalReport = finalReport !== undefined && checker.calls.some(call => call.report_text === finalReport.text && call.result.ok);
-    const reviewerCompleted = specialist !== undefined && completedRoles.has(specialist);
+    const reviewerCompleted = specialist !== undefined && children.some(child =>
+      (child.input?.specialistId ?? child.specialistId) === specialist && child.status === "completed" && child.turnCount === 0
+      && child.delivery?.audit?.versionId && child.delivery.audit.missing?.length === 0
+      && child.steps.some((step: { kind: string; toolName?: string; status: string }) =>
+        step.kind === "tool" && step.toolName === toolName && step.status === "completed"));
     metrics.required_roles = { missing: missingRoles };
     metrics.signoff = { reviewer_completed: reviewerCompleted, final_report_audited: auditedFinalReport };
     if (!metrics.budget_exceeded && (missingRoles.length || !reviewerCompleted || !auditedFinalReport)) {

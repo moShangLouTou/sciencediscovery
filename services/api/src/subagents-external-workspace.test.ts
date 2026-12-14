@@ -25,7 +25,7 @@ import { SessionStore } from "./store.js";
 import { createSubagentFilesTool, prepareSubagentHandoff, validateSubagentStructuredResult } from "./subagents/index.js";
 import { normalizePersistedSubagent, normalizeSubagentInputSources } from "./store/subagents.js";
 import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, prepareAnalysisPreflight } from "./agent-run/analysis-preflight.js";
-import { createAnalysisDispatcher } from "./agent-run/analysis-dispatch.js";
+import { createAnalysisDispatcher, createWorkflowDispatcher } from "./agent-run/analysis-dispatch.js";
 import { VersionStore } from "@sciencediscovery/cas";
 import { finalizeStructuredResult } from "./agent-run/structured-finalization.js";
 import { implementationFiles, prepareAnalysisDelivery, sealAnalysisBundle, workspaceOutputFiles } from "./agent-run/analysis-delivery.js";
@@ -684,11 +684,10 @@ test("host-run stages pass the ordinary guards and pin the same evidence as a le
     after: new Map([["builtin-code-engineer", ["builtin-evidence-extractor"]], ["builtin-result-evaluator", ["builtin-code-engineer"]]]),
     analysisPreflight: { engineerId: "builtin-code-engineer", reviewerId: "builtin-result-evaluator" } };
   const get = (id: string) => store.getSubagent(session.id, id);
+  const dispatchWorkflow = createWorkflowDispatcher(store, session.id, scope);
   /** Everything the runner does before a child starts: guards, delivery preparation, the record and its handoff. */
   async function start(input: SubagentInput, host: boolean): Promise<Subagent> {
-    const tasks = store.listSubagentStates(session.id, scope);
-    const routed = createAnalysisDispatcher()({ input, role: input.specialistId, tasks, scope, contract, getTask: get, publishedPaths: () => [], host, admitted: true });
-    const prepared = await prepareAnalysisDelivery(store, session.id, routed, input.specialistId, contract, tasks);
+    const prepared = await dispatchWorkflow(controller, contract, input, { host });
     const task = await store.createSubagent(session.id, "run", prepared);
     const handoff = await prepareSubagentHandoff(store, session.id, task.id, prepared);
     assertPlanningInputs(prepared, handoff);
@@ -707,8 +706,8 @@ test("host-run stages pass the ordinary guards and pin the same evidence as a le
     return first;
   };
 
-  const lead = controller.admit({ specialistId: "builtin-code-engineer", description: "Plan", prompt: "Inspect parent.csv and data.csv",
-    inputPaths: ["parent.csv"], inputSources: [{ subagentId: source.id, paths: ["data.csv"] }] });
+  const lead: SubagentInput = { specialistId: "builtin-code-engineer", description: "Plan", prompt: "Inspect parent.csv and data.csv",
+    inputPaths: ["parent.csv"], inputSources: [{ subagentId: source.id, paths: ["data.csv"] }] };
   const plan = await start(lead, false);
   assert.equal(plan.input.analysisPhase, "plan");
   const checks = Object.fromEntries(["measure", "exposure", "population", "time_horizon", "units", "useful_statistics", "independence"].map(name => [name, "PASS"]));
@@ -753,8 +752,8 @@ test("host-run stages pass the ordinary guards and pin the same evidence as a le
   assert.deepEqual(controller.state()?.nextActions, [{ kind: "implement", planTaskId: revised.id, planReviewTaskId: approval.id, automatic: false }]);
 
   // The first implementation is the lead's call; a guessed review reference is replaced by the accepted one.
-  const implement = controller.admit({ specialistId: "builtin-code-engineer", analysisPhase: "implement", description: "Implement",
-    prompt: "Use the approved evidence", planReviewTaskId: "guessed-review" });
+  const implement: SubagentInput = { specialistId: "builtin-code-engineer", analysisPhase: "implement", description: "Implement",
+    prompt: "Use the approved evidence", planReviewTaskId: "guessed-review" };
   const implementation = await start(implement, false);
   assert.equal(implementation.input.planReviewTaskId, approval.id);
   assert.equal(await read(implementation, "parent.csv"), "value\n10\n");
@@ -775,8 +774,8 @@ test("host-run stages pass the ordinary guards and pin the same evidence as a le
   };
   await seal(implementation);
   const before = store.listSubagentStates(session.id, scope).length;
-  assert.throws(() => controller.admit({ ...implement, description: "Publish implementation outputs",
-    inputSources: [{ subagentId: "wrong-workspace", paths: ["results.csv"] }] }), /not due/);
+  await assert.rejects(start({ ...implement, description: "Publish implementation outputs",
+    inputSources: [{ subagentId: "wrong-workspace", paths: ["results.csv"] }] }, false), /not due/);
   assert.equal(store.listSubagentStates(session.id, scope).length, before);
 
   // Evaluation, repair and the second evaluation run without the lead and use the sealed version, not the live files.

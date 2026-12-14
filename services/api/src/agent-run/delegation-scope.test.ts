@@ -126,9 +126,14 @@ test("the user's request reaches only the roles of an active workflow, apart fro
   assert.match(context, /the source of the scientific objective and of the user's constraints/);
   assert.match(context, /is not an acceptance condition\./);
   assert.ok(context.endsWith(REQUEST), "the request is passed on unchanged");
-  const long = originalRequestContext(searcher, contract, "甲".repeat(20_000))!;
-  assert.match(long, /\n\[Truncated by the host; 16000 characters omitted\.\]$/, "a long request is cut and says so");
-  assert.equal(long.split("甲").length - 1, 4_000, "a long request cannot push an expert's run over the runtime's input limit");
+  const coordinated = { ...contract, required: [searcher, "builtin-evidence-extractor"] };
+  const request = "甲".repeat(19_900) + "Only prospective cohorts";
+  assert.ok(originalRequestContext(searcher, coordinated, request)?.endsWith(request));
+  const long = originalRequestContext(searcher, coordinated, "甲".repeat(40_000) + "END")!;
+  assert.match(long, /Truncated by the host: 20003 characters omitted/);
+  assert.ok(long.endsWith("END"));
+  const ordinary = originalRequestContext(searcher, { ...contract, required: [searcher] }, "甲".repeat(20_000))!;
+  assert.equal(ordinary.split("甲").length - 1, 4_000);
 });
 
 test("a required role is told what it owes and what belongs to the other required roles", () => {

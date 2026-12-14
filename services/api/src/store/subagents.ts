@@ -46,7 +46,8 @@ function normalizeDelivery(value: unknown): Subagent["delivery"] {
   return {
     ...(isRecord(value.audit) && typeof value.audit.writerId === "string" && typeof value.audit.artifactId === "string"
       && typeof value.audit.versionId === "string" && typeof value.audit.hash === "string"
-      ? { audit: { writerId: value.audit.writerId, artifactId: value.audit.artifactId, versionId: value.audit.versionId, hash: value.audit.hash } } : {}),
+      ? { audit: { writerId: value.audit.writerId, artifactId: value.audit.artifactId, versionId: value.audit.versionId, hash: value.audit.hash,
+        ...(Array.isArray(value.audit.missing) ? { missing: deliveryPaths(value.audit.missing, 32, 500) } : {}) } } : {}),
     ...(isRecord(value.publication) ? { publication: {
       required: deliveryPaths(value.publication.required, 50, 2000), published: deliveryPaths(value.publication.published, 50, 2000),
       missing: deliveryPaths(value.publication.missing, 50, 2000),

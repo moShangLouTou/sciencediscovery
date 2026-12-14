@@ -210,11 +210,12 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
       const failures = tasks.slice(tasks.indexOf(writer) + 1).filter(task => workflowRole(task) === role
         && (task.status === "failed" || task.status === "timed_out"));
       const last = failures.at(-1);
-      if (last?.error?.includes("deliverable_check reported missing sections")) {
+      const missing = last?.delivery?.audit?.missing;
+      if (last && missing?.length && last.delivery?.audit?.writerId === writer.id) {
         const revisions = tasks.filter(task => workflowRole(task) === "builtin-report-writer" && delivered(task));
         const attempted = tasks.slice(tasks.indexOf(writer) + 1).some(task => workflowRole(task) === "builtin-report-writer");
         if (revisions.length >= 2 || attempted) blockers.push(taskFailed(role, last, "report correction"));
-        else actions.push({ kind: "correct_report", role: "builtin-report-writer", writerId: writer.id, reason: last.error });
+        else actions.push({ kind: "correct_report", role: "builtin-report-writer", writerId: writer.id, reason: JSON.stringify({ missingSections: missing }) });
       } else if (last && failures.length >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(role, last, "report signoff"));
       else actions.push({ kind: "verify_report", role, writerId: writer.id });
       continue;
