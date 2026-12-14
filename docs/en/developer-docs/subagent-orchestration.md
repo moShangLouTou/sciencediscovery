@@ -192,7 +192,7 @@ Execution and delivery are separate facts. When a task ends, the host assesses w
 
 | Role in the active contract | Assessment | Ready when |
 | --- | --- | --- |
-| `builtin-literature-searcher`, `builtin-evidence-extractor` | Host-owned delivery result: coverage, delivered files and missing outputs | Every declared file exists in the workspace snapshot; or the role reports INSUFFICIENT |
+| `builtin-literature-searcher`, `builtin-evidence-extractor` | Host-owned delivery result: coverage, delivered files and missing outputs | Every declared file exists in the workspace snapshot and no requested file is missing; or, with nothing requested missing, the role reports INSUFFICIENT |
 | `builtin-code-engineer`, implementation with `analysis_preflight` | Sealed package | The manifest was sealed |
 | `builtin-code-engineer`, `builtin-report-writer` (other workflows) | Structure | An Artifact or an output file was delivered |
 | Custom roles | None | The task ended normally |
@@ -205,4 +205,6 @@ The lead still writes the objective of the first grouping plan, the first implem
 
 Every task result of an active workflow carries a `workflow` object: the stage, the stages the host ran, the next allowed step with one instruction, and any blocker. The completion check runs due stages itself before it returns feedback to the lead.
 
-An incomplete delivery is resumed once: the host continues the same task on its saved context for up to 20 model turns and asks only for the missing files. A second incomplete delivery is reported as a blocker instead of being resumed again.
+An incomplete delivery is resumed once: the host continues the same task on its saved context for up to 20 model turns and asks only for the missing files. A second incomplete delivery is reported as a blocker instead of being resumed again. INSUFFICIENT describes the evidence, not the work: it never stands for a file that was asked for and not written, and it is reported for a role only while it is that role's latest delivery.
+
+A refused `task` call reaches the lead together with the stages that may still be dispatched, or with the instruction to stop and report the blockers.

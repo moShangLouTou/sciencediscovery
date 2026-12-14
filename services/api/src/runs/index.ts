@@ -224,11 +224,11 @@ import { createConfigurationAgentTools } from "../configuration/agent-tools.js";
 import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestrators.js";
 import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress } from "../agent-run/research-progress.js";
 import { assertDeliveryCheck, prepareAnalysisDelivery, researchRoleContext, sealAnalysisBundle, workspaceOutputFiles } from "../agent-run/analysis-delivery.js";
-import { assessDelivery, deliveryManifestRole, withDeliveryManifest } from "../agent-run/delivery-contract.js";
+import { assessDelivery, deliveredManifest, deliveryManifestRole, withDeliveryManifest } from "../agent-run/delivery-contract.js";
 import { createAnalysisDispatcher, createDispatchFailureGuard } from "../agent-run/analysis-dispatch.js";
 import { selectedWorkflowContract, workflowRunIds } from "../agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "../agent-run/workflow-state.js";
-import { createWorkflowController, workflowAdvanceFeedback } from "../agent-run/workflow-controller.js";
+import { createWorkflowController, workflowAdvanceFeedback, workflowRefusalGuidance } from "../agent-run/workflow-controller.js";
 import { finalizeStructuredResult } from "../agent-run/structured-finalization.js";
 import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs } from "../agent-run/analysis-preflight.js";
 import { availableWorkflowProfiles, createWorkflowActivation, type WorkflowProfiles } from "../agent-run/workflow-profiles.js";
@@ -2893,7 +2893,12 @@ async function executeAgentRun(
               .filter(artifact => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)
               .map(artifact => ({ artifactId: artifact.id, version: artifact.currentVersion })),
           }, workflowContract);
-          if (delivery) subagent = { ...subagent, delivery };
+          if (delivery) {
+            subagent = { ...subagent, delivery };
+            // The lead reads the manifest to hand files to the next stage; it must not name a file that is not there.
+            const manifest = deliveredManifest(subagent, delivery.files);
+            if (manifest) subagent = { ...subagent, structuredResult: manifest };
+          }
         }
         if (subagent.resultValidation?.status === "failed") {
           subagent = {
@@ -3025,8 +3030,12 @@ async function executeAgentRun(
     const current = workflowController.state();
     if (!current) return undefined;
     const executed = "value" in attempt ? attempt.value?.executed ?? [] : [];
-    // A refused call is reported as refused unless the host ran the stage that was due instead.
-    if (outcome.error && !executed.length) return undefined;
+    // A refused call is reported as refused unless the host ran the stage that was due instead. The
+    // refusal then carries what the workflow still allows, so the lead stops trying stages that are not due.
+    if (outcome.error && !executed.length) {
+      if (outcome.error instanceof Error && "fatal" in outcome.error) return undefined;
+      throw new Error(workflowRefusalGuidance(current, message(outcome.error)));
+    }
     const note = [
       outcome.error ? `The task call was not dispatched: ${message(outcome.error)}` : "",
       "error" in attempt ? `A due host stage could not start: ${attempt.error}` : "",

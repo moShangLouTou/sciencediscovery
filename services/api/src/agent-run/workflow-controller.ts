@@ -279,6 +279,29 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
 
 export type WorkflowController = ReturnType<typeof createWorkflowController>;
 
+/**
+ * A refused call reaches the lead together with what the workflow still allows. Without it the lead
+ * keeps trying stages that are not due: on 2026-12-14 it made thirteen refused calls after the third
+ * grouping plan was rejected.
+ */
+export function workflowRefusalGuidance(current: WorkflowState, reason: string): string {
+  const allowed = current.nextActions.filter(action => !automaticAction(action));
+  const stages = allowed.map(action => `${describeStage(action)}: ${workflowInstruction(action)}`);
+  return [
+    reason,
+    `Workflow stage: ${current.stage}.`,
+    current.blockers.length ? `Blockers: ${JSON.stringify(current.blockers)}` : "",
+    current.activeTasks.length ? `Task(s) ${current.activeTasks.join(", ")} are still running. Wait for them; the host runs the stage that follows.` : "",
+    stages.length
+      ? `The only stage(s) you may dispatch now: ${stages.join(" | ")}`
+      : "No workflow stage can be dispatched now. Do not call task again, do not change the workflow stages and do not do the experts' work yourself. Report the current stage and the blockers above to the user.",
+  ].filter(Boolean).join("\n");
+}
+
+function describeStage(action: WorkflowAction): string {
+  return action.kind === "dispatch" || action.kind === "write_report" ? `${action.kind} (${action.role})` : action.kind;
+}
+
 /** Returned by the completion check after the host ran due stages, so the lead continues from their results. */
 export function workflowAdvanceFeedback(advance: WorkflowAdvance, controller: WorkflowController): string {
   return `The host ran ${advance.executed.length} workflow stage(s) that needed no decision: `

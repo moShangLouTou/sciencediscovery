@@ -13,7 +13,7 @@ import { normalizePersistedSubagent } from "../store/subagents.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 import { selectedWorkflowContract } from "./workflow-contract.js";
 import { automaticAction } from "./workflow-state.js";
-import { createWorkflowController, type WorkflowController, type WorkflowControllerOptions } from "./workflow-controller.js";
+import { createWorkflowController, workflowRefusalGuidance, type WorkflowController, type WorkflowControllerOptions } from "./workflow-controller.js";
 import { assessDelivery } from "./delivery-contract.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
@@ -336,6 +336,26 @@ test("a delivery resume keeps the task's history and handoff, restarts only its 
   assert.equal("structuredResult" in resumed, false, "an older result cannot look current if this leg fails");
   assert.equal("resultValidation" in resumed, false);
   assert.equal(reopenSubagentForRedelivery({ ...resumed, status: "completed" }, 20).redeliveries, 2);
+});
+
+test("a refused call tells the lead what may still be dispatched, or to stop", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  const open = workflowRefusalGuidance(h.controller.state()!, "Workflow stage builtin-result-evaluator requires completed experts");
+  assert.match(open, /^Workflow stage builtin-result-evaluator requires completed experts\n/);
+  assert.match(open, /The only stage\(s\) you may dispatch now: implement: Call task with specialistId of the analysis engineer/);
+  // Three reviewed plans without approval: nothing may be dispatched, and the lead must not keep trying.
+  await h.put(implementation("impl"));
+  const blocked = h.controller.state()!;
+  blocked.nextActions.length = 0;
+  blocked.blockers.push({ kind: "plan_attempts_exhausted", detail: "Three grouping plans were reviewed without approval." });
+  const stopped = workflowRefusalGuidance(blocked, "Analysis preflight exhausted three validated planning attempts");
+  assert.match(stopped, /Blockers: \[\{"kind":"plan_attempts_exhausted"/);
+  assert.match(stopped, /No workflow stage can be dispatched now\. Do not call task again, do not change the workflow stages[\s\S]*Report the current stage and the blockers above to the user\.$/);
+  const running = { ...blocked, nextActions: [{ kind: "review_plan" as const, planTaskId: "plan-1" }], blockers: [], activeTasks: ["plan-1"] };
+  assert.match(workflowRefusalGuidance(running as typeof blocked, "Wait"), /Task\(s\) plan-1 are still running\. Wait for them; the host runs the stage that follows\./);
+  assert.doesNotMatch(workflowRefusalGuidance(running as typeof blocked, "Wait"), /may dispatch now/, "a host-run stage is never something the lead dispatches");
 });
 
 test("without an active workflow every call is the lead's own", async context => {

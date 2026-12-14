@@ -278,7 +278,7 @@ subagents/<subagentId>/
 
 | 激活合同中的角色 | 评估方式 | 就绪条件 |
 | --- | --- | --- |
-| `builtin-literature-searcher`、`builtin-evidence-extractor` | 宿主拥有的交付结果：覆盖结论、已交付文件和缺失输出 | 声明的每个文件都存在于工作区快照中；或角色报告 INSUFFICIENT |
+| `builtin-literature-searcher`、`builtin-evidence-extractor` | 宿主拥有的交付结果：覆盖结论、已交付文件和缺失输出 | 声明的每个文件都存在于工作区快照中，且没有缺失的被要求文件；或在被要求的文件都不缺失时，角色报告 INSUFFICIENT |
 | `builtin-code-engineer`，带 `analysis_preflight` 的实现 | 封存包 | manifest 已封存 |
 | `builtin-code-engineer`、`builtin-report-writer`（其他工作流） | 结构检查 | 交付了 Artifact 或输出文件 |
 | 自定义角色 | 不评估 | 任务正常结束 |
@@ -291,4 +291,6 @@ subagents/<subagentId>/
 
 激活工作流中的每个 task 结果都带有 `workflow` 对象：当前阶段、宿主已执行的阶段、下一步允许的动作及其调用说明，以及阻塞项。完成检查先把到期的阶段执行完，再向主 Agent 返回反馈。
 
-交付不完整时续跑一次：宿主在同一任务已保存的上下文上继续，最多 20 轮，只要求补写缺失的文件。第二次仍不完整时报告为阻塞项，不再续跑。
+交付不完整时续跑一次：宿主在同一任务已保存的上下文上继续，最多 20 轮，只要求补写缺失的文件。第二次仍不完整时报告为阻塞项，不再续跑。INSUFFICIENT 描述的是证据，而不是工作进度：它不能代替被要求却没有写出的文件；并且只有当它是该角色最近一次交付时才会被报告。
+
+被拒绝的 `task` 调用会连同仍可派发的阶段一起返回给主 Agent；没有可派发的阶段时，返回的提示是停止并向用户报告阻塞项。

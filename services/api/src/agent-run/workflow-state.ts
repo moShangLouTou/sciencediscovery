@@ -221,20 +221,23 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
       ? { kind: "write_report", role, implementationId: evaluation.delivery!.implementationId!, digest: evaluation.delivery!.digest!, evaluationId: evaluation.id }
       : { kind: "dispatch", role });
   }
-  for (const task of completed) {
+  // Only what a role delivered last counts. An earlier task of the same role may have concluded INSUFFICIENT
+  // and been superseded; on 2026-12-14 that stale conclusion disabled every host-run stage of the run.
+  const current = new Map(completed.map(task => [workflowRole(task), task]));
+  for (const task of current.values()) {
     if (task.delivery?.coverage === "INSUFFICIENT" && !task.delivery.files?.length) {
       blockers.push({ kind: "evidence_insufficient", role: workflowRole(task), taskId: task.id,
         detail: `${workflowRole(task)} task ${task.id} concluded that no usable evidence is available. Narrow the question, supply other sources, or report the gap; do not repeat the same request.` });
     }
   }
-  // An explicit no-evidence conclusion is a decision point: nothing downstream may start on its own.
-  const decided = blockers.some(blocker => blocker.kind === "evidence_insufficient");
+  // An explicit no-evidence conclusion is a decision for the lead at the next stage it authors. Once it
+  // has decided to continue, the stages that follow still need no decision and still run by themselves.
   return {
     stage: stageLabel(actions, pendingRoles),
     pendingRoles,
     completed,
     activeTasks: tasks.filter(task => task.status === "running").map(task => task.id),
-    nextActions: decided ? actions.filter(action => !automaticAction(action)) : actions,
+    nextActions: actions,
     blockers,
   };
 }

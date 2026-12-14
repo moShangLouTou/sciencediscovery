@@ -77,12 +77,28 @@ test("a second incomplete delivery after the automatic resume is a blocker, not 
   assert.equal(state.blockers[0]?.kind, "delivery_incomplete");
 });
 
-test("an explicit no-evidence conclusion counts as delivered but stops automatic progress for a decision", () => {
+test("an explicit no-evidence conclusion counts as delivered and is reported; it does not switch off host-run stages", () => {
   const state = deriveWorkflowState(contract(), [task("search", searcher, { delivery: { status: "ready", files: [], coverage: "INSUFFICIENT" } })]);
   assert.ok(state);
   assert.equal(state.pendingRoles.includes(searcher), false);
   assert.equal(state.blockers[0]?.kind, "evidence_insufficient");
-  assert.deepEqual(state.nextActions, [{ kind: "dispatch", role: extractor }]);
+  assert.deepEqual(state.nextActions, [{ kind: "dispatch", role: extractor }], "the next stage is still the lead's decision");
+  // Once the lead decides to continue, the review of its plan needs no decision and still runs by itself.
+  const continued = deriveWorkflowState(contract(), [task("search", searcher, { delivery: { status: "ready", files: [], coverage: "INSUFFICIENT" } }),
+    ready("extract", extractor), plan("plan-1")]);
+  assert.equal(continued?.nextActions[0]?.kind, "review_plan");
+  assert.equal(automaticAction(continued!.nextActions[0]!), true);
+});
+
+test("a no-evidence conclusion that a later delivery superseded is not reported", () => {
+  // The 2026-12-14 23:58 run: one extraction concluded INSUFFICIENT with no file, a later one delivered the table.
+  const state = deriveWorkflowState(contract(), [
+    task("extract-1", extractor, { delivery: { status: "ready", files: [], coverage: "INSUFFICIENT" } }),
+    task("extract-2", extractor, { delivery: { status: "ready", files: ["evidence_table.csv"], coverage: "PARTIAL" } }),
+  ]);
+  assert.deepEqual(state?.blockers, []);
+  assert.equal(state?.nextActions.some(action => action.kind === "plan"), true, "the analysis may start on the delivered table");
+  assert.equal(state?.nextActions.some(action => "role" in action && action.role === extractor), false, "the extraction is no longer owed");
 });
 
 test("records written before delivery contracts existed still count as finished", () => {

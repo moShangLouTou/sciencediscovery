@@ -10,7 +10,7 @@ import type { Subagent } from "@sciencediscovery/schema";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
 import { normalizeSubagentBrief } from "../subagent-brief.js";
 import { workspaceOutputFiles } from "./analysis-delivery.js";
-import { assessDelivery, deliveryManifestRole, redeliveryPrompt, withDeliveryManifest } from "./delivery-contract.js";
+import { assessDelivery, deliveredManifest, deliveryManifestRole, redeliveryPrompt, withDeliveryManifest } from "./delivery-contract.js";
 import type { WorkflowContract } from "./workflow-contract.js";
 import { selectedWorkflowContract } from "./workflow-contract.js";
 
@@ -50,9 +50,15 @@ test("a package-delivering role ends with the host delivery result and keeps its
   assert.ok(prepared.brief);
   assert.equal(prepared.brief.goal, "Verified sources");
   assert.deepEqual(prepared.brief.constraints, ["2020-2025 only"]);
-  assert.deepEqual(prepared.brief.outputRequirements.map(item => item.slice(0, 40)), ["Write the complete package to the worksp", "Return only the host delivery result: ex"]);
+  assert.deepEqual(prepared.brief.outputRequirements.map(item => item.slice(0, 40)), ["literature_sources.json",
+    "Write the complete package to the worksp", "Return only the host delivery result: ex"]);
   assert.equal(prepared.prompt, "Find sources");
   assert.deepEqual(Object.keys(prepared.brief.outputJsonSchema?.properties as object).sort(), ["files", "missing", "status", "summary"]);
+  // The lead's own requirements stay: a bare path among them is an output the host checks.
+  const named = withDeliveryManifest({ description: "Extract", prompt: "Extract", specialistId: extractor,
+    brief: { goal: "Table", constraints: ["Traceable"], collaborationRules: ["Report gaps"], outputRequirements: ["evidence_table.csv", "Use 26 columns"] } });
+  assert.deepEqual(named.brief?.outputRequirements.slice(0, 2), ["evidence_table.csv", "Use 26 columns"]);
+  assert.equal(named.brief?.outputRequirements.length, 4);
   assert.doesNotThrow(() => normalizeSubagentBrief(prepared.brief), "the host result stays within the public Brief limits");
   const bare = withDeliveryManifest({ description: "Extract effect sizes", prompt: "Extract", specialistId: extractor });
   assert.equal(bare.brief?.goal, "Extract effect sizes");
@@ -84,10 +90,28 @@ test("a delivered package is ready; an absent requested output makes it partial;
   assert.deepEqual(nothing?.files, []);
 });
 
-test("an explicit no-evidence conclusion is delivered; a declared file that does not exist is not", () => {
+test("an explicit no-evidence conclusion is delivered unless a file that was asked for is missing", () => {
   const insufficient = assessDelivery(task(searcher, { result: manifest("INSUFFICIENT", []) }), facts([]), contract);
   assert.equal(insufficient?.status, "ready");
   assert.equal(insufficient?.coverage, "INSUFFICIENT");
+  // The 2026-12-14 23:58 run: an extraction reported INSUFFICIENT because it ran out of turns before
+  // writing its three files, first after staging its sources and then without any file at all.
+  const table = ["evidence_table.csv", "extraction_notes.md", "extraction_gaps.md"];
+  const staged = assessDelivery(task(extractor, { result: manifest("INSUFFICIENT", ["extraction/txt/barnes2020.txt"], table) }),
+    facts(["extraction/txt/barnes2020.txt"]), contract);
+  assert.equal(staged?.status, "partial");
+  const nothing = assessDelivery(task(extractor, { result: manifest("INSUFFICIENT", [], table) }), facts([]), contract);
+  assert.deepEqual(nothing?.status, "missing");
+  assert.deepEqual(nothing?.missing, table);
+  const named = { goal: "Table", constraints: ["Traceable"], collaborationRules: ["Report gaps"], outputRequirements: ["evidence_table.csv"] };
+  assert.equal(assessDelivery(task(extractor, { brief: named, result: manifest("INSUFFICIENT", ["notes.md"]) }), facts(["notes.md"]), contract)?.status,
+    "partial", "INSUFFICIENT never excuses a requested file");
+  // Prose gaps are not undelivered files: this search delivered its package.
+  const search = assessDelivery(task(searcher, { result: manifest("PARTIAL", ["literature_sources.jsonl", "source_package_brca1.md"],
+    ["Any UK Biobank BRCA1 breast-cancer OR/HR", "Full author/title metadata for Ann Oncol 2025"]) }),
+    facts(["literature_sources.jsonl", "source_package_brca1.md"]), contract);
+  assert.equal(search?.status, "ready");
+  assert.equal(search?.coverage, "PARTIAL");
   const phantom = assessDelivery(task(extractor, { result: manifest("SUFFICIENT", ["data/evidence.json", "coverage.md"]) }), facts(["coverage.md"]), contract);
   assert.equal(phantom?.status, "partial");
   assert.deepEqual(phantom?.files, ["coverage.md"]);
@@ -98,6 +122,15 @@ test("an explicit no-evidence conclusion is delivered; a declared file that does
   assert.equal(gap?.status, "ready");
   assert.deepEqual(gap?.missing, ["abstracts for two sources"]);
   assert.equal(assessDelivery(task(extractor, { status: "failed", result: manifest("SUFFICIENT", []) }), facts([]), contract), undefined);
+});
+
+test("the manifest the lead reads moves a file that was never written to missing", () => {
+  const extractor = task("builtin-evidence-extractor", { result: manifest("PARTIAL", ["analysis/input/evidence_table.csv", "analysis/input/extraction_gaps.md"]) });
+  // The next stage was handed extraction_gaps.md and failed before its first turn.
+  const truthful = deliveredManifest(extractor, ["analysis/input/evidence_table.csv"]);
+  assert.deepEqual(truthful?.files, ["analysis/input/evidence_table.csv"]);
+  assert.deepEqual(truthful?.missing, ["analysis/input/extraction_gaps.md"]);
+  assert.equal(deliveredManifest(extractor, ["analysis/input/evidence_table.csv", "analysis/input/extraction_gaps.md"]), undefined);
 });
 
 test("file-delivering roles are checked structurally and custom roles keep their own contract", () => {

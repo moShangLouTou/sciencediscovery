@@ -28,6 +28,11 @@ const DELIVERY_SCHEMA: JsonSchema = {
   },
 };
 
+/** A reported gap that is a bare relative file path names a file that was asked for and not written. */
+function filePath(item: string): boolean {
+  return item.length <= 200 && !/\s/.test(item) && !item.startsWith("/") && /\.[A-Za-z0-9]{1,10}$/.test(item);
+}
+
 /** Only a role the active contract requires gets a host contract; a custom role keeps its own. */
 export function deliveryManifestRole(role: string | undefined, contract: WorkflowContract | undefined): boolean {
   return !!role && !!contract?.required.includes(role) && MANIFEST_ROLES.has(role);
@@ -40,7 +45,9 @@ export function withDeliveryManifest(input: SubagentInput): SubagentInput {
     constraints: ["Use the stated criteria and source restrictions. Never invent a source quota or a minimum number of results."],
     collaborationRules: ["Report evidence gaps honestly."],
     ...input.brief,
+    // The caller's own requirements stay: a bare file path among them is an output the host will check.
     outputRequirements: [
+      ...(input.brief?.outputRequirements ?? []).slice(0, 18),
       "Write the complete package to the workspace before the final response. Files that exist only in your answer are not delivered.",
       "Return only the host delivery result: existing package paths, requested outputs you could not produce, and your coverage. This supersedes conflicting response formats.",
     ],
@@ -58,6 +65,19 @@ export function redeliveryPrompt(missing: readonly string[]): string {
     + "If no usable evidence was found, write nothing more and return status INSUFFICIENT with the reason. "
     + "Verify the files exist, then return the host delivery result again: the existing package paths, anything still missing and your coverage.\nOutput schema:\n"
     + JSON.stringify(DELIVERY_SCHEMA);
+}
+
+/**
+ * The manifest as the lead should read it: a file the role listed but never wrote moves to `missing`,
+ * so nobody hands a path that does not exist to the next stage.
+ */
+export function deliveredManifest(task: Subagent, files: readonly string[]): Record<string, unknown> | undefined {
+  const result = task.structuredResult;
+  if (!record(result) || !Array.isArray(result.files) || !Array.isArray(result.missing)) return undefined;
+  const declared = strings(result.files, 50, 2000);
+  const absent = declared.filter(path => !files.includes(path));
+  if (!absent.length) return undefined;
+  return { ...result, files: [...files], missing: [...new Set([...absent, ...strings(result.missing, 20, 500)])].slice(0, 20) };
 }
 
 export interface DeliveryFacts {
@@ -104,13 +124,17 @@ export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: W
     const declared = strings(result.files, 50, 2000);
     // A path the manifest names but the workspace lacks is an undelivered file, not a delivered one.
     const files = declared.filter(exists);
-    const undelivered = [...new Set([...requested.filter(path => !exists(path)), ...declared.filter(path => !exists(path))])];
+    const reported = strings(result.missing, 20, 500);
+    const undelivered = [...new Set([...requested.filter(path => !exists(path)), ...declared.filter(path => !exists(path)),
+      ...reported.filter(filePath)])];
     const coverage = COVERAGE.has(String(result.status)) ? result.status as NonNullable<SubagentDelivery["coverage"]> : undefined;
-    // An explicit no-evidence conclusion is a delivered answer; silence with no file is not.
-    const delivered = files.length > 0 || coverage === "INSUFFICIENT";
-    return { ...base, status: delivered ? (undelivered.length ? "partial" : "ready") : "missing", files,
-      // Gaps the role reports itself are kept for the reader; only absent files make a delivery incomplete.
-      missing: [...new Set([...undelivered, ...strings(result.missing, 20, 500)])].slice(0, 20),
+    // INSUFFICIENT can stand for a package that was never needed. It never stands for a file that was asked
+    // for: on 2026-12-14 a task reported INSUFFICIENT because it ran out of turns before writing its table.
+    const complete = undelivered.length === 0;
+    const delivered = complete && (files.length > 0 || coverage === "INSUFFICIENT");
+    return { ...base, status: !delivered ? (files.length ? "partial" : "missing") : "ready", files,
+      // Gaps the role reports in prose are kept for the reader; only absent files make a delivery incomplete.
+      missing: [...new Set([...undelivered, ...reported])].slice(0, 20),
       ...(coverage ? { coverage } : {}),
       ...(declared.length !== files.length ? { note: `${declared.length - files.length} declared file(s) do not exist in the workspace: ${declared.filter(path => !exists(path)).slice(0, 5).join(", ")}` } : {}),
     };
