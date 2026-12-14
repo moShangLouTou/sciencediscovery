@@ -28,9 +28,13 @@ const DELIVERY_SCHEMA: JsonSchema = {
   },
 };
 
-/** A reported gap that is a bare relative file path names a file that was asked for and not written. */
+/**
+ * A reported gap that is a bare relative file path names a file that was asked for and not written.
+ * A URL, a DOI or any other scheme-prefixed identifier is a source that could not be read, not an output.
+ */
 function filePath(item: string): boolean {
-  return item.length <= 200 && !/\s/.test(item) && !item.startsWith("/") && /\.[A-Za-z0-9]{1,10}$/.test(item);
+  return item.length <= 200 && !/[\s:]/.test(item) && !item.startsWith("/") && !/^10\.\d{4,9}\//.test(item)
+    && /\.[A-Za-z0-9]{1,10}$/.test(item);
 }
 
 /** Only a role the active contract requires gets a host contract; a custom role keeps its own. */
@@ -42,9 +46,11 @@ export function deliveryManifestRole(role: string | undefined, contract: Workflo
 export function withDeliveryManifest(input: SubagentInput): SubagentInput {
   return { ...input, brief: {
     goal: input.description,
-    constraints: ["Use the stated criteria and source restrictions. Never invent a source quota or a minimum number of results."],
-    collaborationRules: ["Report evidence gaps honestly."],
     ...input.brief,
+    // The host rules are appended, never replaced: the caller's own constraints do not lift them.
+    constraints: [...(input.brief?.constraints ?? []).slice(0, 19),
+      "Use the stated criteria and source restrictions. Never invent a source quota or a minimum number of results."],
+    collaborationRules: [...(input.brief?.collaborationRules ?? []).slice(0, 11), "Report evidence gaps honestly."],
     // The caller's own requirements stay: a bare file path among them is an output the host will check.
     outputRequirements: [
       ...(input.brief?.outputRequirements ?? []).slice(0, 18),

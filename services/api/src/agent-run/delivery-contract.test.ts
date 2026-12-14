@@ -49,7 +49,10 @@ test("a package-delivering role ends with the host delivery result and keeps its
     brief: { goal: "Verified sources", constraints: ["2020-2025 only"], collaborationRules: ["Report gaps"], outputRequirements: ["literature_sources.json"] } });
   assert.ok(prepared.brief);
   assert.equal(prepared.brief.goal, "Verified sources");
-  assert.deepEqual(prepared.brief.constraints, ["2020-2025 only"]);
+  // The host rules are appended to the caller's own: a brief that carries its own constraints does not lift them.
+  assert.deepEqual(prepared.brief.constraints, ["2020-2025 only",
+    "Use the stated criteria and source restrictions. Never invent a source quota or a minimum number of results."]);
+  assert.deepEqual(prepared.brief.collaborationRules, ["Report gaps", "Report evidence gaps honestly."]);
   assert.deepEqual(prepared.brief.outputRequirements.map(item => item.slice(0, 40)), ["literature_sources.json",
     "Write the complete package to the worksp", "Return only the host delivery result: ex"]);
   assert.equal(prepared.prompt, "Find sources");
@@ -121,6 +124,13 @@ test("an explicit no-evidence conclusion is delivered unless a file that was ask
   const gap = assessDelivery(task(extractor, { result: manifest("PARTIAL", ["data/evidence.json"], ["abstracts for two sources"]) }), facts(["data/evidence.json"]), contract);
   assert.equal(gap?.status, "ready");
   assert.deepEqual(gap?.missing, ["abstracts for two sources"]);
+  // A source that could not be read is not an output that was not written: URLs, DOIs and other identifiers stay readable gaps.
+  const unread = ["https://example.com/full-text.html", "10.1038/s41586-020-1234", "arXiv:2101.12345", "PMID:12345678"];
+  const sources = assessDelivery(task(extractor, { result: manifest("PARTIAL", ["data/evidence.json"], unread) }), facts(["data/evidence.json"]), contract);
+  assert.equal(sources?.status, "ready");
+  assert.deepEqual(sources?.missing, unread);
+  const absent = assessDelivery(task(extractor, { result: manifest("PARTIAL", ["data/evidence.json"], ["data/gaps.md", ...unread]) }), facts(["data/evidence.json"]), contract);
+  assert.equal(absent?.status, "partial", "a reported path that was not written still makes the delivery incomplete");
   assert.equal(assessDelivery(task(extractor, { status: "failed", result: manifest("SUFFICIENT", []) }), facts([]), contract), undefined);
 });
 
