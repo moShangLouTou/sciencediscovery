@@ -1,0 +1,263 @@
+// Copyright (C) 2026 Huawei Technologies Co., Ltd
+// SPDX-License-Identifier: Apache-2.0
+
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
+import { createTest } from "../../../../test/support/tagged/compat.mjs";
+import { SessionStore } from "../store.js";
+import { normalizePersistedSubagent } from "../store/subagents.js";
+import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
+import { selectedWorkflowContract } from "./workflow-contract.js";
+import { automaticAction } from "./workflow-state.js";
+import { createWorkflowController, type WorkflowController, type WorkflowControllerOptions } from "./workflow-controller.js";
+
+const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
+
+const extractor = "builtin-evidence-extractor";
+const engineer = "builtin-code-engineer";
+const evaluator = "builtin-result-evaluator";
+const writer = "builtin-report-writer";
+const CHECKS = ["measure", "exposure", "population", "time_horizon", "units", "useful_statistics", "independence"];
+const DIGEST = `sha256:${"a".repeat(64)}`;
+const REPAIRED = `sha256:${"b".repeat(64)}`;
+const CHECKPOINT = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d";
+const PATHS = ["analysis/run.py", "results/summary.csv"];
+const snapshot = (digest: string) => ({ pool: "agent-state", digest, size: 1, mediaType: "application/json" });
+const passed = { status: "passed" as const, errors: [], validatedAt: "2026-12-14T00:00:00.000Z" };
+const handoff = (workspaceId: string, extra: Record<string, unknown> = {}) => ({ workspaceId, inputPaths: ["inputs/data/evidence.csv"],
+  manifestPath: "handoff.json", privateWorkspacePath: `subagents/${workspaceId}`, ...extra });
+
+const declaration = { version: 1, required_specialist_ids: [extractor, engineer, evaluator, writer],
+  after: { [engineer]: [extractor], [evaluator]: [engineer], [writer]: [evaluator] },
+  analysis_preflight: { engineer_id: engineer, reviewer_id: evaluator } };
+const selected = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: declaration } }]);
+assert.ok(selected);
+const contract: WorkflowContract = selected;
+
+type Scripted = (input: SubagentInput) => Record<string, unknown>;
+
+/** A real store supplies the workflow projection; the scripted runner stands in for the model. */
+async function harness(context: { after(fn: () => Promise<void>): void }, active: WorkflowContract | null = contract) {
+  const root = await mkdtemp(join(tmpdir(), "sd-workflow-controller-"));
+  const store = new SessionStore(root);
+  context.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  await store.load();
+  const project = await store.createProject("Controller");
+  const session = await store.createSession(project.id, "Controller", {}, {}, { allowUnconfiguredModel: true });
+  let clock = Date.UTC(2026, 11, 14);
+  /** Records are deliberately loose: the persisted-record normalizer is what validates their shape. */
+  const put = async (record: Record<string, unknown> & { id: string }): Promise<Subagent> => {
+    clock += 1000;
+    const normalized = normalizePersistedSubagent({ status: "completed", turnCount: 5, maxTurns: 40, timeoutSeconds: 600, steps: [],
+      parentTurnId: "run", ...record, sessionId: session.id, createdAt: new Date(clock).toISOString() });
+    assert.ok(normalized, `${record.id} normalizes`);
+    await store.restoreSubagents([normalized]);
+    return normalized;
+  };
+  const scripted: Scripted[] = [];
+  const inputs: SubagentInput[] = [];
+  let controller: WorkflowController;
+  const options: WorkflowControllerOptions = {
+    contract: () => active ?? undefined,
+    tasks: (): WorkflowTask[] => store.listSubagentStates(session.id, new Set(["run"])),
+    getTask: (id: string) => store.getSubagent(session.id, id),
+    run: async (input: SubagentInput) => {
+      inputs.push(input);
+      const script = scripted.shift();
+      assert.ok(script, `no scripted outcome for ${input.specialistId}`);
+      const id = `run-${inputs.length}`;
+      // As the real handoff would, an evaluation is bound to the implementation the due action names.
+      const action = controller.state()?.nextActions.find(item => automaticAction(item));
+      const bound = action?.kind === "evaluate_implementation" ? evaluation(id, action.implementationId, action.digest, "ACCEPT") : {};
+      return put({ ...bound, id, specialistId: input.specialistId!, input, ...script(input) });
+    },
+  };
+  controller = createWorkflowController(options);
+  /** The persisted-record normalizer closes a stored `running` row, so a live task is opened through the store itself. */
+  const setStatus = async (id: string, status: Subagent["status"]) => {
+    const record = store.getSubagent(session.id, id);
+    assert.ok(record, `${id} exists`);
+    await store.updateSubagent({ ...record, status });
+  };
+  return { store, put, setStatus, scripted, inputs, controller, rebuild: (stepLimit: number) => { controller = createWorkflowController({ ...options, stepLimit }); return controller; } };
+}
+
+const evidence = () => ({ id: "extract", specialistId: extractor, input: { description: "Extract", prompt: "Extract effect sizes", specialistId: extractor },
+  delivery: { status: "ready", files: ["data/effect_sizes.csv"], artifacts: [], missing: [], assessedAt: "2026-12-14T00:00:00.000Z" } });
+const acceptedPlan = () => [
+  { id: "plan-1", specialistId: engineer, input: { description: "Grouping plan", prompt: "Propose comparable groups", specialistId: engineer, analysisPhase: "plan" }, resultValidation: passed },
+  { id: "review-1", specialistId: evaluator, input: { description: "Review plan", prompt: "Review", specialistId: evaluator, analysisPhase: "review-plan", planTaskId: "plan-1" },
+    resultValidation: passed, structuredResult: { verdict: "ACCEPT", checks: Object.fromEntries(CHECKS.map(check => [check, "PASS"])), reasons: [] } },
+];
+const implementation = (id: string, digest = DIGEST) => ({ id, specialistId: engineer,
+  input: { description: "Implement descriptive analysis", prompt: "Build the descriptive analysis from the approved plan",
+    specialistId: engineer, analysisPhase: "implement", planTaskId: "plan-1", planReviewTaskId: "review-1",
+    brief: { goal: "Implement the approved plan", constraints: ["No pooling"], collaborationRules: ["Report gaps"], outputRequirements: ["Return the manifest"] } },
+  resultValidation: passed, maxTurns: 60, handoff: handoff(id, { analysisBundle: { checkpointId: CHECKPOINT, digest, paths: PATHS } }) });
+const evaluation = (id: string, target: string, digest: string, disposition: string, findings = "Summary counts disagree with results") => ({ id, specialistId: evaluator,
+  input: { description: "Evaluate", prompt: "Evaluate", specialistId: evaluator, planTaskId: "plan-1", planReviewTaskId: "review-1" }, resultValidation: passed,
+  structuredResult: { disposition, findings },
+  handoff: handoff(id, { sourceSnapshots: [{ subagentId: target, workspaceId: target, snapshot: snapshot(digest), paths: PATHS, checkpointId: CHECKPOINT, snapshotFromTaskId: target }] }) });
+
+test("the lead's call for a host-run stage becomes that stage with host-owned references", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  await h.put(implementation("impl"));
+  // The real run passed a workspace-fragment as a source and stale plan references.
+  const call: SubagentInput = { specialistId: evaluator, description: "Evaluate", prompt: "Evaluate the implementation",
+    planTaskId: "review-1", planReviewTaskId: "d5ea7041", inputSources: [{ subagentId: "ws_1f09511fe5f4d337b949f", paths: ["analysis/"] }] };
+  const dispatch = h.controller.normalize(call);
+  assert.equal(dispatch.kind, "run");
+  assert.ok(dispatch.kind === "run");
+  assert.equal(dispatch.initiatedBy, "host", "the dispatch is no longer counted as a repeated model failure");
+  assert.deepEqual(dispatch.input, { specialistId: evaluator, planReviewTaskId: "review-1", description: "Full evaluation of the analysis implementation",
+    prompt: dispatch.input.prompt });
+  assert.equal("inputSources" in dispatch.input, false);
+  assert.equal("planTaskId" in dispatch.input, false);
+});
+
+test("a call for a stage that is not due is left to the guards, and the due host stage runs instead", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  await h.put(implementation("impl"));
+  assert.deepEqual(h.controller.normalize({ specialistId: engineer, analysisPhase: "implement", description: "Publish implementation outputs",
+    prompt: "Publish", planTaskId: "plan-1", planReviewTaskId: "review-1" }), { kind: "reject" });
+  assert.deepEqual(h.controller.normalize({ specialistId: engineer, analysisPhase: "plan", description: "Replan", prompt: "Plan again" }), { kind: "reject" });
+  h.scripted.push(() => ({ structuredResult: { disposition: "ACCEPT", findings: "" } }));
+  const advanced = await h.controller.tick();
+  assert.ok(advanced);
+  assert.equal(advanced.executed.length, 1);
+  assert.equal(advanced.state.stage, "report");
+  assert.deepEqual(advanced.state.nextActions.map(action => action.kind), ["write_report"]);
+});
+
+test("a first plan keeps the evidence the lead chose and otherwise receives the delivered upstream outputs", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  const planned = h.controller.normalize({ specialistId: engineer, description: "Group", prompt: "Group the estimates", planTaskId: "plan-1" });
+  assert.ok(planned.kind === "run");
+  assert.equal(planned.initiatedBy, "model");
+  assert.deepEqual(planned.input, { specialistId: engineer, analysisPhase: "plan", description: "Group", prompt: "Group the estimates",
+    inputSources: [{ subagentId: "extract", paths: ["data/effect_sizes.csv"] }] });
+  const chosen = h.controller.normalize({ specialistId: engineer, description: "Group", prompt: "Group the estimates", inputPaths: ["effect_sizes.csv"] });
+  assert.ok(chosen.kind === "run");
+  assert.deepEqual(chosen.input.inputPaths, ["effect_sizes.csv"]);
+  assert.equal("inputSources" in chosen.input, false);
+});
+
+test("the first implementation keeps the lead's objective and loses guessed references", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  const brief = { goal: "Implement", constraints: ["No pooling"], collaborationRules: ["Report gaps"], outputRequirements: ["analysis.py"] };
+  const implement = h.controller.normalize({ specialistId: engineer, analysisPhase: "implement", description: "Implement analysis", prompt: "Build it",
+    brief, planTaskId: "plan-9", planReviewTaskId: "review-1", inputSources: [{ subagentId: "ws_fragment", paths: ["data/"] }] });
+  assert.ok(implement.kind === "run");
+  assert.equal(implement.initiatedBy, "model");
+  assert.deepEqual(implement.input, { specialistId: engineer, analysisPhase: "implement", description: "Implement analysis", prompt: "Build it", brief,
+    planTaskId: "plan-1", planReviewTaskId: "review-1" });
+});
+
+test("report writing receives the accepted package and loses unverifiable sources", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  await h.put(implementation("impl"));
+  await h.put(evaluation("eval", "impl", DIGEST, "ACCEPT"));
+  const report = h.controller.normalize({ specialistId: writer, description: "Report", prompt: "Write the evidence brief",
+    inputSources: [{ subagentId: "ws_fragment", paths: ["analysis/"] }, { subagentId: "eval", paths: ["notes.md"] }, { subagentId: "extract", paths: ["coverage.md"] }] });
+  assert.ok(report.kind === "run");
+  assert.equal(report.initiatedBy, "model");
+  assert.deepEqual(report.input.inputSources, [
+    { subagentId: "impl", paths: PATHS, snapshotFromTaskId: "eval" },
+    { subagentId: "extract", paths: ["coverage.md"] },
+  ]);
+  assert.equal(report.input.prompt, "Write the evidence brief");
+});
+
+test("a sealed implementation is evaluated, repaired and re-evaluated without the lead", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  await h.put(implementation("impl"));
+  h.scripted.push(() => ({ structuredResult: { disposition: "REPAIR", findings: "Summary counts disagree" } }));
+  h.scripted.push(() => ({ handoff: handoff("repair", { analysisBundle: { checkpointId: CHECKPOINT, digest: REPAIRED, paths: PATHS } }) }));
+  h.scripted.push(() => ({ structuredResult: { disposition: "ACCEPT", findings: "" } }));
+  assert.equal(h.controller.state()?.nextActions[0]?.kind, "evaluate_implementation");
+  const advanced = await h.controller.tick();
+  assert.ok(advanced);
+  assert.deepEqual(advanced?.executed.map(child => child.id), ["run-1", "run-2", "run-3"]);
+  const [first, repair, second] = h.inputs;
+  assert.equal(first?.specialistId, evaluator);
+  assert.equal(first?.planReviewTaskId, "review-1");
+  assert.equal(repair?.analysisPhase, "implement");
+  assert.equal(repair?.planReviewTaskId, "review-1");
+  assert.match(repair?.prompt ?? "", /^Build the descriptive analysis from the approved plan[\s\S]*requires REPAIR[\s\S]*Summary counts disagree$/);
+  assert.deepEqual(repair?.brief?.constraints, ["No pooling"]);
+  assert.equal(repair?.maxTurns, 60);
+  assert.equal(second?.specialistId, evaluator);
+  assert.equal(advanced?.state.stage, "report");
+  assert.equal(advanced?.state.pendingRoles.join(), writer);
+});
+
+test("a failing host stage stops the chain and is reported to the lead", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  await h.put(implementation("impl"));
+  h.scripted.push(() => ({ status: "failed", error: "Subagent result validation failed: disposition is required" }));
+  const advanced = await h.controller.tick();
+  assert.ok(advanced);
+  assert.equal(advanced.executed.length, 1);
+  assert.equal(advanced.state.nextActions[0]?.kind, "evaluate_implementation");
+  const report = h.controller.report(advanced.state, advanced.executed) as { executed: Array<{ error?: string }>; next: Array<{ action: string }> };
+  assert.match(report.executed[0]?.error ?? "", /disposition is required/);
+  assert.equal(report.next[0]?.action, "evaluate_implementation");
+});
+
+test("nothing runs beside a running task", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  await h.put(acceptedPlan()[0]!);
+  await h.setStatus("plan-1", "running");
+  assert.deepEqual(h.controller.state()?.activeTasks, ["plan-1"]);
+  assert.equal(await h.controller.tick(), undefined);
+  assert.equal(h.inputs.length, 0);
+});
+
+test("parallel ticks share one queue, and a chain stops at its step limit", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  await h.put(implementation("impl"));
+  // Two ticks arriving together would both see the same due stage.
+  h.scripted.push(() => ({ structuredResult: { disposition: "ACCEPT", findings: "" } }));
+  const [first, second] = await Promise.all([h.controller.tick(), h.controller.tick()]);
+  assert.equal(first?.executed.length, 1);
+  assert.equal(second, undefined, "the stage ran once");
+  assert.equal(h.inputs.length, 1);
+  const limited = await harness(context);
+  await limited.put(evidence());
+  for (const record of acceptedPlan()) await limited.put(record);
+  await limited.put(implementation("impl"));
+  limited.scripted.push(() => ({ structuredResult: { disposition: "REPAIR", findings: "Fix" } }));
+  limited.scripted.push(() => ({ handoff: handoff("repair", { analysisBundle: { checkpointId: CHECKPOINT, digest: REPAIRED, paths: PATHS } }) }));
+  const capped = limited.rebuild(1);
+  const advanced = await capped.tick();
+  assert.equal(advanced?.executed.length, 1, "the repair that follows is left for the next tick");
+  assert.equal(advanced?.state.nextActions[0]?.kind, "repair_implementation");
+  assert.equal(limited.inputs.length, 1);
+});
+
+test("without an active workflow every call is the lead's own", async context => {
+  const h = await harness(context, null);
+  const call: SubagentInput = { description: "Translate", prompt: "Translate the abstract" };
+  assert.deepEqual(h.controller.normalize(call), { kind: "run", input: call, initiatedBy: "model" });
+  assert.equal(await h.controller.tick(), undefined);
+  assert.equal(h.controller.state(), undefined);
+});

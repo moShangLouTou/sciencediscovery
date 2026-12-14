@@ -58,6 +58,7 @@ import {
   DEFAULT_MAX_TOTAL_SUBAGENTS,
   subagentFinalText,
   type CreditBackedWorkspaceOptions,
+  type RunSubagentContext,
   type WorkspaceAgentOptions,
   WORKSPACE_SYSTEM_PROMPT_VERSION,
 } from "@sciencediscovery/workspace";
@@ -226,6 +227,7 @@ import { assertDeliveryCheck, implementationFiles, prepareAnalysisDelivery, rese
 import { createAnalysisDispatcher, createDispatchFailureGuard } from "../agent-run/analysis-dispatch.js";
 import { selectedWorkflowContract, workflowRunIds } from "../agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "../agent-run/workflow-state.js";
+import { createWorkflowController, workflowAdvanceFeedback } from "../agent-run/workflow-controller.js";
 import { finalizeStructuredResult } from "../agent-run/structured-finalization.js";
 import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs } from "../agent-run/analysis-preflight.js";
 import { availableWorkflowProfiles, createWorkflowActivation, type WorkflowProfiles } from "../agent-run/workflow-profiles.js";
@@ -1275,12 +1277,12 @@ async function executeAgentRun(
       ...(workflowActivation.selection ? [`Retained workflow stages: ${JSON.stringify(workflowActivation.selection)}`] : [])] : []),
     ...(workflowContract ? [`Host-enforced workflow experts: ${JSON.stringify(workflowContract.required)}. Prerequisites: ${JSON.stringify(Object.fromEntries(workflowContract.after))}. Delegate these roles in prerequisite order; coordinator substitution does not satisfy completion. Reuse verified outputs and retained task files rather than rebuilding work.`] : []),
     ...(workflowContract?.analysisPreflight || preflightProfiles.length ? [
-      "Under active analysis_preflight the host seals the engineer manifest and delivers the package to full evaluation, repair and reporting. Omit duplicate file sources. Follow analysis_handoff and disposition. Only ACCEPT authorizes reporting. REPAIR keeps the plan, REPLAN changes it, BLOCKED requires resolving a prerequisite.",
+      "Under active analysis_preflight the host seals the engineer manifest, runs the full evaluation and the repairs it requires, and reports each result in the task result's \"workflow\" field. Follow workflow.next and the evaluator's disposition. Only ACCEPT authorizes reporting. REPAIR keeps the plan, REPLAN changes it, BLOCKED requires resolving a prerequisite.",
     ] : []),
     ...(workflowContract?.analysisPreflight
-      ? [`The active contract requires analysis_preflight: first task(specialistId="${workflowContract.analysisPreflight.engineerId}", analysisPhase="plan", <inputPaths and/or inputSources>) returns a read-only grouping proposal. Next task(specialistId="${workflowContract.analysisPreflight.reviewerId}", analysisPhase="review-plan", planTaskId=<plan task>) independently reviews scientific comparability. Only after ACCEPT with all checks PASS dispatch task(specialistId="${workflowContract.analysisPreflight.engineerId}", analysisPhase="implement", planReviewTaskId=<review task>). Evidence delivery is pinned automatically. Keep normal post-implementation result evaluation. Planning/review do not satisfy completed analysis roles; At most three schema-valid plan proposals and three failed planning tasks are allowed separately. Format-only repairs reuse the same task; they are not new scientific revisions. Use only declared specialistIds until required contributions finish.`]
+      ? [`The active contract requires analysis_preflight. Dispatch the grouping plan with task(specialistId="${workflowContract.analysisPreflight.engineerId}", analysisPhase="plan", <description, prompt and brief stating the analysis objective>). The host then runs every step that needs no decision and reports it under \"workflow\" in the task result: the independent plan review, a revised plan while the review asks for one, the full result evaluation once the implementation is sealed, and the repairs an evaluation requires. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (specialistId="${workflowContract.analysisPreflight.engineerId}", analysisPhase="implement"), and later roles such as the report writer. For those calls supply description, prompt and brief; the host binds the evidence, plan and review references, so pass no inputSources and no task IDs unless workflow.next says otherwise. Never dispatch a plan review, a full evaluation or a repair yourself, and never publish or transfer files on behalf of a sealed implementation. Planning and review do not satisfy completed analysis roles. At most three schema-valid plan proposals and three failed planning tasks are allowed separately. Format-only repairs reuse the same task; they are not new scientific revisions. Use only declared specialistIds until required contributions finish.`]
       : preflightProfiles.length
-        ? [`Profiles requiring analysis_preflight (${preflightProfiles.map(p => `${p.skillId}:${p.profileId} -> engineer=${p.engineerId}, reviewer=${p.reviewerId}`).join("; ")}): when activated, first call task(specialistId=<engineer>, analysisPhase="plan", <inputPaths and/or inputSources>) for a read-only JSON grouping plan, then task(specialistId=<reviewer>, analysisPhase="review-plan", planTaskId=<plan task>), and only after ACCEPT with all checks PASS call task(specialistId=<engineer>, analysisPhase="implement", planReviewTaskId=<review task>), followed by normal full evaluation. Do not skip review-plan or substitute general/unrelated specialists. Format-only repairs reuse the same task, separately from scientific plan revisions.`]
+        ? [`Profiles requiring analysis_preflight (${preflightProfiles.map(p => `${p.skillId}:${p.profileId} -> engineer=${p.engineerId}, reviewer=${p.reviewerId}`).join("; ")}): once activated, dispatch the grouping plan with task(specialistId=<engineer>, analysisPhase="plan", <description, prompt and brief stating the analysis objective>). The host runs the independent plan review, a revised plan while the review asks for one, the full result evaluation and any repair, and reports each under "workflow" in the task result. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (task(specialistId=<engineer>, analysisPhase="implement")) and later roles such as the report writer, passing no inputSources and no task IDs. Do not dispatch reviews, evaluations or repairs yourself, do not skip them, and do not substitute general/unrelated specialists. Format-only repairs reuse the same task, separately from scientific plan revisions.`]
         : []),
   ].filter(Boolean).join("\n\n");
   const systemPrompt = buildWorkspaceSystemPrompt(
@@ -1642,8 +1644,9 @@ async function executeAgentRun(
     }
     launchedSubagentCalls += 1;
     // A notification continuation resumes an existing child without starting
-    // a main AgentRun. There is no parent deadline to pause while it queues.
-    const releaseWait = continuation ? undefined : mainExecution?.beginExternalWait();
+    // a main AgentRun, and host workflow stages also run between two AgentRuns.
+    // Neither has a parent deadline to pause while it queues.
+    const releaseWait = continuation || !mainExecution?.isActive() ? undefined : mainExecution.beginExternalWait();
     try { return await subagentPool.acquire(signal); }
     finally { releaseWait?.(); }
   };
@@ -2026,7 +2029,7 @@ async function executeAgentRun(
       });
       return runtime ? { evolve: runtime } : {};
     })(),
-    runSubagent: async (input: SubagentInput, signal?: AbortSignal): Promise<Subagent> => {
+    runSubagent: async (input: SubagentInput, signal?: AbortSignal, context?: RunSubagentContext): Promise<Subagent> => {
       store.assertSessionWritable(sessionId);
       assertSubagentDispatchContract(input);
       await workflowActivation.activate(input.workflow);
@@ -2034,6 +2037,11 @@ async function executeAgentRun(
       // The run owns activation; individual retained tasks need no mutable workflow declaration.
       const { workflow: _workflow, ...taskInput } = input;
       input = taskInput;
+      // A lead call for the stage that is due keeps its objective and gets host-owned stage
+      // inputs. A call for a stage the host runs itself becomes that stage.
+      const dispatch = context?.initiatedBy === "host" || continuation ? undefined : workflowController.normalize(input);
+      const hostStep = context?.initiatedBy === "host" || dispatch?.kind === "run" && dispatch.initiatedBy === "host";
+      if (dispatch?.kind === "run") input = dispatch.input;
       if (ideaTreeRuntime) {
         const activeIdeaTreeExecution = await ideaTreeRuntime.activeExecution();
         if (activeIdeaTreeExecution && activeIdeaTreeExecution.ownerRunId !== runId) {
@@ -2044,7 +2052,7 @@ async function executeAgentRun(
       const workflowTasks = workflowContract ? store.listSubagentStates(sessionId, workflowScope) : [];
       input = dispatchAnalysis({
         input, contract: workflowContract, role: specialist?.id, tasks: workflowTasks, scope: workflowScope,
-        getTask: id => store.getSubagent(sessionId, id), continuationId: continuation?.id,
+        getTask: id => store.getSubagent(sessionId, id), continuationId: continuation?.id, host: hostStep,
         publishedPaths: id => {
           const prefix = `subagents/${id}/`;
           const paths = new Set<string>();
@@ -2057,8 +2065,8 @@ async function executeAgentRun(
         },
       });
       if (!continuation && workflowContract?.analysisPreflight) {
-        input = await prepareAnalysisDelivery(store, sessionId, input, specialist?.id, workflowContract, workflowTasks)
-          .catch(error => rejectDelivery(error, input, specialist?.id, workflowTasks));
+        const delivery = prepareAnalysisDelivery(store, sessionId, input, specialist?.id, workflowContract, workflowTasks);
+        input = await (hostStep ? delivery : delivery.catch(error => rejectDelivery(error, input, specialist?.id, workflowTasks)));
       }
       const subagentConfig = resolveSubagentConfig(input);
       if (continuation) subagentConfig.maxTurns = continuation.maxTurns;
@@ -2135,7 +2143,7 @@ async function executeAgentRun(
         const steps: SubagentStep[] = [...subagent.steps];
         const startingTurn = subagent.turnCount;
         let handoff: NonNullable<Subagent["handoff"]> | undefined;
-        const releaseParentWait = continuation ? undefined : mainExecution?.beginExternalWait();
+        const releaseParentWait = continuation || !mainExecution?.isActive() ? undefined : mainExecution.beginExternalWait();
         let assistantOutput = "";
         let foregroundDelivery: NotificationBatch | undefined;
         let additionalLegStartedAt: string | undefined;
@@ -2979,6 +2987,28 @@ async function executeAgentRun(
       })),
     workspaceRoot: store.workspacePath(sessionId),
   };
+  const workflowController = createWorkflowController({
+    contract: () => workflowContract,
+    tasks: () => workflowContract ? store.listSubagentStates(sessionId, workflowScope) : [],
+    getTask: id => store.getSubagent(sessionId, id),
+    run: input => agentOptions.runSubagent!(input, requestExecution.abortSignal, { initiatedBy: "host" }),
+  });
+  agentOptions.afterSubagent = async outcome => {
+    if (!workflowContract) return undefined;
+    const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+    const attempt = await workflowController.tick().then(value => ({ value }), error => ({ error: message(error) }));
+    const current = workflowController.state();
+    if (!current) return undefined;
+    const executed = "value" in attempt ? attempt.value?.executed ?? [] : [];
+    // A refused call is reported as refused unless the host ran the stage that was due instead.
+    if (outcome.error && !executed.length) return undefined;
+    const note = [
+      outcome.error ? `The task call was not dispatched: ${message(outcome.error)}` : "",
+      "error" in attempt ? `A due host stage could not start: ${attempt.error}` : "",
+    ].filter(Boolean).join(" ");
+    return { ...(executed.length ? { subagent: executed.at(-1) } : {}),
+      workflow: workflowController.report(current, executed, note || undefined) };
+  };
   // Register lazy configuration callbacks only after every captured tool dependency
   // is initialized. MCP construction above may synchronously emit readiness.
   const leadExtraTools = [
@@ -3126,9 +3156,16 @@ async function executeAgentRun(
 
   mainExecution = runMainRequestExecution({
     ...(hasWorkflowCapabilities ? {
-      completionCheck: () => workflowActivation.needsSelection
-        ? "Workflow completion is not accepted. Declare only the user-requested stages with task.workflow and complete their required experts; do not enable unrelated stages."
-        : workflowContract ? workflowCompletionFeedback(workflowContract, store.listSubagentStates(sessionId, workflowScope), workflowScope) : undefined,
+      completionCheck: async () => {
+        if (workflowActivation.needsSelection) {
+          return "Workflow completion is not accepted. Declare only the user-requested stages with task.workflow and complete their required experts; do not enable unrelated stages.";
+        }
+        if (!workflowContract) return undefined;
+        // A stage that needs no decision is run here rather than requested from the lead again.
+        const advanced = await workflowController.tick().catch(() => undefined);
+        return advanced ? workflowAdvanceFeedback(advanced, workflowController)
+          : workflowCompletionFeedback(workflowContract, store.listSubagentStates(sessionId, workflowScope), workflowScope);
+      },
       onCompletionRejected: async () => {
         assertRunActive();
         assistantText = "";

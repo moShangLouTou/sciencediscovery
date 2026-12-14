@@ -27,6 +27,7 @@ import {
   type ConnectorResult,
   type CreateSkillPackageRequest,
   type Subagent,
+  type SubagentInput,
   type Environment,
   type NpuJob,
   type PythonExecutionResult,
@@ -3330,6 +3331,46 @@ test("task forwards retained file sources and reports the child's workspace iden
   assert.deepEqual(summary.input_snapshots, [{ subagent_id: "previous-analysis", snapshot_id: `sha256:${"a".repeat(64)}`,
     paths, snapshot_from_task_id: "evaluator" }]);
   assert.match(task.description, /inputSources/);
+});
+
+test("task returns the host's workflow report, and a refused call yields to a stage the host ran", async () => {
+  const child = (id: string, input: SubagentInput): Subagent => ({ id, sessionId: "session", parentTurnId: "run", createdAt: new Date().toISOString(),
+    input, status: "completed", steps: [], maxTurns: 10, turnCount: 2, timeoutSeconds: 60 });
+  const base = { enabledConnectorIds: [], executePython: async () => { throw new Error("unused"); } };
+  const taskOf = (tools: ReturnType<typeof createWorkspaceTools>) => {
+    const task = tools.find(tool => tool.name === "task");
+    assert.ok(task);
+    return task;
+  };
+  const tools = createWorkspaceTools(process.cwd(), { ...base,
+    runSubagent: async input => child("lead-call", input),
+    afterSubagent: async outcome => {
+      assert.equal(outcome.subagent?.id, "lead-call");
+      return { workflow: { stage: "implementation_sealed", next: [] } };
+    } });
+  const result = await taskOf(tools).execute("call", { description: "Evaluate", prompt: "Evaluate the package" });
+  const summary = JSON.parse((result.content[0] as { text: string }).text);
+  assert.equal(summary.id, "lead-call");
+  assert.deepEqual(summary.workflow, { stage: "implementation_sealed", next: [] });
+
+  // The lead's call was refused, and the host ran the stage that was due instead.
+  const substituted = createWorkspaceTools(process.cwd(), { ...base,
+    runSubagent: async () => { throw new Error("Workflow stage builtin-code-engineer requires completed experts"); },
+    afterSubagent: async outcome => {
+      assert.equal(outcome.subagent, undefined);
+      assert.match(String((outcome.error as Error).message), /requires completed experts/);
+      return { subagent: child("host-evaluation", { description: "Full evaluation", prompt: "Evaluate" }), workflow: { stage: "evaluated" } };
+    } });
+  const replaced = await taskOf(substituted).execute("call", { description: "Publish", prompt: "Publish the outputs" });
+  const replacement = JSON.parse((replaced.content[0] as { text: string }).text);
+  assert.equal(replacement.id, "host-evaluation");
+  assert.equal(replacement.workflow.stage, "evaluated");
+  assert.equal((replaced.details as { subagent: Subagent }).subagent.id, "host-evaluation");
+
+  // Nothing was due: the refusal itself reaches the model.
+  const refused = createWorkspaceTools(process.cwd(), { ...base,
+    runSubagent: async () => { throw new Error("Workflow stage is not allowed"); }, afterSubagent: async () => undefined });
+  await assert.rejects(taskOf(refused).execute("call", { description: "Anything", prompt: "Do something" }), /Workflow stage is not allowed/);
 });
 
 test("edit_file batches ordered corrections and leaves files unchanged on a failed edit", async () => {

@@ -15,6 +15,8 @@ interface Dispatch {
   getTask: (id: string) => Subagent | undefined;
   publishedPaths: (id: string) => string[];
   continuationId?: string;
+  /** A host-authored dispatch is validated like any other but is not a repeated model failure. */
+  host?: boolean;
 }
 
 function choose(label: string, candidates: readonly WorkflowTask[]) {
@@ -137,7 +139,7 @@ export function createAnalysisDispatcher() {
         contract ? analysisPlanAttempts(contract, tasks, scope, continuationId) : undefined,
         tasks.filter(t => t.input.analysisPhase === "review-plan").map(t => t.id));
     };
-    if (!contract?.analysisPreflight || continuationId) return prepare();
+    if (!contract?.analysisPreflight || continuationId || dispatch.host) return prepare();
     try {
       return prepare();
     } catch (error) {

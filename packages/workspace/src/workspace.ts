@@ -41,6 +41,7 @@ import {
 import { detectBinaryFile, guessMediaType, readTextFilePage } from "./file-page.js";
 import { documentKind, extractDocumentText } from "./document-text.js";
 import { imageMediaTypeForPath, registerVisionImage, registerVisionImageBytes } from "./vision-image.js";
+import type { AfterSubagentResult, RunSubagentContext, SubagentOutcome } from "./prompt.js";
 import type {
   ArtifactDownloadResult,
   ArtifactReadResult,
@@ -654,7 +655,8 @@ export interface WorkspaceToolOptions {
     | { kind: "search"; toolName: string; rows: Array<{ url: string; title?: string; snippet?: string }> }
     | { kind: "fetch"; toolName: string; url: string; content: string }) => Promise<void>;
   approvalMode?: "always_allow" | "ask_for_dangerous" | "auto";
-  runSubagent?: (input: SubagentInput, signal?: AbortSignal) => Promise<Subagent>;
+  runSubagent?: (input: SubagentInput, signal?: AbortSignal, context?: RunSubagentContext) => Promise<Subagent>;
+  afterSubagent?: (outcome: SubagentOutcome) => Promise<AfterSubagentResult | undefined>;
   /**
    * Remote machines this Session is allowed to use. Being allowed is not being
    * pinned: every execution tool still defaults to this machine, and each of
@@ -2773,7 +2775,7 @@ function analysisTaskHandoff(task: Subagent) {
 }
 
 /** Default delegation preserves the established request/result and budget semantics. */
-export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSubagent" | "specialists" | "toolPolicy" | "listArtifacts" | "saveSubagentResult" | "projectArtifactReadTool" | "analysisPreflightEnabled" | "workflowProfiles">): AgentTool[] {
+export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSubagent" | "specialists" | "toolPolicy" | "listArtifacts" | "saveSubagentResult" | "projectArtifactReadTool" | "analysisPreflightEnabled" | "workflowProfiles" | "afterSubagent">): AgentTool[] {
   const tools: AgentTool[] = [];
   if (options.runSubagent) {
     const specialistSummary = summarizeSpecialistsForTaskTool(options.specialists);
@@ -2896,7 +2898,7 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
           if (typeof id !== "string" || !id.trim() || id.length > 128) return invalidToolArguments(`Invalid ${name}.`);
           analysis[name] = id.trim();
         }
-        const subagent = await options.runSubagent!({
+        const dispatch: SubagentInput = {
           ...(workflow ? { workflow } : {}),
           ...analysis,
           ...(params.brief ? { brief: params.brief } : {}),
@@ -2911,12 +2913,26 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
           ...(params.tools === undefined ? {} : {
             tools: params.tools?.map(name => name === projectArtifactReadTool ? "read_artifact" : name) ?? null,
           }),
-        }, signal);
+        };
+        let child: Subagent | undefined;
+        let refusal: unknown;
+        try {
+          child = await options.runSubagent!(dispatch, signal);
+        } catch (error) {
+          if (!options.afterSubagent) throw error;
+          refusal = error;
+        }
+        // The host may run the stage that was due next whether the model's own call ran or was refused.
+        const advanced = options.afterSubagent
+          ? await options.afterSubagent(child ? { subagent: child } : { error: refusal }) : undefined;
+        const subagent = child ?? advanced?.subagent;
+        if (!subagent) throw refusal;
         const artifacts = (await options.listArtifacts?.() ?? [])
           .filter((artifact) => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)
           .map((artifact) => ({ artifact_id: artifact.id, name: artifact.name, version: artifact.currentVersion }));
         const analysisHandoff = options.analysisPreflightEnabled ? analysisTaskHandoff(subagent) : undefined;
         const summary = { ...await summarizeSubagentResult(subagent, options.saveSubagentResult), artifacts,
+          ...(advanced?.workflow !== undefined ? { workflow: advanced.workflow } : {}),
           ...(analysisHandoff ? { analysis_handoff: analysisHandoff } : {}),
           ...(subagent.handoff?.workspaceId ? { workspace_id: subagent.handoff.workspaceId } : {}),
           ...(subagent.handoff?.sourceSnapshots?.length ? { input_snapshots: subagent.handoff.sourceSnapshots.map(source => ({

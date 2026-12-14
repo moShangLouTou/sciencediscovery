@@ -402,6 +402,22 @@ export function buildWorkspaceSystemPrompt(
   return buildWorkspacePromptParts(skills, scientificEnvsAvailable, governance).map((part) => part.content).join("\n");
 }
 
+/** Who asked for a child: the model through `task`, or the host's own workflow logic. */
+export interface RunSubagentContext {
+  initiatedBy: "model" | "host";
+}
+
+/** How one `task` call ended: a child that ran, or a refusal before any child started. */
+export interface SubagentOutcome {
+  subagent?: Subagent;
+  error?: unknown;
+}
+
+export interface AfterSubagentResult {
+  subagent?: Subagent;
+  workflow?: unknown;
+}
+
 export interface WorkspaceAgentOptions {
   workflowProfiles?: WorkspaceToolOptions["workflowProfiles"];
   analysisPreflightEnabled?: boolean;
@@ -448,7 +464,10 @@ export interface WorkspaceAgentOptions {
   extraTools?: WorkspaceToolOptions["extraTools"];
   environments?: Environment[];
   environmentManagement?: WorkspaceToolOptions["environmentManagement"];
-  runSubagent?: (input: SubagentInput, signal?: AbortSignal) => Promise<Subagent>;
+  runSubagent?: (input: SubagentInput, signal?: AbortSignal, context?: RunSubagentContext) => Promise<Subagent>;
+  /** Host hook after every `task` call. `workflow` is returned to the model under that name; a
+   *  `subagent` replaces the reported child when the model's own call was not the one that ran. */
+  afterSubagent?: (outcome: SubagentOutcome) => Promise<AfterSubagentResult | undefined>;
   /** `machine` names an allowed remote machine; omitted or "local" runs here. */
   executePython: (
     code: string,

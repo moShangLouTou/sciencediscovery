@@ -1,0 +1,273 @@
+// Copyright (C) 2026 Huawei Technologies Co., Ltd
+// SPDX-License-Identifier: Apache-2.0
+
+import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
+import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
+import { workflowRole } from "./workflow-contract.js";
+import {
+  automaticAction,
+  deriveWorkflowState,
+  WORKFLOW_AUTO_STEP_LIMIT,
+  type WorkflowAction,
+  type WorkflowState,
+} from "./workflow-state.js";
+
+export interface WorkflowControllerOptions {
+  /** Undefined until the lead declares stages, and whenever no workflow applies. */
+  contract(): WorkflowContract | undefined;
+  tasks(): WorkflowTask[];
+  getTask(id: string): Subagent | undefined;
+  /** Runs one child through the ordinary dispatch path with a host-authored objective and host-bound inputs. */
+  run(input: SubagentInput): Promise<Subagent>;
+  stepLimit?: number;
+}
+
+/** How the lead's own `task` call proceeds: unchanged, with host-owned bindings, or through the ordinary guards. */
+export type WorkflowDispatch =
+  | { kind: "run"; input: SubagentInput; initiatedBy: "model" | "host" }
+  | { kind: "reject" };
+
+export interface WorkflowAdvance {
+  /** Children the host ran, in order. */
+  executed: Subagent[];
+  state: WorkflowState;
+}
+
+type Preflight = NonNullable<WorkflowContract["analysisPreflight"]>;
+
+function actionRole(action: WorkflowAction, preflight: Preflight | undefined): string | undefined {
+  switch (action.kind) {
+    case "dispatch":
+    case "write_report":
+    case "redeliver":
+      return action.role;
+    case "review_plan":
+    case "evaluate_implementation":
+      return preflight?.reviewerId;
+    default:
+      return preflight?.engineerId;
+  }
+}
+
+/** One instruction per action, telling the lead exactly what it still has to author. */
+export function workflowInstruction(action: WorkflowAction): string {
+  switch (action.kind) {
+    case "dispatch":
+      return `Call task with specialistId="${action.role}", a description, a prompt stating what this stage must produce, and a brief naming its output files. The host delivers the finished upstream outputs unless you name other inputs.`;
+    case "plan":
+      return 'Call task with specialistId of the grouping-plan engineer, analysisPhase="plan", a description and a prompt stating the analysis objective and constraints. The host delivers the evidence.';
+    case "implement":
+      return action.automatic
+        ? "The host implements the revised grouping plan; wait for its result."
+        : 'Call task with specialistId of the analysis engineer, analysisPhase="implement", a description and a prompt stating what the implementation must produce. The host binds the accepted plan review: pass no inputSources and no task IDs.';
+    case "write_report":
+      return `Call task with specialistId="${action.role}", a description, the report requirements in prompt and brief, and the report file in brief.outputRequirements. The host delivers the accepted analysis package: pass no inputSources and no task IDs.`;
+    default:
+      return "The host runs this step and reports its result; do not dispatch it yourself.";
+  }
+}
+
+/**
+ * Runs the stages that need no decision and keeps the lead's dispatches on the stage that is
+ * actually due. It owns no state: every decision is recomputed from the task records.
+ */
+export function createWorkflowController(options: WorkflowControllerOptions) {
+  const stepLimit = options.stepLimit ?? WORKFLOW_AUTO_STEP_LIMIT;
+  const state = () => deriveWorkflowState(options.contract(), options.tasks());
+  const preflight = () => options.contract()?.analysisPreflight;
+  const task = (id: string | undefined): Subagent => {
+    const record = id ? options.getTask(id) : undefined;
+    if (!record) throw new Error(`Workflow task ${JSON.stringify(id ?? null)} is not available in this request`);
+    return record;
+  };
+  /** A later stage of the same lineage keeps the objective the lead already wrote. */
+  const objective = (source: Subagent, description: string): Pick<SubagentInput, "brief" | "description" | "maxTurns" | "prompt" | "timeoutSeconds"> => ({
+    description,
+    prompt: source.input.prompt,
+    ...(source.input.brief ? { brief: structuredClone(source.input.brief) } : {}),
+    maxTurns: source.maxTurns,
+    timeoutSeconds: source.timeoutSeconds,
+  });
+  const latest = (role: string, phase: WorkflowTask["input"]["analysisPhase"]) => options.tasks()
+    .findLast(item => workflowRole(item) === role && item.input.analysisPhase === phase);
+
+  /** The input of a stage the host runs by itself. */
+  function build(action: WorkflowAction): SubagentInput {
+    const config = preflight();
+    switch (action.kind) {
+      case "review_plan":
+        return { specialistId: config?.reviewerId, analysisPhase: "review-plan", planTaskId: action.planTaskId,
+          description: "Independent review of the grouping plan",
+          prompt: `Independently review grouping plan ${action.planTaskId} against the same evidence its author read and return the host review result.` };
+      case "revise_plan": {
+        const previous = task(action.planTaskId);
+        const parent = previous.handoff?.parentSnapshot;
+        const sources = previous.handoff?.sourceSnapshots?.map(receipt => ({ subagentId: receipt.subagentId, paths: [...receipt.paths], snapshotFromTaskId: previous.id }));
+        return {
+          specialistId: config?.engineerId, analysisPhase: "plan", ...objective(previous, "Revised grouping plan"),
+          prompt: `${previous.input.prompt}\n\nAn independent review of the previous proposal requested these corrections:\n`
+            + `${action.reasons.filter(Boolean).map(reason => `- ${reason}`).join("\n")}\n`
+            + "Return a corrected grouping proposal that resolves every correction without widening the scientific objective or the evidence.",
+          ...(parent ? { inputPaths: [...parent.paths], inputSnapshotFromTaskId: previous.id } : {}),
+          ...(sources?.length ? { inputSources: sources } : {}),
+        };
+      }
+      case "evaluate_implementation": {
+        const implementation = task(action.implementationId);
+        return { specialistId: config?.reviewerId, planReviewTaskId: implementation.input.planReviewTaskId,
+          description: "Full evaluation of the analysis implementation",
+          prompt: `Evaluate the sealed implementation of task ${implementation.id} (${implementation.input.description}). Verify the actual code, results, summary and reproducibility against the approved grouping plan and the delivered evidence, then return the host disposition with concrete findings.` };
+      }
+      case "repair_implementation": {
+        const implementation = task(action.implementationId);
+        return {
+          specialistId: config?.engineerId, analysisPhase: "implement", planTaskId: action.planTaskId, planReviewTaskId: action.planReviewTaskId,
+          ...objective(implementation, "Repair analysis implementation per evaluation"),
+          prompt: `${implementation.input.prompt}\n\nAn independent evaluation of this package requires REPAIR. Repair only the defects listed below in the existing package: keep the approved grouping plan, the evidence and every result not named here. Then verify, publish the requested artifacts and return the updated manifest.\n\nEvaluation findings:\n${action.findings}`,
+        };
+      }
+      case "implement": {
+        const previous = latest(config?.engineerId ?? "", "implement");
+        if (!previous) throw new Error("A host-run implementation needs the objective of an earlier implementation");
+        const source = task(previous.id);
+        return {
+          specialistId: config?.engineerId, analysisPhase: "implement", planTaskId: action.planTaskId, planReviewTaskId: action.planReviewTaskId,
+          ...objective(source, "Implement revised grouping plan"),
+          prompt: `${source.input.prompt}\n\nThe grouping plan was revised and independently approved after the previous evaluation. Implement the newly approved plan the host supplies; do not reuse the superseded grouping.`,
+        };
+      }
+      default:
+        throw new Error(`Workflow stage ${action.kind} needs a lead-authored objective`);
+    }
+  }
+
+  /** Finished outputs of the roles this stage depends on. Records without a delivery assessment carry no file list. */
+  function prerequisiteSources(role: string, contract: WorkflowContract): SubagentInput["inputSources"] {
+    const sources: NonNullable<SubagentInput["inputSources"]> = [];
+    let count = 0;
+    for (const dependency of contract.after.get(role) ?? []) {
+      const origin = latest(dependency, undefined);
+      const files = origin?.delivery?.files ?? [];
+      if (!origin || origin.delivery?.status === "partial" || origin.delivery?.status === "missing" || !files.length) continue;
+      const paths = files.filter(path => path !== "handoff.json" && !path.startsWith("inputs/")).slice(0, 50 - count);
+      if (!paths.length) continue;
+      count += paths.length;
+      sources.push({ subagentId: origin.id, paths });
+    }
+    return sources.length ? sources : undefined;
+  }
+
+  /** The lead's call for a stage that needs its objective. Stage inputs and references become host-owned. */
+  function assisted(action: WorkflowAction, input: SubagentInput, contract: WorkflowContract): SubagentInput {
+    const config = preflight();
+    const { analysisPhase: _phase, planTaskId: _plan, planReviewTaskId: _review, inputSnapshotFromTaskId, inputPaths, inputSources, ...authored } = input;
+    const supplied = inputPaths?.length || inputSources?.length;
+    const upstream = prerequisiteSources(actionRole(action, config) ?? "", contract);
+    const modelBindings = {
+      ...(inputPaths?.length ? { inputPaths } : {}), ...(inputSources?.length ? { inputSources } : {}),
+      ...(inputSnapshotFromTaskId ? { inputSnapshotFromTaskId } : {}),
+    };
+    switch (action.kind) {
+      case "plan":
+        return { ...authored, specialistId: config?.engineerId, analysisPhase: "plan", ...modelBindings,
+          ...(!supplied && upstream ? { inputSources: upstream } : {}) };
+      case "implement": {
+        // A retry may name a retained checkpoint; a first implementation gets exactly the approved evidence.
+        const retry = options.tasks().some(item => workflowRole(item) === config?.engineerId && item.input.analysisPhase === "implement" && item.turnCount > 0);
+        return { ...authored, specialistId: config?.engineerId, analysisPhase: "implement", planTaskId: action.planTaskId, planReviewTaskId: action.planReviewTaskId,
+          ...(retry ? modelBindings : {}) };
+      }
+      case "write_report": {
+        const implementation = task(action.implementationId);
+        const bundle = implementation.handoff?.analysisBundle;
+        if (!bundle) throw new Error(`Implementation ${implementation.id} has no sealed package to report on`);
+        // Only unrelated upstream outputs stay: the evaluated package supplies every analysis file.
+        const extra = (inputSources ?? []).filter(source => {
+          const record = options.getTask(source.subagentId);
+          return !!record && record.input.analysisPhase === undefined && !record.input.planReviewTaskId;
+        });
+        return { ...authored, specialistId: action.role,
+          inputSources: [{ subagentId: implementation.id, paths: [...bundle.paths], snapshotFromTaskId: action.evaluationId }, ...extra] };
+      }
+      case "dispatch":
+        return supplied || !upstream ? input : { ...input, specialistId: action.role, inputSources: upstream };
+      default:
+        return input;
+    }
+  }
+
+  /** Called before any guard sees the lead's call. */
+  function normalize(input: SubagentInput): WorkflowDispatch {
+    const contract = options.contract();
+    const current = state();
+    if (!contract || !current) return { kind: "run", input, initiatedBy: "model" };
+    const role = input.specialistId?.trim() ?? "";
+    const config = preflight();
+    // A call for a stage the host runs itself becomes that stage, whatever references the lead guessed.
+    const automatic = current.nextActions.find(action => automaticAction(action) && action.kind !== "redeliver" && actionRole(action, config) === role);
+    if (automatic) return { kind: "run", input: build(automatic), initiatedBy: "host" };
+    if (config && role === config.engineerId) {
+      const implement = current.nextActions.find(action => action.kind === "implement" && !action.automatic);
+      if (implement && (input.analysisPhase === "implement" || input.planReviewTaskId)) return { kind: "run", input: assisted(implement, input, contract), initiatedBy: "model" };
+      const planning = current.nextActions.find(action => action.kind === "plan");
+      if (planning && input.analysisPhase !== "implement") return { kind: "run", input: assisted(planning, input, contract), initiatedBy: "model" };
+      return { kind: "reject" };
+    }
+    const target = current.nextActions.find(action => (action.kind === "dispatch" || action.kind === "write_report") && action.role === role);
+    return target ? { kind: "run", input: assisted(target, input, contract), initiatedBy: "model" } : { kind: "reject" };
+  }
+
+  async function advance(): Promise<WorkflowAdvance | undefined> {
+    const executed: Subagent[] = [];
+    for (let step = 0; step < stepLimit; step++) {
+      const current = state();
+      const action = current && !current.activeTasks.length
+        ? current.nextActions.find(item => automaticAction(item) && item.kind !== "redeliver") : undefined;
+      if (!action) break;
+      const child = await options.run(build(action));
+      executed.push(child);
+      if (child.status !== "completed") break;
+    }
+    const current = state();
+    return executed.length && current ? { executed, state: current } : undefined;
+  }
+
+  let queue: Promise<unknown> = Promise.resolve();
+  return {
+    normalize,
+    state,
+    /** Runs the due host stages one at a time. Parallel task calls share one queue, so a stage is never started twice. */
+    tick(): Promise<WorkflowAdvance | undefined> {
+      const run = queue.then(advance);
+      queue = run.catch(() => undefined);
+      return run;
+    },
+    /** The `workflow` object every task result of an active workflow carries. */
+    report(current: WorkflowState, executed: readonly Subagent[] = [], note?: string): Record<string, unknown> {
+      const role = (action: WorkflowAction) => actionRole(action, preflight());
+      return {
+        stage: current.stage,
+        ...(note ? { note } : {}),
+        ...(executed.length ? { executed: executed.map(child => ({ task_id: child.id, specialist_id: child.specialistId ?? child.input.specialistId,
+          status: child.status, ...(child.delivery ? { delivery: child.delivery.status } : {}),
+          ...(child.structuredResult && typeof child.structuredResult === "object" && "disposition" in child.structuredResult
+            ? { disposition: child.structuredResult.disposition } : {}),
+          ...(child.error ? { error: child.error.slice(0, 300) } : {}) })) } : {}),
+        next: current.nextActions.map(action => ({ action: action.kind,
+          ...(role(action) ? { specialist_id: role(action) } : {}),
+          instruction: workflowInstruction(action) })),
+        ...(current.blockers.length ? { blockers: current.blockers } : {}),
+        ...(current.activeTasks.length ? { running: current.activeTasks } : {}),
+      };
+    },
+  };
+}
+
+export type WorkflowController = ReturnType<typeof createWorkflowController>;
+
+/** Returned by the completion check after the host ran due stages, so the lead continues from their results. */
+export function workflowAdvanceFeedback(advance: WorkflowAdvance, controller: WorkflowController): string {
+  return `The host ran ${advance.executed.length} workflow stage(s) that needed no decision: `
+    + `${JSON.stringify(controller.report(advance.state, advance.executed))}\n`
+    + "Use these results and continue with the stage named in \"next\". Do not repeat a stage the host already ran.";
+}

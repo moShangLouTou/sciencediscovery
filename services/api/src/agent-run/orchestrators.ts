@@ -36,6 +36,8 @@ export interface RequestExecutionRunInput {
 
 export interface MainRequestExecutionScope {
   beginExternalWait(): () => void;
+  /** False between two AgentRuns, for example while the completion check runs host workflow stages. */
+  isActive(): boolean;
   executeAgentRun(input: RequestExecutionRunInput): Promise<AgentRunResult>;
 }
 
@@ -53,6 +55,9 @@ export function runMainRequestExecution(options: {
     beginExternalWait() {
       if (!activeRun) throw new Error("No AgentRun is active");
       return activeRun.beginExternalWait();
+    },
+    isActive() {
+      return activeRun !== undefined;
     },
     async executeAgentRun(input) {
       if (executing) throw new Error("An AgentRun is already active");
