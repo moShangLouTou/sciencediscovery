@@ -2297,6 +2297,8 @@ async function executeAgentRun(
           }
           scheduleProgressFlush();
         };
+        const subagentWorkspaceRoot = store.agentWorkspacePath(sessionId, subagent.id);
+        const versions = new VersionStore(store.dataDir);
         try {
           handoff = resumed?.handoff ?? await prepareSubagentHandoff(store, sessionId, subagent.id, subagent.input);
           assertSubagentRequiredInputs(subagent.input, handoff.inputPaths);
@@ -2329,8 +2331,6 @@ async function executeAgentRun(
           });
           const subagentSkillIds = childCapabilities.skillIds;
           const subagentConnectorIds = childCapabilities.connectorIds;
-          const subagentWorkspaceRoot = store.agentWorkspacePath(sessionId, subagent.id);
-          const versions = new VersionStore(store.dataDir);
           if (subagent.input.analysisPhase === "plan") {
             await assertPlanningEvidence(versions, handoff, id => store.getSubagent(sessionId, id));
           }
@@ -2951,6 +2951,19 @@ async function executeAgentRun(
             status: failure.status,
             steps,
           };
+          // A task that was cut off keeps what it wrote: assess it, so a resume can finish the delivery
+          // instead of repeating the work. An assessment that cannot be made leaves the role to be dispatched again.
+          if (workflowContract?.required.includes(specialist?.id ?? "")) {
+            try {
+              const delivery = assessDelivery(subagent, {
+                files: await workspaceOutputFiles(versions, subagentWorkspaceRoot),
+                artifacts: store.listArtifacts(sessionId)
+                  .filter(artifact => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)
+                  .map(artifact => ({ artifactId: artifact.id, version: artifact.currentVersion })),
+              }, workflowContract);
+              if (delivery) subagent = { ...subagent, delivery };
+            } catch { /* The recorded failure stands. */ }
+          }
         } finally {
           clearTimeout(deadlineTimer!);
           for (const timer of progressTimers.values()) clearTimeout(timer);

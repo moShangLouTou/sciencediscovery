@@ -5638,6 +5638,7 @@ export class SessionStore {
         ...(task.error ? { error: task.error.slice(0, 300) } : {}),
         ...(task.resultValidation ? { resultValidation: { status: task.resultValidation.status } } : {}),
         ...(task.redeliveries !== undefined ? { redeliveries: task.redeliveries } : {}),
+        ...(task.contextRef && !task.interruptedByRestart ? { contextSaved: true } : {}),
         ...(decision(task) ? { decision: decision(task) } : {}),
       })).toSorted((left, right) => left.createdAt.localeCompare(right.createdAt));
   }

@@ -61,13 +61,21 @@ export function withDeliveryManifest(input: SubagentInput): SubagentInput {
   } };
 }
 
-/** One more leg on the same saved context: the work is done, only its files are missing. */
-export function redeliveryPrompt(missing: readonly string[]): string {
+/**
+ * One more leg on the same saved context. After a normal ending the work is done and only its files are
+ * missing; after an interruption the leg continues what was left unfinished.
+ */
+export function redeliveryPrompt(missing: readonly string[], interrupted?: string): string {
   const absent = missing.length
     ? `These requested outputs were not delivered:\n${missing.map(item => `- ${item}`).join("\n")}`
     : "No package file was written to the workspace.";
-  return `Your task ended, but its delivery is incomplete. ${absent}\n`
-    + "Write the missing package files now from the results already in your context. Do not repeat retrieval or extraction that is already done, and do not start new work. "
+  const reason = interrupted?.trim().replace(/[.。]?$/, ".");
+  const opening = reason
+    ? `Your previous run did not finish: ${reason} Its workspace, files and saved context are intact.\n${absent}\n`
+      + "Finish the delivery from the results already in your context or on disk. Do not repeat retrieval or extraction that is already done, and do not start new work. "
+    : `Your task ended, but its delivery is incomplete. ${absent}\n`
+      + "Write the missing package files now from the results already in your context. Do not repeat retrieval or extraction that is already done, and do not start new work. ";
+  return `${opening}`
     + "If no usable evidence was found, write nothing more and return status INSUFFICIENT with the reason. "
     + "Verify the files exist, then return the host delivery result again: the existing package paths, anything still missing and your coverage.\nOutput schema:\n"
     + JSON.stringify(DELIVERY_SCHEMA);
@@ -105,15 +113,18 @@ function strings(value: unknown, limit: number, maxLength: number): string[] {
  * files in the workspace snapshot, declared Artifacts and a validated manifest. It does not read
  * the content: whether the package is scientifically sufficient is the evaluator's question.
  *
- * `undefined` means the role has no host contract, or the task did not finish; such records keep
- * their earlier meaning.
+ * `undefined` means the role has no host contract, or the task is still running or was cancelled; such
+ * records keep their earlier meaning. A task that was cut off is assessed on what it retained, so its
+ * results stay usable and a resume can finish the delivery instead of repeating the work.
  */
 export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: WorkflowContract | undefined): SubagentDelivery | undefined {
   const role = task.specialistId ?? task.input.specialistId;
-  if (!role || !contract?.required.includes(role) || task.status !== "completed") return undefined;
+  const interrupted = task.status === "failed" || task.status === "timed_out";
+  if (!role || !contract?.required.includes(role) || !(task.status === "completed" || interrupted)) return undefined;
   const exists = (path: string) => (facts.files.get(path) ?? 0) > 0;
   const requested = [...new Set((task.input.brief?.outputRequirements ?? [])
     .map(declaredDeliverablePath).filter((path): path is string => !!path))];
+  const outputs = [...facts.files].filter(([path, size]) => size > 0 && !path.startsWith("inputs/")).map(([path]) => path);
   const base = { artifacts: facts.artifacts, assessedAt: new Date().toISOString() };
   const preflight = contract.analysisPreflight;
   // A read-only phase delivers its host-validated proposal, never a file.
@@ -126,7 +137,12 @@ export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: W
   }
   if (deliveryManifestRole(role, contract)) {
     const result = task.resultValidation?.status === "passed" && record(task.structuredResult) ? task.structuredResult : undefined;
-    if (!result) return { ...base, status: "missing", files: [], missing: requested, note: "The final response was not a valid delivery result." };
+    if (!result) {
+      if (!interrupted) return { ...base, status: "missing", files: [], missing: requested, note: "The final response was not a valid delivery result." };
+      // No delivery result says which files are the package, so the retained outputs are what there is to hand on.
+      return { ...base, status: outputs.length ? "partial" : "missing", files: outputs.slice(0, 50), missing: requested.filter(path => !exists(path)),
+        note: "The task ended before it returned a delivery result; the files are what its workspace retained." };
+    }
     const declared = strings(result.files, 50, 2000);
     // A path the manifest names but the workspace lacks is an undelivered file, not a delivered one.
     const files = declared.filter(exists);
@@ -146,7 +162,6 @@ export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: W
     };
   }
   if (!FILE_ROLES.has(role)) return undefined;
-  const outputs = [...facts.files].filter(([path, size]) => size > 0 && !path.startsWith("inputs/")).map(([path]) => path);
   const missing = requested.filter(path => !exists(path));
   const delivered = facts.artifacts.length > 0 || requested.some(exists) || (!requested.length && outputs.length > 0);
   return { ...base, status: delivered ? (missing.length ? "partial" : "ready") : "missing",

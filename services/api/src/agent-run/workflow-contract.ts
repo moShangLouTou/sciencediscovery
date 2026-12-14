@@ -113,6 +113,8 @@ export type WorkflowTask = Pick<Subagent, "id" | "specialistId" | "status" | "tu
   decision?: { verdict?: string; checks?: Record<string, string>; reasons?: string[]; findings?: string };
   redeliveries?: number;
   resultValidation?: Pick<NonNullable<Subagent["resultValidation"]>, "status">;
+  /** The task's own model context is saved, so a host resume continues it instead of starting over. */
+  contextSaved?: boolean;
 };
 
 export function workflowRole(task: WorkflowTask): string {

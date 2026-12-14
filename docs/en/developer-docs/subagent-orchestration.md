@@ -205,7 +205,7 @@ The lead still writes the objective of the first grouping plan, the first implem
 
 Every task result of an active workflow carries a `workflow` object: the stage, the stages the host ran, the next allowed step with one instruction, and any blocker. The completion check runs due stages itself before it returns feedback to the lead.
 
-An incomplete delivery is resumed once: the host continues the same task on its saved context for up to 20 model turns and asks only for the missing files. A second incomplete delivery is reported as a blocker instead of being resumed again. INSUFFICIENT describes the evidence, not the work: it never stands for a file that was asked for and not written, and it is reported for a role only while it is that role's latest delivery.
+An incomplete delivery is resumed once: the host continues the same task on its saved context for up to 20 model turns and asks only for the missing files. A second incomplete delivery is reported as a blocker instead of being resumed again. A task that ended as `failed` or `timed_out` is assessed the same way, on what its workspace retained. With its own context saved it is resumed once in the same way and told why it stopped; without a saved context a resume would start over, so the role is dispatched again. A cancelled task is never resumed. INSUFFICIENT describes the evidence, not the work: it never stands for a file that was asked for and not written, and it is reported for a role only while it is that role's latest delivery.
 
 A refused `task` call reaches the lead together with the stages that may still be dispatched, or with the instruction to stop and report the blockers.
 

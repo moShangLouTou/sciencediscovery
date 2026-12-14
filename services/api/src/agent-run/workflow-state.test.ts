@@ -77,6 +77,33 @@ test("a second incomplete delivery after the automatic resume is a blocker, not 
   assert.equal(state.blockers[0]?.kind, "delivery_incomplete");
 });
 
+test("a task that was cut off with its context saved asks for one automatic resume; without it the role is dispatched again", () => {
+  const cutOff = (extra: Partial<WorkflowTask> = {}) => task("search", searcher, { status: "timed_out", error: "Subagent exceeded maxTurns=60",
+    delivery: { status: "partial", files: ["candidates.json"], missing: ["literature_sources.json"] }, contextSaved: true, ...extra });
+  const state = deriveWorkflowState(contract(), [cutOff()]);
+  assert.equal(state?.stage, "delivery_incomplete");
+  assert.deepEqual(state?.nextActions, [{ kind: "redeliver", taskId: "search", role: searcher, missing: ["literature_sources.json"],
+    interrupted: "Subagent exceeded maxTurns=60" }]);
+  // Its context was never saved, so a resume would start over: the lead dispatches the role with its full budget.
+  const cold = deriveWorkflowState(contract(), [cutOff({ contextSaved: false })]);
+  assert.deepEqual(cold?.nextActions, [{ kind: "dispatch", role: searcher }]);
+  assert.deepEqual(cold?.blockers, []);
+  // A second interruption is a blocker, not another resume.
+  const again = deriveWorkflowState(contract(), [cutOff({ status: "failed", redeliveries: 1 })]);
+  assert.deepEqual(again?.nextActions, [{ kind: "dispatch", role: searcher }]);
+  assert.equal(again?.blockers[0]?.kind, "delivery_incomplete");
+  // A cancelled task is the user's decision and is never resumed.
+  assert.deepEqual(deriveWorkflowState(contract(), [cutOff({ status: "cancelled" })])?.nextActions, [{ kind: "dispatch", role: searcher }]);
+});
+
+test("a task that was cut off after writing every requested output is reported, not resumed", () => {
+  const state = deriveWorkflowState(contract(), [task("search", searcher, { status: "failed", contextSaved: true,
+    delivery: { status: "ready", files: ["sources.json"], missing: [] } })]);
+  assert.deepEqual(state?.nextActions, [{ kind: "dispatch", role: searcher }]);
+  assert.equal(state?.blockers[0]?.kind, "delivery_incomplete");
+  assert.match(state?.blockers[0]?.detail ?? "", /after writing every requested output[\s\S]*subagent_files/);
+});
+
 test("an explicit no-evidence conclusion counts as delivered and is reported; it does not switch off host-run stages", () => {
   const state = deriveWorkflowState(contract(), [task("search", searcher, { delivery: { status: "ready", files: [], coverage: "INSUFFICIENT" } })]);
   assert.ok(state);

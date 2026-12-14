@@ -323,6 +323,22 @@ test("an incomplete delivery is resumed on its own saved context, and the lead's
   assert.deepEqual(call.resume, { taskId: "search", maxTurns: 20 });
 });
 
+test("a task that was cut off with its context saved is resumed on that context and told why it stopped", async context => {
+  const h = await harness(context, contract);
+  const assessedAt = "2026-12-14T00:00:00.000Z";
+  await h.put({ id: "extract", specialistId: extractor, status: "timed_out", error: "Subagent exceeded maxTurns=60", turnCount: 60, maxTurns: 60,
+    contextRef: snapshot(DIGEST),
+    input: { description: "Extract", prompt: "Extract effect sizes", specialistId: extractor },
+    delivery: { status: "partial", files: ["data/candidates.json"], artifacts: [], missing: ["data/effect_sizes.csv"], assessedAt } });
+  h.scripted.push(() => ({ status: "completed", delivery: { status: "ready", files: ["data/effect_sizes.csv"], artifacts: [], missing: [], assessedAt } }));
+  const advanced = await h.controller.tick();
+  assert.deepEqual(advanced?.executed.map(child => child.id), ["extract"], "the same task, not a new one");
+  assert.deepEqual(h.resumes, [{ resumeTaskId: "extract", maxTurns: 20 }]);
+  assert.match(h.inputs[0]?.prompt ?? "", /^Your previous run did not finish: Subagent exceeded maxTurns=60\. Its workspace, files and saved context are intact\./);
+  assert.match(h.inputs[0]?.prompt ?? "", /- data\/effect_sizes\.csv/);
+  assert.equal(h.controller.state()?.pendingRoles.includes(extractor), false);
+});
+
 test("a delivery resume keeps the task's history and handoff, restarts only its own turn budget and is counted", () => {
   const finished = normalizePersistedSubagent({ id: "search", sessionId: "session", parentTurnId: "run", status: "completed", turnCount: 59, maxTurns: 60,
     input: { description: "Retrieve", prompt: "Find sources", specialistId: searcher }, resultValidation: { status: "passed", errors: [], validatedAt: "now" },

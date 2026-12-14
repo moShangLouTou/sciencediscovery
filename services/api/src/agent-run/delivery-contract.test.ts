@@ -131,7 +131,30 @@ test("an explicit no-evidence conclusion is delivered unless a file that was ask
   assert.deepEqual(sources?.missing, unread);
   const absent = assessDelivery(task(extractor, { result: manifest("PARTIAL", ["data/evidence.json"], ["data/gaps.md", ...unread]) }), facts(["data/evidence.json"]), contract);
   assert.equal(absent?.status, "partial", "a reported path that was not written still makes the delivery incomplete");
-  assert.equal(assessDelivery(task(extractor, { status: "failed", result: manifest("SUFFICIENT", []) }), facts([]), contract), undefined);
+  assert.equal(assessDelivery(task(extractor, { status: "failed", result: manifest("SUFFICIENT", []) }), facts([]), contract)?.status, "missing",
+    "a task that failed is assessed like any other; a cancelled one is not");
+  assert.equal(assessDelivery(task(extractor, { status: "cancelled", result: manifest("SUFFICIENT", []) }), facts([]), contract), undefined);
+});
+
+test("a task that was cut off is assessed on what it retained; a cancelled one is not assessed", () => {
+  const named = { goal: "Table", constraints: ["Traceable"], collaborationRules: ["Report gaps"], outputRequirements: ["evidence_table.csv"] };
+  // The budget ran out after the extractor staged its sources: no delivery result says which files are the package.
+  const cutOff = assessDelivery(task(extractor, { status: "timed_out", brief: named }),
+    facts(["extraction/txt/barnes2020.txt", "build_package.py", "inputs/sources.json"]), contract);
+  assert.equal(cutOff?.status, "partial");
+  assert.deepEqual(cutOff?.files, ["extraction/txt/barnes2020.txt", "build_package.py"]);
+  assert.deepEqual(cutOff?.missing, ["evidence_table.csv"]);
+  assert.match(cutOff?.note ?? "", /ended before it returned a delivery result/);
+  assert.equal(assessDelivery(task(extractor, { status: "failed" }), facts([]), contract)?.status, "missing");
+  assert.equal(assessDelivery(task(extractor, { status: "cancelled", brief: named }), facts(["evidence_table.csv"]), contract), undefined,
+    "a task the user cancelled is never resumed");
+  // A file-delivering role is judged by the outputs that exist, whether or not the task concluded.
+  const brief = { goal: "Brief", constraints: [], collaborationRules: [], outputRequirements: ["evidence_brief.md"] };
+  assert.equal(assessDelivery(task(writer, { status: "timed_out", brief }), facts(["evidence_brief.md"]), contract)?.status, "ready");
+  assert.equal(assessDelivery(task(writer, { status: "failed", brief }), facts(["draft.md"]), contract)?.status, "missing");
+  const interrupted = redeliveryPrompt(["evidence_table.csv"], "Subagent exceeded maxTurns=60");
+  assert.match(interrupted, /^Your previous run did not finish: Subagent exceeded maxTurns=60\. Its workspace, files and saved context are intact\.\nThese requested outputs were not delivered:\n- evidence_table\.csv\n/);
+  assert.match(interrupted, /Finish the delivery from the results already in your context or on disk/);
 });
 
 test("the manifest the lead reads moves a file that was never written to missing", () => {

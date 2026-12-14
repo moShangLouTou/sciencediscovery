@@ -140,7 +140,7 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
         };
       }
       case "redeliver":
-        return { specialistId: action.role, description: "Complete the delivery of the task", prompt: redeliveryPrompt(action.missing) };
+        return { specialistId: action.role, description: "Complete the delivery of the task", prompt: redeliveryPrompt(action.missing, action.interrupted) };
       case "implement": {
         const previous = latest(config?.engineerId ?? "", "implement");
         if (!previous) throw new Error("A host-run implementation needs the objective of an earlier implementation");

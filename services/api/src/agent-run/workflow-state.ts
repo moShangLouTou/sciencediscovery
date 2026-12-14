@@ -36,7 +36,7 @@ export type WorkflowAction =
   | { kind: "revise_plan"; planTaskId: string; reasons: string[]; reviewTaskId?: string; evaluationId?: string }
   | { kind: "evaluate_implementation"; implementationId: string; digest: string; files: number }
   | { kind: "repair_implementation"; implementationId: string; evaluationId: string; planTaskId: string; planReviewTaskId: string; findings: string }
-  | { kind: "redeliver"; taskId: string; role: string; missing: string[] };
+  | { kind: "redeliver"; taskId: string; role: string; missing: string[]; interrupted?: string };
 
 export interface WorkflowState {
   /** Compact label such as `implementation_sealed`, or `complete` once every required role has delivered. */
@@ -199,22 +199,34 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
   for (const role of pendingRoles.filter(ready)) {
     // The analysis lineage above owns the engineer and evaluator roles.
     if (config && (role === config.engineerId || role === config.reviewerId)) continue;
-    const interrupted = tasks.findLast(task => workflowRole(task) === role && task.status !== "completed" && task.status !== "running"
-      && (task.redeliveries ?? 0) > 0 && task.delivery && task.delivery.status !== "ready");
+    const stopped = (task: WorkflowTask) => task.status !== "completed" && task.status !== "running";
+    const cutOff = (task: WorkflowTask) => task.status === "failed" || task.status === "timed_out";
+    const incomplete = (task: WorkflowTask) => task.delivery?.status === "partial" || task.delivery?.status === "missing";
+    const interrupted = tasks.findLast(task => workflowRole(task) === role && stopped(task) && (task.redeliveries ?? 0) > 0
+      && task.delivery && task.delivery.status !== "ready");
     if (interrupted) {
       blockers.push({ kind: "delivery_incomplete", role, taskId: interrupted.id,
         detail: `Task ${interrupted.id} ended as ${interrupted.status} while completing its delivery. Its saved context and retained files remain: inspect subagent_files and name them in inputSources when dispatching ${role}, instead of repeating finished work.` });
-    }
-    const undelivered = tasks.findLast(task => workflowRole(task) === role && task.status === "completed"
-      && (task.delivery?.status === "partial" || task.delivery?.status === "missing"));
-    if (undelivered) {
-      if ((undelivered.redeliveries ?? 0) < WORKFLOW_MAX_REDELIVERIES) {
-        actions.push({ kind: "redeliver", taskId: undelivered.id, role, missing: undelivered.delivery?.missing ?? [] });
-      } else {
-        blockers.push({ kind: "delivery_incomplete", role, taskId: undelivered.id,
-          detail: `Task ${undelivered.id} (${role}) ended without a complete delivery after an automatic resume. Missing: ${(undelivered.delivery?.missing ?? []).join(", ") || "no package file"}. Decide whether to narrow the request or report the gap.` });
+    } else {
+      // A task that was cut off keeps what it wrote. With its own context saved, one resume finishes the delivery.
+      const recoverable = tasks.findLast(task => workflowRole(task) === role && cutOff(task) && incomplete(task) && task.contextSaved);
+      const undelivered = tasks.findLast(task => workflowRole(task) === role && task.status === "completed" && incomplete(task));
+      const due = recoverable ?? undelivered;
+      if (due && (due.redeliveries ?? 0) < WORKFLOW_MAX_REDELIVERIES) {
+        actions.push({ kind: "redeliver", taskId: due.id, role, missing: due.delivery?.missing ?? [],
+          ...(due.status === "completed" ? {} : { interrupted: due.error ?? `it ended as ${due.status}` }) });
+        continue;
       }
-      continue;
+      if (due) {
+        blockers.push({ kind: "delivery_incomplete", role, taskId: due.id,
+          detail: `Task ${due.id} (${role}) ended without a complete delivery after an automatic resume. Missing: ${(due.delivery?.missing ?? []).join(", ") || "no package file"}. Decide whether to narrow the request or report the gap.` });
+        continue;
+      }
+      const unconcluded = tasks.findLast(task => workflowRole(task) === role && cutOff(task) && task.delivery?.status === "ready");
+      if (unconcluded) {
+        blockers.push({ kind: "delivery_incomplete", role, taskId: unconcluded.id,
+          detail: `Task ${unconcluded.id} ended as ${unconcluded.status} after writing every requested output. Its retained files remain: inspect subagent_files and name them in inputSources when dispatching ${role}, instead of repeating finished work.` });
+      }
     }
     const accepted = role === "builtin-report-writer" && evaluation?.delivery?.implementationId && evaluation.delivery.digest;
     actions.push(accepted
