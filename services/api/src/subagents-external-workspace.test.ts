@@ -28,10 +28,12 @@ import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, 
 import { createAnalysisDispatcher } from "./agent-run/analysis-dispatch.js";
 import { VersionStore } from "@sciencediscovery/cas";
 import { finalizeStructuredResult } from "./agent-run/structured-finalization.js";
-import { implementationFiles, prepareAnalysisDelivery, sealAnalysisBundle } from "./agent-run/analysis-delivery.js";
+import { implementationFiles, prepareAnalysisDelivery, sealAnalysisBundle, workspaceOutputFiles } from "./agent-run/analysis-delivery.js";
+import { assessDelivery } from "./agent-run/delivery-contract.js";
+import { createWorkflowController } from "./agent-run/workflow-controller.js";
 import { type WorkflowContract } from "./agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "./agent-run/workflow-state.js";
-import type { SubagentInput } from "@sciencediscovery/schema";
+import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
 import { prepareHyperbotTools } from "./agent-run/hyperbot-tools.js";
 
 async function fixture(context: TestContext): Promise<{ store: SessionStore; outside: string }> {
@@ -653,6 +655,133 @@ test("mixed parent and task evidence remains pinned through planning, review and
   await complete(newer);
   assert.ok(feedback(), "an earlier ACCEPT cannot approve a new implementation");
 
+});
+
+test("host-run stages pass the ordinary guards and pin the same evidence as a lead dispatch", async context => {
+  const { store, session, source } = await retainedSource(context);
+  const parentRoot = store.workspacePath(session.id);
+  await writeFile(join(parentRoot, "parent.csv"), "value\n10\n");
+  const retained = store.getSubagent(session.id, source.id);
+  assert.ok(retained);
+  await store.updateSubagent({ ...retained, status: "completed", turnCount: 1, specialistId: "builtin-evidence-extractor" });
+  const scope = new Set(["run"]);
+  const contract: WorkflowContract = { required: ["builtin-evidence-extractor", "builtin-code-engineer", "builtin-result-evaluator"],
+    after: new Map([["builtin-code-engineer", ["builtin-evidence-extractor"]], ["builtin-result-evaluator", ["builtin-code-engineer"]]]),
+    analysisPreflight: { engineerId: "builtin-code-engineer", reviewerId: "builtin-result-evaluator" } };
+  const get = (id: string) => store.getSubagent(session.id, id);
+  /** Everything the runner does before a child starts: guards, delivery preparation, the record and its handoff. */
+  async function start(input: SubagentInput, host: boolean): Promise<Subagent> {
+    const tasks = store.listSubagentStates(session.id, scope);
+    const routed = createAnalysisDispatcher()({ input, role: input.specialistId, tasks, scope, contract, getTask: get, publishedPaths: () => [], host });
+    const prepared = await prepareAnalysisDelivery(store, session.id, routed, input.specialistId, contract, tasks);
+    const task = await store.createSubagent(session.id, "run", prepared);
+    const handoff = await prepareSubagentHandoff(store, session.id, task.id, prepared);
+    assertPlanningInputs(prepared, handoff);
+    return store.updateSubagent({ ...task, handoff });
+  }
+  const hostInputs: SubagentInput[] = [];
+  const controller = createWorkflowController({ contract: () => contract, tasks: () => store.listSubagentStates(session.id, scope), getTask: get,
+    run: async (input, resume) => { assert.equal(resume, undefined); hostInputs.push(input); return start(input, true); } });
+  const childRoot = (task: Subagent) => store.agentWorkspacePath(session.id, task.id);
+  const read = (task: Subagent, path: string) => readFile(join(childRoot(task), path), "utf8");
+  const next = async (): Promise<Subagent> => {
+    const executed = (await controller.tick())?.executed;
+    assert.equal(executed?.length, 1, JSON.stringify(controller.report(controller.state()!)));
+    const first = executed?.[0];
+    assert.ok(first);
+    return first;
+  };
+
+  const lead = controller.normalize({ specialistId: "builtin-code-engineer", description: "Plan", prompt: "Inspect parent.csv and data.csv",
+    inputPaths: ["parent.csv"], inputSources: [{ subagentId: source.id, paths: ["data.csv"] }] });
+  assert.ok(lead.kind === "run");
+  const plan = await start(lead.input, false);
+  assert.equal(plan.input.analysisPhase, "plan");
+  const checks = Object.fromEntries(["measure", "exposure", "population", "time_horizon", "units", "useful_statistics", "independence"].map(name => [name, "PASS"]));
+  const proposal = { group_by: ["metric"], comparability_fields: ["metric", "exposure", "population", "horizon", "units"],
+    dimensions: Object.fromEntries(["measure", "exposure", "population", "time_horizon", "units"].map(name => [name, { fields: [name] }])),
+    normalization_rules: ["Preserve unlike exposures and horizons"], representative_groups: [{ keys: { metric: "HR" }, source_rows: ["parent.csv:2", "data.csv:2"], rationale: "Inspect row comparability" }],
+    statistics: { minimum_group_size: 2, planned_summary: "Descriptive only", singleton_policy: "Report separately", independence_policy: "Count studies once" } };
+  const close = async (task: Subagent, result: unknown) => {
+    const validation = validateSubagentStructuredResult(task.input.brief, JSON.stringify(result));
+    assert.equal(validation.resultValidation?.status, "passed");
+    return store.updateSubagent({ ...task, ...validation, status: "completed", turnCount: 1 });
+  };
+  await close(plan, proposal);
+  // The live evidence changes after planning. Every later stage must still see the planner's version.
+  await writeFile(join(parentRoot, "parent.csv"), "value\n999\n");
+  await writeFile(join(store.agentWorkspacePath(session.id, source.id), "data.csv"), "value\n999\n");
+  const reviewOf = async (task: Subagent, verdict: "ACCEPT" | "REVISE") => {
+    const digest = analysisPreflightContext(task.input, contract, get, scope)?.match(/Plan SHA-256: ([a-f0-9]{64})/)?.[1];
+    assert.ok(digest);
+    return close(task, { plan_task_id: task.input.planTaskId, plan_sha256: digest, verdict, reasons: verdict === "REVISE" ? ["Contrast is not comparable"] : [],
+      checks: verdict === "REVISE" ? { ...checks, exposure: "FAIL" } : checks });
+  };
+
+  // Review, revision and the second review run without the lead and stay pinned to the planner's evidence.
+  const review = await next();
+  assert.equal(review.input.analysisPhase, "review-plan");
+  assert.equal(review.input.planTaskId, plan.id);
+  assert.equal(await read(review, "parent.csv"), "value\n10\n");
+  assert.equal(await read(review, "data.csv"), "value\n44\n");
+  await reviewOf(review, "REVISE");
+  const revised = await next();
+  assert.equal(revised.input.analysisPhase, "plan");
+  assert.equal(revised.input.inputSnapshotFromTaskId, plan.id);
+  assert.deepEqual(revised.input.inputSources, [{ subagentId: source.id, paths: ["data.csv"], snapshotFromTaskId: plan.id }]);
+  assert.match(revised.input.prompt, /Contrast is not comparable/);
+  assert.equal(await read(revised, "parent.csv"), "value\n10\n");
+  assert.equal(await read(revised, "data.csv"), "value\n44\n");
+  await close(revised, { ...proposal, group_by: ["metric", "exposure"] });
+  const approval = await next();
+  assert.equal(approval.input.planTaskId, revised.id);
+  await reviewOf(approval, "ACCEPT");
+  assert.deepEqual(controller.state()?.nextActions, [{ kind: "implement", planTaskId: revised.id, planReviewTaskId: approval.id, automatic: false }]);
+
+  // The first implementation is the lead's call; a guessed review reference is replaced by the accepted one.
+  const implement = controller.normalize({ specialistId: "builtin-code-engineer", analysisPhase: "implement", description: "Implement",
+    prompt: "Use the approved evidence", planReviewTaskId: "guessed-review" });
+  assert.ok(implement.kind === "run");
+  const implementation = await start(implement.input, false);
+  assert.equal(implementation.input.planReviewTaskId, approval.id);
+  assert.equal(await read(implementation, "parent.csv"), "value\n10\n");
+  const manifest = { code: ["analysis.py"], data: ["derived.csv"], results: ["results.csv"], summary: ["summary.md"] };
+  const root = childRoot(implementation);
+  await writeFile(join(root, "grouping_plan.json"), JSON.stringify({ ...proposal, group_by: ["metric", "exposure"] }));
+  const files: Array<[string, string]> = [["analysis.py", "print(44)"], ["derived.csv", "value\n44"], ["results.csv", "count\n44\n"], ["summary.md", "44 columns"]];
+  for (const [path, content] of files) await writeFile(join(root, path), content);
+  await assertImplementedPlan(implementation.input, root, contract, get, scope);
+  const seal = async (task: Subagent) => {
+    const validation = validateSubagentStructuredResult(task.input.brief, JSON.stringify(manifest));
+    const analysisBundle = await sealAnalysisBundle(store, task, validation.structuredResult);
+    const closed = { ...task, ...validation, status: "completed" as const, turnCount: 1, handoff: { ...task.handoff!, analysisBundle } };
+    const delivery = assessDelivery(closed, { files: await workspaceOutputFiles(new VersionStore(store.dataDir), childRoot(task)), artifacts: [] }, contract);
+    assert.deepEqual(delivery?.files, analysisBundle.paths);
+    return store.updateSubagent({ ...closed, ...(delivery ? { delivery } : {}) });
+  };
+  await seal(implementation);
+
+  // Evaluation, repair and the second evaluation run without the lead and use the sealed version, not the live files.
+  await writeFile(join(root, "results.csv"), "corrupted after sealing");
+  const evaluation = await next();
+  assert.equal(evaluation.input.planReviewTaskId, approval.id);
+  assert.equal(await read(evaluation, "results.csv"), "count\n44\n");
+  assert.match(await read(evaluation, "grouping_plan.json"), /"group_by"/);
+  const decide = (task: Subagent, disposition: string) => close(task, { disposition, findings: "Summary counts disagree with results" });
+  await decide(evaluation, "REPAIR");
+  const repair = await next();
+  assert.equal(repair.input.analysisPhase, "implement");
+  assert.equal(repair.input.planReviewTaskId, approval.id);
+  assert.match(repair.input.prompt, /requires REPAIR[\s\S]*Summary counts disagree with results$/);
+  assert.equal(await read(repair, "results.csv"), "count\n44\n");
+  await writeFile(join(childRoot(repair), "summary.md"), "44 columns");
+  await seal(repair);
+  const accepted = await next();
+  assert.notEqual(accepted.id, evaluation.id);
+  await decide(accepted, "ACCEPT");
+  assert.equal(controller.state()?.stage, "complete");
+  // The lead dispatched two stages: the grouping plan and the first implementation.
+  assert.equal(hostInputs.length, 6, "review, revision, second review, evaluation, repair and second evaluation ran without the lead");
 });
 
 test("parent snapshot reuse cannot widen a receipt, cross sessions or fall back to live files", async context => {

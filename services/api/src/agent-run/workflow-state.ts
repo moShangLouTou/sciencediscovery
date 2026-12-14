@@ -125,7 +125,8 @@ function analysisStage(contract: WorkflowContract, tasks: readonly WorkflowTask[
   const decision = evaluations.filter(task => delivered(task) && task.delivery?.disposition).at(-1);
   const disposition = decision?.delivery?.disposition;
   if (!decision || !disposition) {
-    const failed = evaluations.filter(task => !delivered(task));
+    // An evaluation that ended without a readable disposition decided nothing; it is a failed attempt.
+    const failed = evaluations.filter(task => !delivered(task) || !task.delivery?.disposition);
     if (failed.length >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.reviewerId, failed.at(-1)!, "full result evaluation"));
     else actions.push({ kind: "evaluate_implementation", implementationId: sealed.id, digest,
       files: sealed.delivery?.fileCount ?? sealed.delivery?.files?.length ?? 0 });
@@ -198,6 +199,12 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
   for (const role of pendingRoles.filter(ready)) {
     // The analysis lineage above owns the engineer and evaluator roles.
     if (config && (role === config.engineerId || role === config.reviewerId)) continue;
+    const interrupted = tasks.findLast(task => workflowRole(task) === role && task.status !== "completed" && task.status !== "running"
+      && (task.redeliveries ?? 0) > 0 && task.delivery && task.delivery.status !== "ready");
+    if (interrupted) {
+      blockers.push({ kind: "delivery_incomplete", role, taskId: interrupted.id,
+        detail: `Task ${interrupted.id} ended as ${interrupted.status} while completing its delivery. Its saved context and retained files remain: inspect subagent_files and name them in inputSources when dispatching ${role}, instead of repeating finished work.` });
+    }
     const undelivered = tasks.findLast(task => workflowRole(task) === role && task.status === "completed"
       && (task.delivery?.status === "partial" || task.delivery?.status === "missing"));
     if (undelivered) {

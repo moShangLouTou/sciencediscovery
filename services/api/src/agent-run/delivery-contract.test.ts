@@ -115,7 +115,7 @@ test("file-delivering roles are checked structurally and custom roles keep their
   assert.equal(assessDelivery(task(searcher), facts([]), undefined), undefined);
 });
 
-test("a sealed implementation is ready with its package; one resumed from before sealing still counts", () => {
+test("a sealed implementation is ready with its package; read-only phases and unsealed legacy work stay unassessed", () => {
   const bundle = { checkpointId: "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d", digest: `sha256:${"c".repeat(64)}`, paths: ["analysis/run.py", "results/summary.csv"] };
   const sealed = task(engineer, { handoff: { workspaceId: "ws", inputPaths: [], manifestPath: "handoff.json", privateWorkspacePath: "subagents/x", analysisBundle: bundle },
     result: { code: ["analysis/run.py"], data: ["data.csv"], results: ["results/summary.csv"], summary: ["README.md"] } });
@@ -123,6 +123,15 @@ test("a sealed implementation is ready with its package; one resumed from before
   const delivered = assessDelivery(sealed, facts([]), contract);
   assert.equal(delivered?.status, "ready");
   assert.deepEqual(delivered?.files, bundle.paths);
+  // A grouping plan is read-only: its proposal is the delivery, and judging it by files would stall the workflow.
+  const grouping = task(engineer, { result: { group_by: ["metric"] } });
+  grouping.input.analysisPhase = "plan";
+  assert.equal(assessDelivery(grouping, facts([]), contract), undefined);
+  // An implementation resumed from before sealing never meets the manifest check and keeps its earlier meaning.
+  const legacy = task(engineer, { result: { code: ["analysis.py"], data: ["data.csv"], results: ["results.csv"], summary: ["summary.md"] },
+    handoff: { workspaceId: "ws", inputPaths: [], manifestPath: "handoff.json", privateWorkspacePath: "subagents/x" } });
+  legacy.input.analysisPhase = "implement";
+  assert.equal(assessDelivery(legacy, facts(["analysis.py"]), contract), undefined);
 });
 
 test("workspace output sizes exclude handoff bookkeeping", async context => {

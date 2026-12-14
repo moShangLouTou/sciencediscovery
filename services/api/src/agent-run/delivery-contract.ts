@@ -90,6 +90,14 @@ export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: W
     .map(declaredDeliverablePath).filter((path): path is string => !!path))];
   const base = { artifacts: facts.artifacts, assessedAt: new Date().toISOString() };
   const preflight = contract.analysisPreflight;
+  // A read-only phase delivers its host-validated proposal, never a file.
+  if (task.input.analysisPhase === "plan" || task.input.analysisPhase === "review-plan") return undefined;
+  if (preflight && role === preflight.engineerId && task.input.analysisPhase === "implement") {
+    const bundle = task.handoff?.analysisBundle;
+    // An implementation resumed from before sealing never meets the manifest check. It stays unassessed,
+    // exactly as records written before delivery contracts existed.
+    return bundle ? { ...base, status: "ready", files: [...bundle.paths], missing: [] } : undefined;
+  }
   if (deliveryManifestRole(role, contract)) {
     const result = task.resultValidation?.status === "passed" && record(task.structuredResult) ? task.structuredResult : undefined;
     if (!result) return { ...base, status: "missing", files: [], missing: requested, note: "The final response was not a valid delivery result." };
@@ -107,12 +115,7 @@ export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: W
       ...(declared.length !== files.length ? { note: `${declared.length - files.length} declared file(s) do not exist in the workspace: ${declared.filter(path => !exists(path)).slice(0, 5).join(", ")}` } : {}),
     };
   }
-  const sealed = preflight && role === preflight.engineerId && task.input.analysisPhase === "implement";
-  if (!sealed && !FILE_ROLES.has(role)) return undefined;
-  const bundle = sealed ? task.handoff?.analysisBundle : undefined;
-  if (bundle) return { ...base, status: "ready", files: [...bundle.paths], missing: [] };
-  // An implementation resumed from before sealing never passes through the manifest check; it keeps counting.
-  if (sealed && task.resultValidation?.status !== "passed") return undefined;
+  if (!FILE_ROLES.has(role)) return undefined;
   const outputs = [...facts.files].filter(([path, size]) => size > 0 && !path.startsWith("inputs/")).map(([path]) => path);
   const missing = requested.filter(path => !exists(path));
   const delivered = facts.artifacts.length > 0 || requested.some(exists) || (!requested.length && outputs.length > 0);

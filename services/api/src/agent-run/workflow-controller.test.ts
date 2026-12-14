@@ -14,6 +14,7 @@ import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 import { selectedWorkflowContract } from "./workflow-contract.js";
 import { automaticAction } from "./workflow-state.js";
 import { createWorkflowController, type WorkflowController, type WorkflowControllerOptions } from "./workflow-controller.js";
+import { assessDelivery } from "./delivery-contract.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 
@@ -125,8 +126,7 @@ test("the lead's call for a host-run stage becomes that stage with host-owned re
   assert.ok(dispatch.kind === "run");
   assert.equal(dispatch.initiatedBy, "host", "the dispatch is no longer counted as a repeated model failure");
   assert.deepEqual(dispatch.input, { specialistId: evaluator, planReviewTaskId: "review-1", description: "Full evaluation of the analysis implementation",
-    prompt: dispatch.input.prompt });
-  assert.equal("inputSources" in dispatch.input, false);
+    prompt: dispatch.input.prompt, inputSources: [{ subagentId: "impl", paths: PATHS }] });
   assert.equal("planTaskId" in dispatch.input, false);
 });
 
@@ -207,6 +207,7 @@ test("a sealed implementation is evaluated, repaired and re-evaluated without th
   const [first, repair, second] = h.inputs;
   assert.equal(first?.specialistId, evaluator);
   assert.equal(first?.planReviewTaskId, "review-1");
+  assert.deepEqual(first?.inputSources, [{ subagentId: "impl", paths: PATHS }], "the evaluation is bound to the version the action names");
   assert.equal(repair?.analysisPhase, "implement");
   assert.equal(repair?.planReviewTaskId, "review-1");
   assert.match(repair?.prompt ?? "", /^Build the descriptive analysis from the approved plan[\s\S]*requires REPAIR[\s\S]*Summary counts disagree$/);
@@ -215,6 +216,31 @@ test("a sealed implementation is evaluated, repaired and re-evaluated without th
   assert.equal(second?.specialistId, evaluator);
   assert.equal(advanced?.state.stage, "report");
   assert.equal(advanced?.state.pendingRoles.join(), writer);
+});
+
+test("a validated grouping plan is not judged by files, so the host reviews it instead of asking for another plan", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  // What the runner stores for a plan: a read-only task whose workspace holds no package file.
+  const plan = await h.put({ id: "plan-1", specialistId: engineer,
+    input: { description: "Grouping plan", prompt: "Propose comparable groups", specialistId: engineer, analysisPhase: "plan" }, resultValidation: passed });
+  assert.equal(assessDelivery(plan, { files: new Map(), artifacts: [] }, contract), undefined, "a read-only phase delivers its proposal, not a file");
+  assert.deepEqual(h.controller.state()?.nextActions, [{ kind: "review_plan", planTaskId: "plan-1" }]);
+});
+
+test("a delivery resume that fails is explained and the role can be dispatched again", async context => {
+  const retrieval = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: { ...declaration,
+    required_specialist_ids: [searcher, ...declaration.required_specialist_ids], after: { ...declaration.after, [extractor]: [searcher] } } } }]);
+  assert.ok(retrieval);
+  const h = await harness(context, retrieval);
+  const assessedAt = "2026-12-14T00:00:00.000Z";
+  await h.put({ id: "search", specialistId: searcher, status: "failed", error: "Subagent wall-clock timeout",
+    input: { description: "Retrieve evidence", prompt: "Find sources", specialistId: searcher }, redeliveries: 1,
+    delivery: { status: "missing", files: [], artifacts: [], missing: ["literature_sources.json"], assessedAt } });
+  const state = h.controller.state();
+  assert.deepEqual(state?.nextActions, [{ kind: "dispatch", role: searcher }]);
+  assert.equal(state?.blockers[0]?.kind, "delivery_incomplete");
+  assert.match(state?.blockers[0]?.detail ?? "", /ended as failed while completing its delivery[\s\S]*subagent_files/);
 });
 
 test("a failing host stage stops the chain and is reported to the lead", async context => {

@@ -2158,7 +2158,8 @@ async function executeAgentRun(
         const releaseParentWait = continuation || !mainExecution?.isActive() ? undefined : mainExecution.beginExternalWait();
         let assistantOutput = "";
         let foregroundDelivery: NotificationBatch | undefined;
-        let additionalLegStartedAt: string | undefined;
+        // A delivery resume is a second leg of the same task: its usage adds to the first leg's instead of replacing it.
+        let additionalLegStartedAt: string | undefined = resume ? new Date().toISOString() : undefined;
         let additionalLegSuffix: string | undefined = resume ? ":redelivery" : undefined;
         let activeMessageStep: { id: string; kind: Extract<SubagentStep["kind"], "assistant" | "thinking"> } | undefined;
         /** Turns the child actually reported a figure for, which is what its

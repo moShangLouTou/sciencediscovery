@@ -116,7 +116,11 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
       }
       case "evaluate_implementation": {
         const implementation = task(action.implementationId);
+        const bundle = implementation.handoff?.analysisBundle;
+        if (!bundle || bundle.digest !== action.digest) throw new Error(`Implementation ${implementation.id} no longer has the sealed package ${action.digest}`);
+        // The action names the exact version; the guard must not have to infer it from task order.
         return { specialistId: config?.reviewerId, planReviewTaskId: implementation.input.planReviewTaskId,
+          inputSources: [{ subagentId: implementation.id, paths: [...bundle.paths] }],
           description: "Full evaluation of the analysis implementation",
           prompt: `Evaluate the sealed implementation of task ${implementation.id} (${implementation.input.description}). Verify the actual code, results, summary and reproducibility against the approved grouping plan and the delivered evidence, then return the host disposition with concrete findings.` };
       }
