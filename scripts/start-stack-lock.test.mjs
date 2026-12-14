@@ -368,11 +368,11 @@ test("the .mjs twin's finally restores through the idempotent helper, not a clea
     "the finally awaits copyFile again: an awaited restore can be abandoned by the process.exit a signal handler calls");
 });
 
-for (const index of ["https://pypi.org/simple", "https://pypi.org/simple/", " HTTPS://PyPI.org/simple "]) {
-  test(`the official index ${JSON.stringify(index)} syncs --locked without touching the lockfile backup`, () => {
-    // CI exports the official index on hosted runners. Backing the lock up there
-    // made concurrent stacks race on one fixed uv.lock.stack-backup path; a
-    // pre-existing backup stands in for the stack that got there first.
+test("the official index variants sync --locked without touching the lockfile backup", () => {
+  // CI exports the official index on hosted runners. Backing the lock up there
+  // made concurrent stacks race on one fixed uv.lock.stack-backup path; a
+  // pre-existing backup stands in for the stack that got there first.
+  for (const index of ["https://pypi.org/simple", "https://pypi.org/simple/", " HTTPS://PyPI.org/simple "]) {
     const root = fakeWorkspace();
     try {
       writeFileSync(join(root, "uv.lock.stack-backup"), "OTHER-STACKS-BACKUP\n");
@@ -381,12 +381,12 @@ for (const index of ["https://pypi.org/simple", "https://pypi.org/simple/", " HT
         body: uvSyncProjectSource(),
         call: `uv_sync_project services/paper "${join(root, "envs", "paper")}" 1`,
       });
-      assert.match(out, /SURVIVED/, "the official-index path aborted instead of syncing");
+      assert.match(out, /SURVIVED/, `the official-index path aborted for ${JSON.stringify(index)}`);
       assert.match(readFileSync(join(root, "trace"), "utf8"), /args=sync --locked/);
       assert.equal(readFileSync(join(root, "uv.lock.stack-backup"), "utf8"), "OTHER-STACKS-BACKUP\n");
     } finally { rmSync(root, { recursive: true, force: true }); }
-  });
-}
+  }
+});
 
 // Concurrent stacks in one checkout share the root uv.lock and its single backup
 // path. These pin the mutex that serializes the mirror backup/restore window.
