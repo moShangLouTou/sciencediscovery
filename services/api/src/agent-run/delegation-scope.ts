@@ -24,6 +24,34 @@ export function originalRequestContext(role: string | undefined, contract: Workf
   ].join("\n\n");
 }
 
+/** What each built-in role of a research workflow owes, in the words its boundary is stated in. */
+const ROLE_SCOPE: ReadonlyMap<string, string> = new Map([
+  ["builtin-literature-searcher", "retrieving and screening sources and delivering a source package with their citations and identifiers"],
+  ["builtin-evidence-extractor", "extracting effect sizes, risk ratios or other quantitative estimates from the delivered sources and building the evidence table"],
+  ["builtin-code-engineer", "implementing the approved grouping plan on the delivered evidence and delivering the analysis package"],
+  ["builtin-result-evaluator", "evaluating the sealed implementation and returning the disposition with concrete findings"],
+  ["builtin-report-writer", "writing the report from the evaluated package"],
+]);
+
+/**
+ * The boundary of a role the active workflow requires, as host-owned context. On 2026-12-14 the lead asked the
+ * searcher to extract effect sizes from every full text, which is the extractor's work; a delegation must not
+ * redefine what a role owes. Only work another required role owns is named, so a workflow without that role
+ * leaves it free.
+ */
+export function roleScopeContext(role: string | undefined, contract: WorkflowContract | undefined): string | undefined {
+  if (!role || !contract?.required.includes(role)) return undefined;
+  const own = ROLE_SCOPE.get(role);
+  if (!own) return undefined;
+  const others = contract.required.filter(other => other !== role && ROLE_SCOPE.has(other)).map(other => ROLE_SCOPE.get(other)!);
+  return [
+    `Host scope. This role is responsible for ${own}.`,
+    others.length ? `It is not responsible for ${others.join("; ")}.` : "",
+    "The host scope outranks the task text: when the task text asks for work that belongs to another role of this workflow, do not perform it; deliver what this role owes and name the request in your summary so the next stage can take it up.",
+    role === "builtin-literature-searcher" ? "Widening the search for a named evidence gap is part of this role." : "",
+  ].filter(Boolean).join(" ");
+}
+
 const NUMBER = String.raw`\d{1,6}(?:,\d{3})*`;
 const RANGE = String.raw`${NUMBER}\s*(?:[-–—~‐‑]|to|and)\s*${NUMBER}`;
 const OBJECT = String.raw`papers?|articles?|stud(?:y|ies)|publications?|sources?|records?|references?`;

@@ -229,7 +229,7 @@ import { createAnalysisDispatcher, createDispatchFailureGuard } from "../agent-r
 import { selectedWorkflowContract, workflowRunIds } from "../agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "../agent-run/workflow-state.js";
 import { createWorkflowController, workflowAdvanceFeedback, workflowRefusalGuidance } from "../agent-run/workflow-controller.js";
-import { originalRequestContext } from "../agent-run/delegation-scope.js";
+import { originalRequestContext, roleScopeContext } from "../agent-run/delegation-scope.js";
 import { finalizeStructuredResult } from "../agent-run/structured-finalization.js";
 import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs } from "../agent-run/analysis-preflight.js";
 import { availableWorkflowProfiles, createWorkflowActivation, type WorkflowProfiles } from "../agent-run/workflow-profiles.js";
@@ -2659,7 +2659,8 @@ async function executeAgentRun(
         const subagentExecutionPrompt = [formatSubagentExecutionPrompt(subagent.input, handoff),
           researchRoleContext(specialist?.id, specialist?.allowedTools, workflowContract),
           analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope),
-          originalRequestContext(specialist?.id, workflowContract, userRequest)].filter(Boolean).join("\n\n");
+          originalRequestContext(specialist?.id, workflowContract, userRequest),
+          roleScopeContext(specialist?.id, workflowContract)].filter(Boolean).join("\n\n");
         const history = resumed?.contextRef
           ? closedModelContext((await versions.readRecord<{ history: AgentHistoryMessage[] }>(resumed.contextRef, "SubagentContext")).value.history) : [];
         const subagentRunOptions: Parameters<typeof runSubagentTask>[0] = {

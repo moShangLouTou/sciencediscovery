@@ -4,8 +4,8 @@
 import assert from "node:assert/strict";
 import type { SubagentInput } from "@sciencediscovery/schema";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
-import { originalRequestContext, unstatedMethod, unstatedQuantity } from "./delegation-scope.js";
-import type { WorkflowContract } from "./workflow-contract.js";
+import { originalRequestContext, roleScopeContext, unstatedMethod, unstatedQuantity } from "./delegation-scope.js";
+import { selectedWorkflowContract, type WorkflowContract } from "./workflow-contract.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 
@@ -129,4 +129,24 @@ test("the user's request reaches only the roles of an active workflow, apart fro
   const long = originalRequestContext(searcher, contract, "甲".repeat(20_000))!;
   assert.match(long, /\n\[Truncated by the host; 16000 characters omitted\.\]$/, "a long request is cut and says so");
   assert.equal(long.split("甲").length - 1, 4_000, "a long request cannot push an expert's run over the runtime's input limit");
+});
+
+test("a required role is told what it owes and what belongs to the other required roles", () => {
+  const scope = roleScopeContext(searcher, contract)!;
+  assert.match(scope, /^Host scope\. This role is responsible for retrieving and screening sources and delivering a source package/);
+  // The 2026-12-14 overreach: extraction was asked of the searcher while the extractor was part of the workflow.
+  assert.match(scope, /It is not responsible for extracting effect sizes, risk ratios or other quantitative estimates from the delivered sources and building the evidence table\./);
+  assert.match(scope, /The host scope outranks the task text: when the task text asks for work that belongs to another role of this workflow, do not perform it/);
+  assert.match(scope, /Widening the search for a named evidence gap is part of this role\./);
+  // Only a required role's work is named: this workflow has no report writer.
+  assert.doesNotMatch(scope, /writing the report/);
+  const team = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: { version: 1,
+    required_specialist_ids: ["builtin-literature-searcher", "builtin-code-engineer", "builtin-report-writer"],
+    after: { "builtin-report-writer": ["builtin-code-engineer"] } } } }]);
+  assert.ok(team);
+  assert.match(roleScopeContext("builtin-report-writer", team) ?? "", /This role is responsible for writing the report from the evaluated package\. It is not responsible for retrieving and screening sources[^;]*; implementing the approved grouping plan/);
+  assert.equal(roleScopeContext("builtin-report-writer", team)?.includes("evaluating the sealed implementation"), false, "an absent role owns nothing");
+  assert.equal(roleScopeContext("custom-reviewer", contract), undefined, "a custom role keeps the boundary its own definition gives it");
+  assert.equal(roleScopeContext(searcher, undefined), undefined, "no workflow is active");
+  assert.equal(roleScopeContext(undefined, contract), undefined);
 });
