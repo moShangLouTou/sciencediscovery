@@ -383,6 +383,27 @@ test("a delegation that adds a count of evidence the user never asked for is ref
   assert.equal(passed.input.prompt, call.prompt, "the lead's text is never rewritten");
 });
 
+test("a method the user did not ask for is refused where it would be conducted, not where it is a kind of source", async context => {
+  const asked = "综述 2020—2025 年 BRCA1 致病性胚系变异与女性乳腺癌风险的证据，不进行合并效应估计";
+  const h = await harness(context, contract, asked);
+  await h.put(evidence());
+  const plan = h.controller.normalize({ specialistId: engineer, analysisPhase: "plan", description: "Plan", prompt: "Conduct a systematic review and meta-analysis." });
+  assert.ok(plan.kind === "refuse");
+  assert.match(plan.reason, /^The task's prompt says "Conduct a systematic review and meta-analysis\."\. That is a systematic review, a research method the user's request does not ask for\./);
+  const retrieval = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: { ...declaration,
+    required_specialist_ids: [searcher, ...declaration.required_specialist_ids], after: { ...declaration.after, [extractor]: [searcher] } } } }]);
+  assert.ok(retrieval);
+  const sources = await harness(context, retrieval, asked);
+  const search = sources.controller.normalize({ specialistId: searcher, description: "Search", prompt: "Retrieve systematic reviews and meta-analyses on BRCA1." });
+  assert.ok(search.kind === "run" && search.initiatedBy === "model", "a kind of source to retrieve is not a method to conduct");
+  // The user's own method is the lead's to pass on.
+  const synthesis = await harness(context, contract, `${asked}，做系统综述`);
+  await synthesis.put(evidence());
+  const passed = synthesis.controller.normalize({ specialistId: engineer, analysisPhase: "plan", description: "Plan", prompt: "按系统综述流程，绘制森林图。" });
+  assert.ok(passed.kind === "run" && passed.initiatedBy === "model");
+  assert.equal(passed.input.prompt, "按系统综述流程，绘制森林图。", "the lead's text is never rewritten");
+});
+
 test("a call for a stage the host runs is never refused: the lead's text is not what runs", async context => {
   const retrieval = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: { ...declaration,
     required_specialist_ids: [searcher, ...declaration.required_specialist_ids], after: { ...declaration.after, [extractor]: [searcher] } } } }]);

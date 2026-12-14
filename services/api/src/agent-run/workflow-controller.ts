@@ -3,7 +3,7 @@
 
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
 import { redeliveryPrompt } from "./delivery-contract.js";
-import { unstatedQuantity } from "./delegation-scope.js";
+import { unstatedMethod, unstatedQuantity } from "./delegation-scope.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 import { workflowRole } from "./workflow-contract.js";
 import {
@@ -213,9 +213,19 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     }
   }
 
-  /** A stage that is the lead's to author. Its objective may not contain a count of evidence the user never asked for. */
+  /**
+   * A stage whose objective decides how the evidence is analysed. A stage that only retrieves or extracts
+   * may name a synthesis as a kind of source ("retrieve systematic reviews") without conducting one.
+   */
+  function methodStage(action: WorkflowAction): boolean {
+    if (action.kind !== "dispatch") return action.kind === "plan" || action.kind === "implement" || action.kind === "write_report";
+    return action.role === "builtin-report-writer" || action.role === preflight()?.engineerId;
+  }
+
+  /** A stage that is the lead's to author. Its objective may not contain a count of evidence or a method the user never asked for. */
   function lead(stage: WorkflowAction, input: SubagentInput, contract: WorkflowContract): WorkflowDispatch {
-    const reason = unstatedQuantity(input, options.request);
+    const reason = unstatedQuantity(input, options.request)
+      ?? (methodStage(stage) ? unstatedMethod(input, options.request) : undefined);
     return reason ? { kind: "refuse", reason } : { kind: "run", input: assisted(stage, input, contract), initiatedBy: "model" };
   }
 

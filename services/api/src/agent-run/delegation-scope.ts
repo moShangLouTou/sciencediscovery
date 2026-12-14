@@ -123,6 +123,75 @@ function* requirements(text: string): Generator<Requirement> {
   }
 }
 
+const CONDUCT = String.raw`(?<![a-z])(?:perform(?:s|ed|ing)?|conduct(?:s|ed|ing)?|carr(?:y|ies)\s+out|undertake|undertakes|do|does|complete|completes|write|produce|prepare|run|runs|apply|applies|implement|publish)`;
+/** Determiners, adjectives and a conjunction that may stand between a conduct verb and the method it governs. */
+const CONDUCT_GAP = String.raw`(?:(?:a|an|the|your|one|full|formal|rigorous|comprehensive|proper|systematic|review|and|or|&)\s+){0,5}`;
+const ZH_CONDUCT = String.raw`(?:进行|开展|完成|做|实施|撰写|编写|执行|采用|按|按照|以)[^，,。；;：:！!？?\n]{0,6}?`;
+const EN_REVIEW = String.raw`systematic\s+(?:literature\s+|evidence\s+)?reviews?`;
+const EN_META = String.raw`meta[- ]analys(?:is|es)`;
+const ZH_REVIEW = String.raw`系统(?:性)?(?:综述|评价)`;
+const ZH_META = String.raw`(?:[Mm]eta|荟萃|元)\s*分析`;
+/** A method named as a method, whatever verb precedes it: "systematic review protocol", "按系统综述流程". */
+const EN_NAMED = String.raw`(?:method(?:ology)?|protocol|process|standards?|guidelines?|approach)\b`;
+const ZH_NAMED = String.raw`(?:方法|流程|标准|规范|要求|方案)`;
+/** The method named as the work itself, without a verb: "a systematic review of the evidence", "the meta-analysis on BRCA1". */
+const EN_NAMED_REVIEW = String.raw`(?:a|an|the)\s+${EN_REVIEW}\s+(?:of|on|for|to)\b`;
+const EN_NAMED_META = String.raw`(?:a|an|the)\s+${EN_META}\s+(?:of|on|for|to)\b`;
+const CLAUSE = /[，,。；;：:！!？?\n]/;
+/** "不进行", "无需", "不得采用": a negation governs the method that follows it within the clause. */
+const ZH_NEGATION = /(?:不(?!同|断|时|妨|论|管|仅|止|足|当|稳|变|见|详|易|便|利)|无需|不需要|禁止|不得|严禁|避免|排除|拒绝|勿|别|非|没有|没)[^，,。；;：:！!？?\n]{0,4}$/;
+const EN_NEGATION = /\b(?:no|not|never|without|avoid|avoiding|exclude|excluding|instead\s+of|rather\s+than|don't|do\s+not|doesn't|does\s+not)\b(?![^.;:!?\n]*\b(?:but|however|although|though|yet|whereas)\b)[^.;:!?\n]{0,24}$/i;
+const EN_NEGATION_AFTER = /^\s*(?:is|are|was|were)?\s*(?:not|no\s+longer)\s+(?:required|needed|requested|expected|appropriate|applicable|necessary|the\s+goal|in\s+scope|wanted|part\s+of\s+the\s+request)\b/i;
+const ZH_NEGATION_AFTER = /^\s*(?:不在|不是|不属于|不适用|不需要|无需|不要求|不可|不能|不应|非)/;
+
+/**
+ * Research methods that turn a descriptive analysis into an evidence synthesis. Conducting one is the user's
+ * decision: a systematic review really does need an exhaustive search, a descriptive analysis does not. A
+ * review or a meta-analysis named as a source to retrieve ("retrieve systematic reviews") is not a method.
+ */
+const METHODS: ReadonlyArray<{ key: string; label: string; core: boolean; pattern: RegExp }> = [
+  { key: "systematic-review", label: "a systematic review", core: true,
+    pattern: new RegExp(String.raw`${CONDUCT}\s+${CONDUCT_GAP}${EN_REVIEW}\b|${EN_NAMED_REVIEW}|${EN_REVIEW}\s+${EN_NAMED}|${ZH_CONDUCT}${ZH_REVIEW}|${ZH_REVIEW}${ZH_NAMED}`, "gi") },
+  { key: "meta-analysis", label: "a meta-analysis", core: true,
+    pattern: new RegExp(String.raw`${CONDUCT}\s+${CONDUCT_GAP}${EN_META}\b|${EN_NAMED_META}|${EN_META}\s+${EN_NAMED}|${ZH_CONDUCT}${ZH_META}|${ZH_META}${ZH_NAMED}`, "gi") },
+  // A pooled estimate is the method when it is computed or spans studies; "studies reporting pooled effects" is a kind of source.
+  { key: "pooled-effect", label: "pooled effect estimation", core: true,
+    pattern: new RegExp(String.raw`\b(?:pool(?:s|ed|ing)?|comput(?:e|es|ed|ing)|calculat(?:e|es|ed|ing)|estimat(?:e|es|ed|ing)|deriv(?:e|es|ed|ing)|obtain(?:s|ed|ing)?|perform(?:s|ed|ing)?|conduct(?:s|ed|ing)?|run|runs)\s+(?:the\s+|a\s+|an\s+|overall\s+|summary\s+){0,2}pooled\s+(?:effects?|estimates?|analysis|analyses|odds\s+ratios?|hazard\s+ratios?|risk\s+ratios?|results?)\b`
+      + String.raw`|\bpooled\s+(?:effects?|estimates?|analysis|analyses|odds\s+ratios?|hazard\s+ratios?|risk\s+ratios?|results?)\s+(?:of|across|between)\b`
+      + String.raw`|合并(?:效应(?:估计|分析|值|量|模型|检验)?|风险比|比值比|风险)(?!的)`, "gi") },
+  // The artifacts of a synthesis are the lead's to name once the user asked for the synthesis itself.
+  { key: "effects-model", label: "a random- or fixed-effects model", core: false,
+    pattern: new RegExp(String.raw`\b(?:random|fixed)[- ]effects?\s+(?:models?|meta[- ]analysis|analysis|analyses)\b|(?:随机|固定)效应(?:模型|分析)`, "gi") },
+  { key: "forest-plot", label: "a forest plot", core: false, pattern: /\bforest\s+plots?\b|森林图/gi },
+  { key: "funnel-plot", label: "a funnel plot", core: false, pattern: /\bfunnel\s+plots?\b|漏斗图/gi },
+  { key: "heterogeneity-test", label: "a heterogeneity test", core: false,
+    pattern: new RegExp(String.raw`\bCochran'?s\s+Q\b|\bI[- ]squared\b|\bI²\b|heterogeneity\s+(?:tests?|testing|statistic|analysis|assessment)\b|异质性(?:检验|分析|评估)`, "gi") },
+  { key: "prisma", label: "PRISMA reporting", core: false, pattern: /\bPRISMA\b/g },
+];
+
+interface MethodRequirement { index: number; length: number; key: string; label: string; core: boolean }
+
+/** A method the text names to exclude it is not a method it asks for. */
+function negated(text: string, index: number, length: number): boolean {
+  const before = text.slice(Math.max(0, index - 32), index).split(CLAUSE).pop() ?? "";
+  const after = text.slice(index + length, index + length + 24);
+  return ZH_NEGATION.test(before) || EN_NEGATION.test(before) || EN_NEGATION_AFTER.test(after) || ZH_NEGATION_AFTER.test(after);
+}
+
+function* methods(text: string): Generator<MethodRequirement> {
+  for (const { pattern, key, label, core } of METHODS) {
+    for (const match of text.matchAll(pattern)) {
+      if (negated(text, match.index, match[0].length)) continue;
+      yield { index: match.index, length: match[0].length, key, label, core };
+    }
+  }
+}
+
+/** The syntheses the user's request asks for. A request that only rules one out ("不进行合并效应估计") asks for none. */
+function statedMethods(request: string): Set<string> {
+  return new Set([...methods(request)].filter(method => method.core).map(method => method.key));
+}
+
 /**
  * Counts the user's request attaches to evidence, in either word order and within the same sentence.
  * Only these excuse the same count in a delegation.
@@ -148,10 +217,21 @@ function label(object: string): string {
 }
 
 /** The requirement with enough of its surroundings to be found in the field it came from. */
-function excerpt(text: string, item: Requirement): string {
+function excerpt(text: string, item: { index: number; length: number }): string {
   const start = Math.max(0, item.index - 80);
   const end = Math.min(text.length, item.index + item.length + 80);
   return `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
+}
+
+/** Every text the lead authored for a task: the prompt and the fields of its Brief. */
+function authoredFields(input: SubagentInput): Array<[string, unknown]> {
+  const brief = input.brief;
+  return [
+    ["prompt", input.prompt], ["brief.goal", brief?.goal],
+    ...(brief?.constraints ?? []).map((item, index): [string, unknown] => [`brief.constraints[${index}]`, item]),
+    ...(brief?.outputRequirements ?? []).map((item, index): [string, unknown] => [`brief.outputRequirements[${index}]`, item]),
+    ...(brief?.collaborationRules ?? []).map((item, index): [string, unknown] => [`brief.collaborationRules[${index}]`, item]),
+  ];
 }
 
 /**
@@ -164,14 +244,7 @@ function excerpt(text: string, item: Requirement): string {
  */
 export function unstatedQuantity(input: SubagentInput, request: string): string | undefined {
   const stated = statedCounts(request);
-  const brief = input.brief;
-  const fields: Array<[string, unknown]> = [
-    ["prompt", input.prompt], ["brief.goal", brief?.goal],
-    ...(brief?.constraints ?? []).map((item, index): [string, unknown] => [`brief.constraints[${index}]`, item]),
-    ...(brief?.outputRequirements ?? []).map((item, index): [string, unknown] => [`brief.outputRequirements[${index}]`, item]),
-    ...(brief?.collaborationRules ?? []).map((item, index): [string, unknown] => [`brief.collaborationRules[${index}]`, item]),
-  ];
-  for (const [field, value] of fields) {
+  for (const [field, value] of authoredFields(input)) {
     if (typeof value !== "string") continue;
     for (const item of [...requirements(value)].sort((first, second) => first.index - second.index)) {
       if (item.numbers.every(number => stated.has(number))) continue;
@@ -179,6 +252,29 @@ export function unstatedQuantity(input: SubagentInput, request: string): string 
         + "which the user's request does not state. A count of papers, sources or studies becomes an acceptance condition, "
         + "so state one only when the user asked for it. Remove the count, or state it exactly as the user's request does, "
         + "and describe the evidence gaps to cover instead. The specialist decides from the evidence how much to retrieve.";
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Why a delegation may not run as written: it asks for a research method the user's request does not.
+ * A descriptive analysis must not be escalated into a systematic review or a meta-analysis by the lead's
+ * text alone; a request that rules the method out ("不进行合并效应估计") asks for none of it.
+ *
+ * The lead's text is never rewritten: the delegation is refused and the sentence is named.
+ */
+export function unstatedMethod(input: SubagentInput, request: string): string | undefined {
+  const stated = statedMethods(request);
+  for (const [field, value] of authoredFields(input)) {
+    if (typeof value !== "string") continue;
+    for (const item of [...methods(value)].sort((first, second) => first.index - second.index)) {
+      // The artifacts of a synthesis follow from the synthesis the user asked for.
+      if (item.core ? stated.has(item.key) : stated.size) continue;
+      return `The task's ${field} says "${excerpt(value, item)}". That is ${item.label}, a research method the user's request `
+        + "does not ask for. A method the user did not ask for is not an acceptance condition: keep the method the user's "
+        + "request states and report what a broader method would need as a gap. Remove the method, or state it exactly as "
+        + "the user's request does.";
     }
   }
   return undefined;

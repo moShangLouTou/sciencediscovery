@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import type { SubagentInput } from "@sciencediscovery/schema";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
-import { originalRequestContext, unstatedQuantity } from "./delegation-scope.js";
+import { originalRequestContext, unstatedMethod, unstatedQuantity } from "./delegation-scope.js";
 import type { WorkflowContract } from "./workflow-contract.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
@@ -82,6 +82,39 @@ test("other wordings of a minimum or a target are caught in the prompt and in ev
       /brief\.outputRequirements\[0\] says "A list with 20 or more sources"/],
   ];
   for (const [input, expected] of caught) assert.match(unstatedQuantity(input, REQUEST) ?? "", expected);
+});
+
+test("a research method the user did not ask for is refused; the user's own method is passed on", () => {
+  // REQUEST asks for a descriptive analysis and rules pooled effects out: "不进行合并效应估计".
+  const caught: Array<[SubagentInput, RegExp]> = [
+    [task("Conduct a systematic review and meta-analysis of the evidence."), /That is a systematic review, a research method/],
+    [task("按系统综述流程，全面检索并合并效应。"), /That is a systematic review, a research method/],
+    [task("Perform a pooled random-effects meta-analysis and draw a forest plot."), /That is a random- or fixed-effects model, a research method/],
+    [task("Write a systematic review of BRCA1."), /That is a systematic review, a research method/],
+    [task("计算合并风险比，采用随机效应模型。"), /That is pooled effect estimation, a research method/],
+    [task("Find sources.", { goal: "A meta-analysis of the evidence", constraints: [], outputRequirements: [], collaborationRules: [] }), /brief\.goal says "A meta-analysis of the evidence"\. That is a meta-analysis/],
+  ];
+  for (const [input, expected] of caught) assert.match(unstatedMethod(input, REQUEST) ?? "", expected);
+  const allowed = [
+    // What the request itself rules out stays ruled out.
+    "Implement the approved grouping plan; do not perform a meta-analysis.",
+    "不进行合并效应估计，只做描述性统计。",
+    "A systematic review is not required; report descriptive statistics.",
+    "不同研究的合并效应不可比，因此不做合并。",
+    // A review or a pooled estimate named as a kind of source is not a method to conduct.
+    "Retrieve systematic reviews and meta-analyses on BRCA1.",
+    "Include studies reporting pooled effect estimates.",
+    "The evidence base includes 3 systematic reviews and 2 cohorts.",
+    "Use the Prisma ORM for the database.",
+  ];
+  for (const prompt of allowed) assert.equal(unstatedMethod(task(prompt), REQUEST), undefined, prompt);
+  // A method the user asked for is the lead's to pass on, with the artifacts that follow from it.
+  const synthesis = "请做系统综述和 Meta 分析，合并效应并绘制森林图。";
+  for (const prompt of ["Conduct a systematic review and meta-analysis.", "合并效应估计，森林图，漏斗图，PRISMA", "异质性检验，随机效应模型"]) {
+    assert.equal(unstatedMethod(task(prompt), synthesis), undefined, prompt);
+  }
+  assert.match(unstatedMethod(task("Conduct a systematic review."), "请做 Meta 分析。") ?? "", /That is a systematic review/,
+    "a method the user did not name stays refused even when the user named another one");
 });
 
 test("the user's request reaches only the roles of an active workflow, apart from the lead's task", () => {
