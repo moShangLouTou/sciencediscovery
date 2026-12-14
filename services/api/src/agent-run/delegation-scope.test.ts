@@ -33,6 +33,7 @@ test("a count the user stated is the lead's to pass on, in either language and w
   asked("综述 2020—2025 年的文献，至少 12 篇。", "文献至少 12 篇，不少于 12 篇论文。");
   asked("Collect 10–20 sources.", "Target 10–20 records.");
   asked("Collect 10–20 sources.", "A table of 10 to 20 references is expected.");
+  asked("综述 2020—2025 年的文献，至少 20 篇。", "至少检索 20 篇文献，20 篇以上。");
   // A count the user did not state stays refused even when the user stated another one.
   assert.match(unstatedQuantity(task("Return at least 15 papers."), "Find at least 12 papers on BRCA1.") ?? "", /at least 15 papers/);
 });
@@ -53,6 +54,9 @@ test("descriptive counts, upper bounds, years, dimensions and counts of other th
     "检索至少 3 个数据库。研究至少 3 个队列。",
     "每篇论文至少 2 条引用；第 3-5 篇文献已由上游给出。",
     "至少 3 个研究方案和 2 个研究的效应量，交付 3-5 个研究分组。",
+    "至少检索 3 个数据库，至少纳入 3 个研究方案，每篇至少 2 条引用。",
+    "至少在 3 个数据库中检索；检索至少 5 年文献，目标 3 项研究设计。",
+    "第 20 篇以上已由上游给出；影响因子 20 分以上的文献不纳入。",
     "The abstract reports about 3 studies; more than 20 papers exist, and over 10 of them are reviews.",
   ];
   for (const prompt of allowed) assert.equal(unstatedQuantity(task(prompt), REQUEST), undefined, prompt);
@@ -66,6 +70,11 @@ test("other wordings of a minimum or a target are caught in the prompt and in ev
     [task("Aim for 20 studies, with a goal of 15 publications."), /Aim for 20 studies/],
     [task("Return between 12 and 25 papers."), /between 12 and 25 papers/],
     [task("交付 12–25 篇文献，来源不少于 5 个，最少 3 项研究。"), /12–25 篇文献/],
+    // A verb, an auxiliary or a place between the minimum and its count does not hide it.
+    [task("至少检索 20 篇文献，至少需要纳入 3 项研究，至少在 PubMed 上检索 5 个来源。"), /至少检索 20 篇文献/],
+    [task("文献至少查找 12 篇。"), /文献至少查找 12 篇/],
+    [task("检索 20 篇以上文献，20 个来源及以上，目标 30 篇论文。"), /20 篇以上文献/],
+    [task("来源至少 5 个。"), /来源至少 5 个/],
     [task("Find sources.", { goal: "Cover the evidence gap", constraints: ["Use PubMed"], outputRequirements: ["sources.json"],
       collaborationRules: ["Include at least 8 records"] }), /brief\.collaborationRules\[0\] says "Include at least 8 records"/],
     [task("Find sources.", { goal: "Collect at least 30 papers", constraints: [], outputRequirements: [], collaborationRules: [] }), /brief\.goal says "Collect at least 30 papers"/],

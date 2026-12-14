@@ -40,8 +40,14 @@ const ZH_MINIMUM = String.raw`(?:至少|不少于|不低于|不小于|最少|起
  * The noun has to end the phrase: "3 个研究方案" and "3 个研究的效应量" count something else.
  */
 const ZH_COUNT = String.raw`篇|[个条项份]\s*(?:${ZH_OBJECT})(?!\s*[一-鿿])|(?:${ZH_OBJECT})(?!\s*[一-鿿])`;
-/** "至少为 10 篇", "至少要达到 10 篇". */
-const ZH_VERB = String.raw`(?:为|达到|有|要|需|需要)?`;
+/** The same count before a minimum that follows it, where the noun does not have to end the phrase: "20 个来源以上". */
+const ZH_COUNT_OPEN = String.raw`篇|[个条项份]\s*(?:${ZH_OBJECT})|(?:${ZH_OBJECT})`;
+/**
+ * What may stand between a Chinese minimum and its count: "至少为 10 篇", "至少要达到 10 篇", "至少检索 20 篇",
+ * "至少需要纳入 20 篇", "至少在 PubMed 上检索 20 篇". A digit, a comma or a sentence end stops it, so the count of
+ * "至少在 3 个数据库中检索" is never read as a count of studies.
+ */
+const ZH_VERB = String.raw`(?:在[^，,。；;：:\d\n]{0,20}?(?:上|中|里|内|下)\s*)?[一-鿿]{0,8}\s*`;
 
 type Groups = Record<string, string | undefined>;
 
@@ -89,15 +95,21 @@ const RULES: ReadonlyArray<Rule> = [
   // A range stated on its own: "12–25 papers", "between 12 and 25 papers".
   { pattern: new RegExp(String.raw`(?<![\d-–—~‐‑])(?<first>${NUMBER})\s*(?:[-–—~‐‑]|to|and)\s*(?<second>${NUMBER})\s+${GAP}(?<object>${OBJECT})\b${NOT_PER}`, "gi"),
     numbers: both, object: groups => groups.object!, except: groups => years(plain(groups.first), plain(groups.second)) },
-  // A minimum before the count: "至少 12 篇", "不少于 5 个来源", "最少 3 项研究".
+  // A minimum before the count: "至少 12 篇", "不少于 5 个来源", "最少 3 项研究", "至少检索 20 篇文献".
   { pattern: new RegExp(String.raw`${ZH_MINIMUM}\s*${ZH_VERB}\s*(?<count>${NUMBER})(?:\s*[-–—~～至到]\s*(?<second>${NUMBER}))?\s*(?<object>${ZH_COUNT})`, "g"),
     numbers: groups => [plain(groups.count), plain(groups.second)].filter((value): value is string => !!value), object: groups => groups.object! },
   // A range on its own: "12–25 篇文献", "10 至 20 篇". An ordinal range names papers: "第 3-5 篇文献".
   { pattern: new RegExp(String.raw`(?<![第\d]\s*)(?<first>${NUMBER})\s*[-–—~～至到]\s*(?<second>${NUMBER})\s*(?<object>${ZH_COUNT})`, "g"),
     numbers: both, object: groups => groups.object!, except: groups => years(plain(groups.first), plain(groups.second)) },
-  // What is counted, then its minimum: "文献至少 12 篇", "文献数量不少于 12", "研究不少于 3 项". A noun after the
-  // count is what it counts instead: "论文至少 2 条引用", "研究至少 3 个数据库".
-  { pattern: new RegExp(String.raw`(?<object>${ZH_OBJECT})\s*(?:数量|数)?\s*${ZH_MINIMUM}\s*${ZH_VERB}\s*(?<count>${NUMBER})\s*(?:篇|项)?\s*(?!\s*[\u4e00-\u9fff])`, "g"),
+  // What is counted, then its minimum: "文献至少 12 篇", "文献数量不少于 12", "研究不少于 3 项", "来源至少 5 个".
+  // A noun after the count is what it counts instead: "论文至少 2 条引用", "研究至少 3 个数据库".
+  { pattern: new RegExp(String.raw`(?<object>${ZH_OBJECT})\s*(?:数量|数)?\s*${ZH_MINIMUM}\s*${ZH_VERB}\s*(?<count>${NUMBER})\s*(?:篇|项|个|条|份)?\s*(?!\s*[\u4e00-\u9fff])`, "g"),
+    numbers: counted, object: groups => groups.object! },
+  // A target before the count: "目标 20 篇文献", "目标为 20 篇", "指标：20 篇".
+  { pattern: new RegExp(String.raw`(?:目标|指标)\s*[:：]?\s*(?:是|为|定为|定|达到)?\s*(?<count>${NUMBER})(?:\s*[-–—~～至到]\s*(?<second>${NUMBER}))?\s*(?<object>${ZH_COUNT})`, "g"),
+    numbers: groups => [plain(groups.count), plain(groups.second)].filter((value): value is string => !!value), object: groups => groups.object! },
+  // The count before its minimum: "20 篇以上", "20 篇及以上", "20 个来源以上". An ordinal names a paper: "第 20 篇以上".
+  { pattern: new RegExp(String.raw`(?<![第\d-–—~～至到]\s*)(?<count>${NUMBER})\s*(?<object>${ZH_COUNT_OPEN})\s*(?:或)?(?:以上|及以上)`, "g"),
     numbers: counted, object: groups => groups.object! },
 ];
 
