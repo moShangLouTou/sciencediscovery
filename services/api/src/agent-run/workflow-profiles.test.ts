@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { parse } from "yaml";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
+import { normalizeSubagentBrief } from "../subagent-brief.js";
+import { bindWorkflowOutputs } from "./analysis-delivery.js";
 import { selectedWorkflowContract } from "./workflow-contract.js";
 import { workflowCompletionFeedback } from "./workflow-state.js";
 import { availableWorkflowProfiles, createWorkflowActivation, resolveWorkflowProfiles } from "./workflow-profiles.js";
@@ -122,4 +124,29 @@ test("custom workflows compose their own roles and reject conditional cycles bef
     after: { validator: ["transformer"], transformer: ["validator"] } } } };
   assert.throws(() => resolveWorkflowProfiles(availableWorkflowProfiles([cycle], new Set([cycle.id])),
     { skillId: cycle.id, profiles: ["transform", "validate"] }), /cycle/);
+});
+
+test("the strictest workflow budget survives profile composition", () => {
+  const timed = (budget_ms: number) => ({ id: "team", metadata: { execution_contract: {
+    version: 1, required_specialist_ids: ["builtin-report-writer"], budget_ms } } });
+  const base = selectedWorkflowContract([timed(120000), timed(60000)]);
+  assert.equal(resolveWorkflowProfiles(available, { skillId, profiles: ["knowledge", "report"] }, base).contract.budgetMs, 60000);
+  assert.throws(() => selectedWorkflowContract([timed(-1)]), /budget_ms/);
+});
+
+test("an extension binds exact publications to active phases and numbers evaluations only", () => {
+  const reviewer = role("result-evaluator");
+  const definition = (path: string) => ({ id: "extension", metadata: { execution_contract: { version: 1,
+    required_specialist_ids: [role("report-writer")], outputs: { [reviewer]: { [path]: "Verdict and findings" } } } } });
+  const base = selectedWorkflowContract([definition("review-{round}.json")]);
+  const contract = resolveWorkflowProfiles(available, request(["comparative-data", "report"]), base).contract;
+  const input = { specialistId: reviewer, description: "Review", prompt: "Evaluate" };
+  const plan = { ...input, analysisPhase: "review-plan" as const };
+  const assigned = bindWorkflowOutputs(input, contract, []);
+  assert.deepEqual(normalizeSubagentBrief(assigned.brief)?.outputRequirements, ["review-1.json"]);
+  assert.equal(bindWorkflowOutputs(plan, contract, []), plan);
+  assert.equal(bindWorkflowOutputs(input, base, []), input);
+  assert.deepEqual(bindWorkflowOutputs(input, contract, [{ id: "review", specialistId: reviewer, input: plan, status: "completed",
+    turnCount: 2, parentTurnId: "run" }]).brief?.outputRequirements, ["review-1.json"]);
+  assert.throws(() => selectedWorkflowContract([definition("../private.json")]), /Invalid/);
 });

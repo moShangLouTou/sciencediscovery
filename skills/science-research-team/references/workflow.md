@@ -20,7 +20,7 @@ Pass files via `inputPaths` (parent) or `inputSources` (task outputs). Use exact
 
 ## Knowledge
 
-1. For discovery, start with the question and its explicit inclusion criteria. Ask for verified sources covering the required claims. A query variant or database is a search tactic, not a separate research question. Follow an explicit systematic protocol or source minimum when supplied.
+1. For discovery, start with the question and its explicit inclusion criteria. Ask for verified sources covering the required claims. Let the specialist choose search tactics. The host supplies the user question and output contract. A query variant or database is a search tactic, not a separate research question. Follow an explicit systematic protocol or source minimum when supplied.
 2. Once sources are available, give the extractor the verified package and the fields needed for the requested findings or analysis. For comparative analysis on supplied evidence, send that evidence directly for inspection. Keep source IDs stable across files.
 3. Integrate findings, methods, provenance, limitations and unresolved contradictions into a concise Knowledge Summary. Reference source and evidence files. Validate coverage against the original question. Request further retrieval only for a specific unmet requirement with a plausible new route. If evidence remains unavailable, report the gap. Sparse groups alone do not justify broadening eligibility.
 
@@ -40,14 +40,14 @@ Before full analysis of grouped estimates, require the engineer to validate ever
 
 ### Implementation and full evaluation
 
-Require executed code and verified outputs from the engineer. Publish the first validated package promptly. In a host manifest, use file path arrays for `code`, `data`, `results`, `summary` and optional `supporting`. Keep prose in notes and files. After changes regenerate dependent outputs and the summary together.
+Require executed code and verified outputs from the engineer. Publish the first validated package promptly. In a host manifest, use file path arrays for `code`, `data`, `results`, `summary`, `validation` and optional `supporting`. Keep prose in notes and files. After changes regenerate dependent outputs and the summary together.
 
 Once the implementation is sealed, the host runs the separate full result evaluation and every repair it requires, then reports the outcome under `workflow` in the task result. Never publish, transfer or verify a sealed package on the engineer's behalf, and never dispatch the evaluation or a repair yourself. Never interpret a stopped repair loop as approval.
 
 - Follow the evaluator's `disposition` and `findings`. Only ACCEPT allows reporting. For REPAIR and REPLAN the host repeats the repair, the revised plan and the evaluation; it stops after three repair rounds or three reviewed proposals. For BLOCKED or an exhausted loop, disclose the blocker.
 - Without a sealed package (a `data` workflow without preflight), give the evaluator the original structured results, code, inputs, methods, logs and summary. Read `verdict` or legacy `decision`. For REVISE_AND_RETRY relay `revision_guidance` verbatim and reevaluate. Mark unaccepted results DATA INCOMPLETE. For ACCEPT_AND_PROCEED or CONDITIONAL (retain all limitations) pass the evaluated version unchanged to the writer via `inputSources` with `snapshotFromTaskId` referencing the evaluator receipt.
 
-A stage that needs a decision is yours: the objective of the first plan and the first implementation, the report requirements, and every custom role. For those calls pass the description, prompt and brief; the host supplies the stage inputs. If a task reports an incomplete delivery, the host resumes that task once before the result reaches you.
+A stage that needs a decision is yours: the objective of the first plan and the first implementation, the report requirements, and custom roles that require a decision. Name required publications as bare relative paths in `brief.outputRequirements`. A configured output contract takes precedence. For those calls pass the description, prompt and brief; the host supplies the stage inputs. If a task reports an incomplete delivery, the host resumes that task once before the result reaches you.
 
 ## Report (if active)
 
@@ -55,7 +55,7 @@ Give the writer the active domain summaries and the exact output contract, namin
 
 After author self-checks, obtain one independent consistency check against the same inputs. Check key numbers, denominators, statistic labels, ratio direction, citations and unsupported claims. Request precise discrepancies with report locations and source paths. Recheck changed claims and dependent passages after correction. Reopen scientific evaluation only if data, code or methods change.
 
-Keep designated format review separate. For a checker-only reviewer, request only `deliverable_check`. Supply exact full `report_text` and artifact/version identity when required. An `ok: true` covers only the declared rules. Require both consistency and required signoff for acceptance. Never rewrite the accepted report.
+Keep designated format review separate. The host dispatches a dedicated `deliverable_check` reviewer automatically with the exact published text and version. Follow `workflow.next` and never repeat a successful check. Other custom reviewers receive the inputs their contract requires. An `ok: true` covers only the declared rules. Require both consistency and required signoff for acceptance. Never rewrite the accepted report.
 
 ## Delivery
 

@@ -2925,7 +2925,8 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
         // The host may run the stage that was due next whether the model's own call ran or was refused.
         const advanced = options.afterSubagent
           ? await options.afterSubagent(child ? { subagent: child } : { error: refusal }) : undefined;
-        const subagent = child ?? advanced?.subagent;
+        // Redelivery can update the original task before this call returns.
+        const subagent = child && child.id !== advanced?.subagent?.id ? child : advanced?.subagent;
         if (!subagent) throw refusal;
         const artifacts = (await options.listArtifacts?.() ?? [])
           .filter((artifact) => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)

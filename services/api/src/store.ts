@@ -5611,7 +5611,14 @@ export class SessionStore {
         break;
       }
       if (!assessed && !binding) return undefined;
+      const audit = assessed?.audit;
+      const artifact = audit && this.getArtifact(sessionId, audit.artifactId);
+      const version = audit && this.getArtifactVersion(sessionId, audit.versionId);
+      const current = artifact && !artifact.deletedAt && version && version.artifactId === artifact.id
+        && version.version === artifact.currentVersion && version.content.hash === audit?.hash;
       return {
+        ...(current && audit ? { audit } : {}),
+        ...(assessed?.publication ? { publication: assessed.publication } : {}),
         ...(assessed ? { status: assessed.status, files: assessed.files, missing: assessed.missing,
           ...(assessed.coverage ? { coverage: assessed.coverage } : {}) } : {}),
         ...binding,

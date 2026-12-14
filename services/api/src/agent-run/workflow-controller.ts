@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
+import { requestedPublications } from "./analysis-delivery.js";
 import { redeliveryPrompt } from "./delivery-contract.js";
 import { unstatedMethod, unstatedQuantity } from "./delegation-scope.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
@@ -24,6 +25,7 @@ export interface WorkflowControllerOptions {
   run(input: SubagentInput, resume?: { resumeTaskId: string; maxTurns: number }): Promise<Subagent>;
   /** The request the lead is answering. A delegation may state a count of evidence only when this request does. */
   request: string;
+  remainingMs?(): number | undefined;
   stepLimit?: number;
 }
 
@@ -47,6 +49,8 @@ type Preflight = NonNullable<WorkflowContract["analysisPreflight"]>;
 function actionRole(action: WorkflowAction, preflight: Preflight | undefined): string | undefined {
   switch (action.kind) {
     case "dispatch":
+    case "verify_report":
+    case "correct_report":
     case "write_report":
     case "redeliver":
       return action.role;
@@ -104,6 +108,17 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
   function build(action: WorkflowAction): SubagentInput {
     const config = preflight();
     switch (action.kind) {
+      case "verify_report":
+        return { specialistId: action.role, description: "Verify the published report",
+          prompt: "Call the designated deliverable_check once. Use the host-bound report_text token. Return its actual result and the supplied artifact and version IDs." };
+      case "correct_report": {
+        const writer = task(action.writerId);
+        const files = writer.delivery?.files ?? [];
+        const sources = writer.input.inputSources ?? [];
+        return { ...writer.input, specialistId: action.role, description: "Correct the report sections",
+          inputSources: [...sources, ...(files.length ? [{ subagentId: writer.id, paths: files }] : [])],
+          prompt: `${writer.input.prompt}\nCorrect only the reported format defects in the previous report and publish the corrected version.\n${action.reason}` };
+      }
       case "review_plan":
         return { specialistId: config?.reviewerId, analysisPhase: "review-plan", planTaskId: action.planTaskId,
           description: "Independent review of the grouping plan",
@@ -160,11 +175,13 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
   function prerequisiteSources(role: string, contract: WorkflowContract): SubagentInput["inputSources"] {
     const sources: NonNullable<SubagentInput["inputSources"]> = [];
     let count = 0;
+    const completed = state()?.completed ?? [];
     for (const dependency of contract.after.get(role) ?? []) {
-      const origin = latest(dependency, undefined);
+      const origin = completed.findLast(item => workflowRole(item) === dependency);
       const files = origin?.delivery?.files ?? [];
-      if (!origin || origin.delivery?.status === "partial" || origin.delivery?.status === "missing" || !files.length) continue;
-      const paths = files.filter(path => path !== "handoff.json" && !path.startsWith("inputs/")).slice(0, 50 - count);
+      if (!origin || !files.length) continue;
+      const paths = files.filter(path => path !== "handoff.json" && !path.startsWith("inputs/"));
+      if (paths.length + count > 50) throw new Error("Select explicit inputSources for a handoff larger than 50 files.");
       if (!paths.length) continue;
       count += paths.length;
       sources.push({ subagentId: origin.id, paths });
@@ -177,7 +194,8 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     const config = preflight();
     const { analysisPhase: _phase, planTaskId: _plan, planReviewTaskId: _review, inputSnapshotFromTaskId, inputPaths, inputSources, ...authored } = input;
     const supplied = inputPaths?.length || inputSources?.length;
-    const upstream = prerequisiteSources(actionRole(action, config) ?? "", contract);
+    const upstream = !supplied && (action.kind === "dispatch" || action.kind === "plan")
+      ? prerequisiteSources(actionRole(action, config) ?? "", contract) : undefined;
     const modelBindings = {
       ...(inputPaths?.length ? { inputPaths } : {}), ...(inputSources?.length ? { inputSources } : {}),
       ...(inputSnapshotFromTaskId ? { inputSnapshotFromTaskId } : {}),
@@ -188,7 +206,8 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
           ...(!supplied && upstream ? { inputSources: upstream } : {}) };
       case "implement": {
         // A retry may name a retained checkpoint; a first implementation gets exactly the approved evidence.
-        const retry = options.tasks().some(item => workflowRole(item) === config?.engineerId && item.input.analysisPhase === "implement" && item.turnCount > 0);
+        const retry = options.tasks().some(item => workflowRole(item) === config?.engineerId && item.input.analysisPhase === "implement"
+          && item.input.planReviewTaskId === action.planReviewTaskId && item.turnCount > 0);
         return { ...authored, specialistId: config?.engineerId, analysisPhase: "implement", planTaskId: action.planTaskId, planReviewTaskId: action.planReviewTaskId,
           ...(retry ? modelBindings : {}) };
       }
@@ -235,6 +254,10 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     const current = state();
     if (!contract || !current) return { kind: "run", input, initiatedBy: "model" };
     const role = input.specialistId?.trim() ?? "";
+    if (role !== "builtin-evidence-extractor" && current.activeTasks.length
+      && options.tasks().some(item => item.status === "running" && workflowRole(item) === role)) {
+      return { kind: "refuse", reason: "This specialist is still running. Reuse the in-flight task." };
+    }
     const config = preflight();
     // A call for a stage the host runs itself becomes that stage, whatever references the lead guessed.
     const due = current.nextActions.find(action => actionRole(action, config) === role && automaticAction(action));
@@ -263,7 +286,8 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
         ? await options.run(build(action), { resumeTaskId: action.taskId, maxTurns: WORKFLOW_REDELIVERY_MAX_TURNS })
         : await options.run(build(action));
       executed.push(child);
-      if (child.status !== "completed") break;
+      if (child.status !== "completed" && !(action.kind === "verify_report"
+        && child.error?.includes("deliverable_check reported missing sections"))) break;
     }
     const current = state();
     return executed.length && current ? { executed, state: current } : undefined;
@@ -273,12 +297,31 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
   return {
     normalize,
     /** Only admitted objectives enter the ordinary dispatcher. Host work always uses the serialized queue. */
-    admit(input: SubagentInput) {
+    admit(input: SubagentInput): SubagentInput {
       const dispatch = normalize(input);
       if (dispatch.kind === "refuse") throw new Error(dispatch.reason);
       if (dispatch.kind === "reject") throw new Error("The requested role or phase is not due in this workflow.");
       if (dispatch.initiatedBy === "host") throw new Error("The host owns this stage and will advance it automatically.");
-      return dispatch.input;
+      const assigned = dispatch.input;
+      // In a coordinated knowledge workflow the lead specifies the outputs. The search specialist
+      // gets its question from the user and chooses its own connectors and query variants.
+      const required = options.contract()?.required;
+      if (assigned.specialistId === "builtin-literature-searcher" && required?.includes(assigned.specialistId)
+        && required.includes("builtin-evidence-extractor") && options.request.trim() && options.request.length <= 4000) {
+        const configured = Object.keys(options.contract()?.outputs?.get(assigned.specialistId) ?? {});
+        const assignment = {
+          objective: "Retrieve and screen traceable sources for the original user request.",
+          requiredOutputs: configured.length ? configured : requestedPublications(assigned),
+          availableInputs: "See the host handoff manifest for supplied inputs.",
+          acceptanceCriteria: ["Cover the requested evidence or document remaining gaps.", "Leave extraction to the evidence specialist."],
+        };
+        return { ...assigned, description: "Retrieve requested evidence", prompt: JSON.stringify(assignment),
+          brief: { goal: assignment.objective,
+            outputRequirements: assignment.requiredOutputs.length ? assignment.requiredOutputs : ["Deliver a traceable source package."],
+            collaborationRules: ["Report evidence gaps honestly."],
+            constraints: assignment.acceptanceCriteria, ...(assigned.brief?.inputRequirements ? { inputRequirements: assigned.brief.inputRequirements } : {}) } };
+      }
+      return assigned;
     },
     state,
     /** Runs the due host stages one at a time. Parallel task calls share one queue, so a stage is never started twice. */
@@ -292,11 +335,15 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
       const role = (action: WorkflowAction) => actionRole(action, preflight());
       return {
         stage: current.stage,
+        ...(options.remainingMs ? { remaining_ms: options.remainingMs() } : {}),
+        publications: current.completed.flatMap(task => task.delivery?.publication ? [{ task_id: task.id,
+          published: task.delivery.publication.published, missing: task.delivery.publication.missing }] : []),
         ...(note ? { note } : {}),
         ...(executed.length ? { executed: executed.map(child => ({ task_id: child.id, specialist_id: child.specialistId ?? child.input.specialistId,
           status: child.status, ...(child.delivery ? { delivery: child.delivery.status } : {}),
           ...(child.structuredResult && typeof child.structuredResult === "object" && "disposition" in child.structuredResult
             ? { disposition: child.structuredResult.disposition } : {}),
+          ...(child.delivery?.audit ? { audit: { ...child.delivery.audit, ok: true, missing: [] } } : {}),
           ...(child.error ? { error: child.error.slice(0, 300) } : {}) })) } : {}),
         next: current.nextActions.map(action => ({ action: action.kind,
           ...(role(action) ? { specialist_id: role(action) } : {}),

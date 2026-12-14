@@ -4,7 +4,7 @@
 import type { AgentHistoryMessage } from "@sciencediscovery/orchestration";
 import type { SubagentInput } from "@sciencediscovery/schema";
 import { parseFinalJsonObject, validateSubagentStructuredResult } from "../subagents/index.js";
-import { checkManifest } from "./analysis-delivery.js";
+import { checkManifest, requestedPublications } from "./analysis-delivery.js";
 import { MAX_GROUPING_PLAN_BYTES } from "./analysis-preflight.js";
 
 type HistoryResult = { finalMessages: AgentHistoryMessage[]; suspended?: boolean };
@@ -27,7 +27,7 @@ function validate(input: SubagentInput, output: string, files?: ReadonlySet<stri
   const validation = validateSubagentStructuredResult(input.brief, output);
   if (files && input.analysisPhase === "implement" && validation.resultValidation?.status === "passed") {
     try {
-      return validateSubagentStructuredResult(input.brief, JSON.stringify(checkManifest(validation.structuredResult, files)));
+      return validateSubagentStructuredResult(input.brief, JSON.stringify(checkManifest(validation.structuredResult, files, requestedPublications(input))));
     } catch (error) {
       return failedValidation(input, output, error instanceof Error ? error.message : "Invalid analysis manifest");
     }

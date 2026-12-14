@@ -44,6 +44,13 @@ function normalizeDelivery(value: unknown): Subagent["delivery"] {
     isRecord(item) && typeof item.artifactId === "string" && Number.isInteger(item.version) && Number(item.version) > 0
       ? [{ artifactId: item.artifactId, version: Number(item.version) }] : []).slice(0, 100);
   return {
+    ...(isRecord(value.audit) && typeof value.audit.writerId === "string" && typeof value.audit.artifactId === "string"
+      && typeof value.audit.versionId === "string" && typeof value.audit.hash === "string"
+      ? { audit: { writerId: value.audit.writerId, artifactId: value.audit.artifactId, versionId: value.audit.versionId, hash: value.audit.hash } } : {}),
+    ...(isRecord(value.publication) ? { publication: {
+      required: deliveryPaths(value.publication.required, 50, 2000), published: deliveryPaths(value.publication.published, 50, 2000),
+      missing: deliveryPaths(value.publication.missing, 50, 2000),
+    } } : {}),
     status: value.status as NonNullable<Subagent["delivery"]>["status"],
     files: deliveryPaths(value.files, 50, 2000),
     artifacts,

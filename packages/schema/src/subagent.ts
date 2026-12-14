@@ -58,6 +58,10 @@ export interface SubagentDelivery {
   missing: string[];
   /** Coverage the role reported for its package, when the role reports one. */
   coverage?: "SUFFICIENT" | "PARTIAL" | "INSUFFICIENT";
+  /** Only a host-observed successful check can bind a report version. */
+  audit?: { writerId: string; artifactId: string; versionId: string; hash: string };
+  /** Publication is independent of the immutable internal analysis package. */
+  publication?: { required: string[]; published: string[]; missing: string[] };
   assessedAt: string;
   /** Why the host reached this status. */
   note?: string;

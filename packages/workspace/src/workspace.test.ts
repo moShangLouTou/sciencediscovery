@@ -3353,6 +3353,15 @@ test("task returns the host's workflow report, and a refused call yields to a st
   assert.equal(summary.id, "lead-call");
   assert.deepEqual(summary.workflow, { stage: "implementation_sealed", next: [] });
 
+  const resumed = createWorkspaceTools(process.cwd(), { ...base,
+    runSubagent: async input => ({ ...child("original", input), status: "failed" as const }),
+    afterSubagent: async ({ subagent }) => {
+      assert.ok(subagent);
+      return { subagent: child(subagent.id, subagent.input), workflow: { stage: "published" } };
+    } });
+  const updated = await taskOf(resumed).execute("retry", { description: "Publish", prompt: "Publish evidence" });
+  assert.equal(JSON.parse((updated.content[0] as { text: string }).text).status, "completed");
+
   // The lead's call was refused, and the host ran the stage that was due instead.
   const substituted = createWorkspaceTools(process.cwd(), { ...base,
     runSubagent: async () => { throw new Error("Workflow stage builtin-code-engineer requires completed experts"); },

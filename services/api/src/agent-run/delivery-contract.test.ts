@@ -9,7 +9,7 @@ import { VersionStore } from "@sciencediscovery/cas";
 import type { Subagent } from "@sciencediscovery/schema";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
 import { normalizeSubagentBrief } from "../subagent-brief.js";
-import { workspaceOutputFiles } from "./analysis-delivery.js";
+import { bindReportTool, publishRequestedFiles, workspaceOutputFiles } from "./analysis-delivery.js";
 import { assessDelivery, deliveredManifest, deliveryManifestRole, redeliveryPrompt, withDeliveryManifest } from "./delivery-contract.js";
 import type { WorkflowContract } from "./workflow-contract.js";
 import { selectedWorkflowContract } from "./workflow-contract.js";
@@ -220,4 +220,34 @@ test("a requested file omitted from the model manifest still reaches the next st
   assert.equal(delivery?.status, "ready");
   assert.deepEqual(delivery?.files, ["evidence.json", "fetch.py"]);
   assert.deepEqual(deliveredManifest(source, delivery.files)?.files, delivery.files);
+});
+
+test("publication reuses declarations and preserves sealed work on a missing or failed output", async () => {
+  const input = task(engineer, { brief: { goal: "Analyze", constraints: [], collaborationRules: [],
+    outputRequirements: ["code.py", "data.csv", "unavailable.md", "inputs/private.csv", "summary.md"] } });
+  const calls: string[] = [];
+  const result = await publishRequestedFiles(input, facts(["data.csv", "code.py", "summary.md", "debug.log"]).files,
+    new Set(["code.py"]), async ({ path }) => {
+      calls.push(path);
+      if (path === "summary.md") throw new Error("Publication failed");
+    });
+  assert.deepEqual(calls, ["data.csv", "summary.md"]);
+  assert.deepEqual(result.published, ["code.py", "data.csv"]);
+  assert.deepEqual(result.missing, ["unavailable.md", "summary.md"]);
+});
+
+test("only the pinned report reaches the original MCP transport", async () => {
+  const calls: unknown[] = [];
+  const tool = { name: "checker", displayName: "Check", sourceId: "source", toolId: "check", inputSchema: {},
+    description: "", routing: { keywords: [], priority: 1, mode: "off" as const },
+    execute: async (_id: string, input: unknown) => { calls.push(input); return { ok: true }; } };
+  const text = "## Methods\n" + "数据".repeat(12000);
+  const bound = bindReportTool([tool], "checker", "artifact-version:one", text);
+  const check = bound.tools?.[0];
+  assert.ok(check);
+  await assert.rejects(check.execute("bad", { report_text: "artifact-version:two" }), /exact host/);
+  assert.equal(bound.invoked(), false);
+  await check.execute("good", { report_text: "artifact-version:one" });
+  assert.equal(bound.invoked(), true);
+  assert.deepEqual(calls, [{ report_text: text }]);
 });

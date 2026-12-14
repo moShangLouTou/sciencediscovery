@@ -17,6 +17,8 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 function contractMetadata(contract: WorkflowContract) {
   return { version: 1, required_specialist_ids: [...contract.required], after: Object.fromEntries(contract.after),
+    ...(contract.outputs ? { outputs: Object.fromEntries(contract.outputs) } : {}),
+    ...(contract.budgetMs ? { budget_ms: contract.budgetMs } : {}),
     ...(contract.analysisPreflight ? { analysis_preflight: { engineer_id: contract.analysisPreflight.engineerId, reviewer_id: contract.analysisPreflight.reviewerId } } : {}) };
 }
 

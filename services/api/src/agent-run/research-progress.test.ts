@@ -174,3 +174,16 @@ test("extraction checks corrections against delivered CAS bytes and never reads 
   await assert.rejects(selected(stale), /corrected extraction/);
   await selected(await committedWorkspaceSnapshot(versions, root));
 });
+
+test("a slow stage starts delivery before its turn limit and keeps going after the first publication", async () => {
+  const outputs = new Map([[engineer, { "code.py": "Code", "results.json": "Results" }]]);
+  const clock = { used: 1, total: 60, elapsedMs: 700, shareMs: 1000 };
+  const progress = researchProgress({ ...contract, outputs }, engineer, input, undefined, undefined, () => clock);
+  assert.ok(progress);
+  progress.observe(tool("declare_artifact", {}, { path: "code.py" }));
+  assert.match(await progress.take() ?? "", /time allowance.*Write the requested output files/);
+  assert.equal(await progress.take(), undefined);
+  clock.elapsedMs = 900;
+  progress.observe(tool("declare_artifact", {}, { path: "results.json" }));
+  assert.equal(await progress.take(), undefined);
+});

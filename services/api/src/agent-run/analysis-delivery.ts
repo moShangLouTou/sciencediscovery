@@ -6,6 +6,7 @@ import type { JsonSchema, Subagent, SubagentInput, SubagentStep } from "@science
 import type { SessionStore } from "../store.js";
 import { createSubagentFilesTool } from "../subagents/index.js";
 import { normalizeSubagentInputSources } from "../store/subagents.js";
+import { declaredDeliverablePath } from "../reviewer-specialist/required-deliverables.js";
 import { deliveryManifestRole } from "./delivery-contract.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 
@@ -20,11 +21,13 @@ const manifest: JsonSchema = { type: "object", additionalProperties: false, requ
   } };
 
 /** A task's own files with their sizes. Handoff bookkeeping is not a deliverable. */
-export async function workspaceOutputFiles(versions: VersionStore, root: string): Promise<Map<string, number>> {
+export async function workspaceOutputFiles(versions: VersionStore, root: string, hashes?: Map<string, string>): Promise<Map<string, number>> {
   const files = await workspaceSnapshotFiles(versions, await committedWorkspaceSnapshot(versions, root));
   const sizes = new Map<string, number>();
   for (const file of files) {
-    if (file.path !== "handoff.json" && !file.path.startsWith("subagents/") && !file.path.startsWith("tracks/")) sizes.set(file.path, file.content.size);
+    if (file.path === "handoff.json" || file.path.startsWith("subagents/") || file.path.startsWith("tracks/")) continue;
+    sizes.set(file.path, file.content.size);
+    hashes?.set(file.path, file.content.digest.slice(7));
   }
   return sizes;
 }
@@ -39,10 +42,31 @@ const evaluation: JsonSchema = { type: "object", additionalProperties: false, re
   properties: { disposition: { type: "string", enum: ["ACCEPT", "REPAIR", "REPLAN", "BLOCKED"] },
     findings: { type: "string", minLength: 1, maxLength: 6000 } } };
 
+/** Apply the frozen file contract after phase selection. A read-only plan never publishes files. */
+export function bindWorkflowOutputs(input: SubagentInput, contract: WorkflowContract | undefined, tasks: readonly WorkflowTask[]): SubagentInput {
+  const role = input.specialistId;
+  if (!role || !contract?.required.includes(role) || input.analysisPhase === "plan" || input.analysisPhase === "review-plan") return input;
+  const outputs = contract.outputs?.get(role);
+  if (!outputs) return input;
+  const round = 1 + tasks.filter(task => task.specialistId === role && task.input.analysisPhase === input.analysisPhase
+    && task.status === "completed" && task.resultValidation?.status !== "failed").length;
+  const paths = Object.keys(outputs).map(path => path.replaceAll("{round}", String(round)));
+  const brief = input.brief ?? { goal: input.description, constraints: ["Use the supplied inputs and workflow output formats."],
+    collaborationRules: ["Report any missing outputs."], outputRequirements: paths };
+  return { ...input, brief: { ...brief, outputRequirements: paths } };
+}
+
+/** Only explicit file requirements authorize publication. Never publish every intermediate in a snapshot. */
+export function requestedPublications(input: SubagentInput): string[] {
+  return [...new Set((input.brief?.outputRequirements ?? []).map(declaredDeliverablePath)
+    .filter((path): path is string => !!path && !path.startsWith("inputs/") && path !== "handoff.json"))];
+}
+
 function structured(input: SubagentInput, schema: JsonSchema, instruction: string): SubagentInput {
+  if (requestedPublications(input).length > 18) throw new Error("The structured analysis brief supports up to 18 explicit output paths");
   return { ...input, brief: { goal: input.description, constraints: ["Use the delivered versions."],
     collaborationRules: ["Report evidence gaps honestly."], ...input.brief,
-    outputRequirements: [instruction, "Return only the host JSON result. This supersedes conflicting response formats."],
+    outputRequirements: [...requestedPublications(input), instruction, "Return only the host JSON result. This supersedes conflicting response formats."],
     outputJsonSchema: structuredClone(schema) } };
 }
 
@@ -61,7 +85,7 @@ function listedPaths(result: Record<string, unknown>, key: string, files: Readon
 }
 
 /** The summary and the validation record must each name an existing file: "the results were checked" is not a record. */
-export function checkManifest(result: unknown, files: ReadonlySet<string>) {
+export function checkManifest(result: unknown, files: ReadonlySet<string>, required: readonly string[] = []) {
   if (!record(result)) throw new Error("Missing analysis manifest");
   const notes = Array.isArray(result.notes) ? [...result.notes] : [];
   const summary = listedPaths(result, "summary", files, notes);
@@ -72,6 +96,8 @@ export function checkManifest(result: unknown, files: ReadonlySet<string>) {
   if (!summary.length || !validation.length || notes.length > 64) throw new Error(hint);
   const paths = manifestPaths(normalized);
   if (paths.some(path => !files.has(path))) throw new Error(`Manifest includes unavailable files. ${hint}`);
+  const omitted = required.filter(path => !paths.includes(path));
+  if (omitted.length) throw new Error(`Include the requested publications in the sealed file manifest: ${omitted.join(", ")}. ${hint}`);
   return normalized;
 }
 
@@ -270,11 +296,73 @@ export function assertDeliveryCheck(role: string | undefined, allowed: readonly 
         } catch { /* A prose answer supplies no deterministic verdict. */ }
       }
     }
-    if (result.ok === false) {
+    if (result.ok === false || (result.ok === true && Array.isArray(result.missing) && result.missing.length)) {
       const missing = Array.isArray(result.missing) ? result.missing.filter(item => typeof item === "string").join(", ").slice(0, 500) : "";
       throw new Error(`deliverable_check reported missing sections (${missing}). Repair the reported defects and check the revised report.`);
     }
     if (result.ok === true) confirmed = true;
   }
   if (!confirmed) throw new Error("The designated deliverable_check returned no verifiable ok result");
+}
+
+/** Recover missing declarations through the child's own publication binding, without publishing private inputs. */
+export async function publishRequestedFiles(task: Subagent, files: ReadonlyMap<string, number>,
+  publishedPaths: ReadonlySet<string>, declare?: (input: { path: string }) => Promise<unknown>) {
+  const required = requestedPublications(task.input);
+  const published: string[] = [];
+  const missing: string[] = [];
+  for (const path of required) {
+    if (!files.get(path) || (task.handoff?.analysisBundle && !task.handoff.analysisBundle.paths.includes(path))) {
+      missing.push(path);
+    } else if (publishedPaths.has(path)) {
+      published.push(path);
+    } else if (declare) {
+      try {
+        await declare({ path });
+        published.push(path);
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        missing.push(path);
+      }
+    } else missing.push(path);
+  }
+  return { required, published, missing };
+}
+
+/** Select an unambiguous writer publication. Never use parent text or a newer catalog head. */
+export function reportForCheck(store: SessionStore, writer: Subagent) {
+  const requested = requestedPublications(writer.input);
+  const candidates = (writer.delivery?.artifacts ?? []).flatMap(({ artifactId, version }) => {
+    const artifact = store.getArtifact(writer.sessionId, artifactId);
+    if (!artifact || artifact.deletedAt || artifact.currentVersion !== version) return [];
+    const current = store.listArtifactVersions(writer.sessionId, artifactId).find(v => v.version === version);
+    const prefix = `subagents/${writer.id}/`;
+    if (!current?.sourcePath?.startsWith(prefix)) return [];
+    const path = current.sourcePath.slice(prefix.length);
+    if (!["report", "markdown"].includes(artifact.kind) && !/\.(?:md|txt|markdown)$/i.test(path)) return [];
+    return [{ path, version: current }];
+  });
+  const matching = candidates.filter(item => requested.includes(item.path));
+  const reports = matching.length ? matching : candidates;
+  const report = reports[0];
+  if (!report || reports.length !== 1) throw new Error("Signoff requires one current report published by the writer. Specify its exact output path.");
+  const { version } = report;
+  return { writerId: writer.id, artifactId: version.artifactId, versionId: version.id, hash: version.content.hash };
+}
+
+/** Keep the normal tool, permissions and MCP transport. Expand only the explicit reference to the immutable report. */
+export function bindReportTool(tools: import("@sciencediscovery/workspace").WorkspaceAgentOptions["mcpTools"],
+  name: string, token: string, text: string) {
+  const original = tools?.find(tool => tool.name === name);
+  if (!original || !text.trim()) throw new Error("Signoff requires an available checker and a nonempty report");
+  let invoked = false;
+  const bound = { ...original, execute: async (...args: Parameters<typeof original.execute>) => {
+    const [id, input, signal, progress] = args;
+    if (!input || typeof input !== "object" || Array.isArray(input)
+      || (input.report_text !== token && input.report_text !== text)) throw new Error("Use the exact host report reference");
+    const result = await original.execute(id, { ...input, report_text: text }, signal, progress);
+    invoked = true;
+    return result;
+  } };
+  return { tools: tools?.map(tool => tool === original ? bound : tool), invoked: () => invoked };
 }

@@ -17,6 +17,8 @@ interface Dispatch {
   continuationId?: string;
   /** A host-authored dispatch is validated like any other but is not a repeated model failure. */
   host?: boolean;
+  /** WorkflowController has already chosen the phase and its inputs. Legacy callers may need inference. */
+  admitted?: boolean;
 }
 
 function choose(label: string, candidates: readonly WorkflowTask[]) {
@@ -51,7 +53,7 @@ function route(dispatch: Dispatch, contract: WorkflowContract, tasks: readonly W
       }
     }
   }
-  if (!config || (role !== config.engineerId && role !== config.reviewerId)) return input;
+  if (dispatch.admitted || !config || (role !== config.engineerId && role !== config.reviewerId)) return input;
   const completed = tasks.filter(delivered);
   const forRole = (t: WorkflowTask) => t.specialistId ?? t.input.specialistId;
   const plans = completed.filter(t => forRole(t) === config.engineerId && t.input.analysisPhase === "plan" && t.resultValidation?.status === "passed");

@@ -255,3 +255,21 @@ test("the report and its designated checker finish the contract", () => {
   assert.deepEqual(deriveWorkflowState(extended, [...base, report])?.nextActions, [{ kind: "dispatch", role: checker }]);
   assert.equal(workflowCompletionFeedback(extended, [...base, report, task("check", checker)], SCOPE), undefined);
 });
+
+test("a dedicated checker must verify this writer's version and gets one targeted correction", () => {
+  const report = ready("writer-1", writer);
+  const checker = "format";
+  const selected = { required: [writer, checker], after: new Map([[checker, [writer]]]), checkers: new Map([[checker, "deliverable_check"]]) };
+  const check = task("audit", checker);
+  const next = (tasks: WorkflowTask[]) => deriveWorkflowState(selected, tasks);
+  assert.deepEqual(next([report, check])?.nextActions, [{ kind: "verify_report", role: checker, writerId: report.id }]);
+  const audit = { writerId: report.id, artifactId: "report", versionId: "v1", hash: "sha256:1" };
+  const passed = { ...check, delivery: { audit } };
+  assert.equal(next([report, passed])?.stage, "complete");
+  const revision = ready("writer-2", writer);
+  assert.equal(next([report, revision, passed])?.stage, "signoff");
+  const failed = task("failure", checker, { status: "failed", error: "deliverable_check reported missing sections (Results)" });
+  assert.equal(next([report, failed])?.stage, "report_correction");
+  assert.equal(next([report, failed, revision])?.stage, "signoff");
+  assert.equal(next([report, failed, revision, { ...failed, id: "second" }])?.stage, "blocked");
+});

@@ -1,10 +1,15 @@
 // Copyright (C) 2026 Huawei Technologies Co., Ltd
 // SPDX-License-Identifier: Apache-2.0
 
+import { declaredDeliverablePath } from "../reviewer-specialist/required-deliverables.js";
 import type { SessionRun, Subagent } from "@sciencediscovery/schema";
 
 export interface WorkflowContract {
   required: readonly string[];
+  /** Resolved from the selected specialists, never from a model call. */
+  checkers?: ReadonlyMap<string, string>;
+  budgetMs?: number;
+  outputs?: ReadonlyMap<string, Record<string, string>>;
   after: ReadonlyMap<string, readonly string[]>;
   analysisPreflight?: { engineerId: string; reviewerId: string };
 }
@@ -23,13 +28,40 @@ function ids(value: unknown): string[] {
 /** Only explicit metadata on the selected frozen packages activates enforcement. */
 export function selectedWorkflowContract(skills: readonly { id: string; metadata?: Record<string, unknown> }[], explicitSkillIds?: ReadonlySet<string>): WorkflowContract | undefined {
   const after = new Map<string, string[]>();
+  const outputs = new Map<string, Record<string, string>>();
+  let budgetMs: number | undefined;
   let analysisPreflight: WorkflowContract["analysisPreflight"];
   for (const skill of skills) {
     if (explicitSkillIds && !explicitSkillIds.has(skill.id)) continue;
     const raw = skill.metadata?.execution_contract;
     if (raw === undefined) continue;
-    if (!record(raw) || raw.version !== 1 || Object.keys(raw).some(key => !["version", "required_specialist_ids", "after", "analysis_preflight"].includes(key))) {
+    if (!record(raw) || raw.version !== 1 || Object.keys(raw).some(key => !["version", "required_specialist_ids", "after", "analysis_preflight", "budget_ms", "outputs"].includes(key))) {
       throw new Error(`Invalid workflow execution_contract in ${skill.id}`);
+    }
+    if (raw.budget_ms !== undefined) {
+      if (typeof raw.budget_ms !== "number" || !Number.isSafeInteger(raw.budget_ms) || raw.budget_ms < 1000 || raw.budget_ms > 2147483647) {
+        throw new Error("Workflow budget_ms must be a positive duration between 1000 and 2147483647 milliseconds");
+      }
+      budgetMs = Math.min(budgetMs ?? Infinity, raw.budget_ms);
+    }
+    // An extension may name outputs of a profile selected later. Names alone never activate a role.
+    if (raw.outputs !== undefined) {
+      if (!record(raw.outputs)) throw new Error("Invalid workflow output contract");
+      for (const [role, declarations] of Object.entries(raw.outputs)) {
+        if (!role || role.length > 128 || !record(declarations) || !Object.keys(declarations).length) throw new Error("Invalid workflow output role");
+        const files = { ...outputs.get(role) };
+        for (const [path, format] of Object.entries(declarations)) {
+          const resolved = path.replaceAll("{round}", "1");
+          if (declaredDeliverablePath(resolved) !== resolved || path.startsWith("inputs/") || path === "handoff.json"
+            || path.split("/").some(part => !part || part === ".")
+            || typeof format !== "string" || format.length > 1000 || (files[path] !== undefined && files[path] !== format)) {
+            throw new Error(`Invalid or conflicting workflow output for ${role}: ${path}`);
+          }
+          files[path] = format;
+        }
+        outputs.set(role, files);
+        if (outputs.size > 16 || Object.keys(files).length > 18) throw new Error("Too many workflow output declarations");
+      }
     }
     const required = ids(raw.required_specialist_ids);
     if (!required.length) throw new Error(`Workflow execution_contract in ${skill.id} requires at least one Specialist`);
@@ -70,7 +102,7 @@ export function selectedWorkflowContract(skills: readonly { id: string; metadata
     visiting.delete(id); visited.add(id);
   };
   for (const id of after.keys()) visit(id);
-  return { required: [...after.keys()], after, ...(analysisPreflight ? { analysisPreflight } : {}) };
+  return { required: [...after.keys()], after, ...(outputs.size ? { outputs } : {}), ...(budgetMs ? { budgetMs } : {}), ...(analysisPreflight ? { analysisPreflight } : {}) };
 }
 
 /** User follow-ups start a new scope; only host-recorded continuations inherit it. */
@@ -89,6 +121,8 @@ export function workflowRunIds(runs: readonly Pick<SessionRun, "id" | "automatic
 }
 
 export interface WorkflowDelivery {
+  audit?: NonNullable<Subagent["delivery"]>["audit"];
+  publication?: NonNullable<Subagent["delivery"]>["publication"];
   /** Delivery assessment. Absent on records written before delivery contracts existed; those count as ready. */
   status?: "ready" | "partial" | "missing";
   files?: string[];
@@ -162,6 +196,7 @@ export function contributions(contract: WorkflowContract, tasks: readonly Workfl
     if (config && role === "builtin-report-writer" && implementation?.delivery?.digest) {
       return task === writer && !!evaluation && task.delivery?.evaluationId === evaluation.id && task.delivery.digest === implementation.delivery.digest;
     }
+    if (role && contract.checkers?.has(role)) return !!writer && task.delivery?.audit?.writerId === writer.id && index > finished.indexOf(writer);
     if (writer && role && contract.after.get(role)?.includes("builtin-report-writer")) return index > finished.indexOf(writer);
     return true;
   });

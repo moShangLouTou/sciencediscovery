@@ -8,6 +8,8 @@ import { join } from "node:path";
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
 import { reopenSubagentForRedelivery } from "../subagent-continuation.js";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
+import { normalizeSubagentBrief } from "../subagent-brief.js";
+import { reportForCheck } from "./analysis-delivery.js";
 import { SessionStore } from "../store.js";
 import { normalizePersistedSubagent } from "../store/subagents.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
@@ -131,7 +133,7 @@ test("the lead's call for a host-run stage becomes that stage with host-owned re
   assert.equal("planTaskId" in dispatch.input, false);
 });
 
-test("a call for a stage that is not due is left to the guards, and the due host stage runs instead", async context => {
+test("an out-of-stage call is denied before dispatch and the host advances the sealed implementation", async context => {
   const h = await harness(context);
   await h.put(evidence());
   for (const record of acceptedPlan()) await h.put(record);
@@ -435,4 +437,39 @@ test("a call for a stage the host runs is never refused: the lead's text is not 
   assert.equal(call.initiatedBy, "host");
   assert.deepEqual(call.resume, { taskId: "search", maxTurns: 20 });
   assert.match(call.input.prompt, /Write the missing package files now/);
+});
+
+test("a coordinated search receives the user objective and output paths without lead-authored search tactics", async context => {
+  const search = "builtin-literature-searcher";
+  const h = await harness(context, { required: [search, extractor], after: new Map([[extractor, [search]]]) });
+  const input = { specialistId: search, description: "Find all designs", prompt: "Exhaust every available database",
+    brief: { goal: "Find papers", constraints: ["Try every synonym"], collaborationRules: [], outputRequirements: ["data/sources.json"] } };
+  const assigned = h.controller.admit(input);
+  assert.doesNotMatch(JSON.stringify(assigned), /Exhaust|every synonym|all designs/);
+  assert.deepEqual(normalizeSubagentBrief(assigned.brief)?.outputRequirements, ["data/sources.json"]);
+  await h.put({ id: "search", specialistId: search, input: assigned });
+  assert.throws(() => h.controller.admit({ ...input, prompt: "Target roughly 12-25 verified sources" }), /not due/);
+});
+
+test("the host runs signoff and a newer artifact head invalidates the recorded approval", async context => {
+  const role = "auditor";
+  const h = await harness(context, { required: [writer, role], after: new Map([[role, [writer]]]),
+    checkers: new Map([[role, "mcp__signoff__deliverable_check_800f0806"]]) });
+  const input = { specialistId: writer, prompt: "Write the evidence brief", description: "Report" };
+  const initial = await h.put({ id: "writer-task", specialistId: writer, input });
+  const file = { sessionId: initial.sessionId, sourcePath: "subagents/writer-task/report.md", turnId: initial.id,
+    logicalName: "report.md", kind: "markdown" as const, mediaType: "text/markdown", origin: "llm_declared" as const };
+  const { artifact, version } = await h.store.createArtifactVersion({ ...file, content: { hash: "a".repeat(64), size: 30 } });
+  const report = await h.store.updateSubagent({ ...initial, delivery: { status: "ready", files: ["report.md"], missing: [],
+    artifacts: [{ artifactId: artifact.id, version: version.version }], assessedAt: initial.createdAt } });
+  const audit = reportForCheck(h.store, report);
+  assert.equal(audit.versionId, version.id);
+  h.scripted.push(() => ({ delivery: { status: "ready", files: [], missing: [], artifacts: [], assessedAt: initial.createdAt, audit } }));
+  const advanced = await h.controller.tick();
+  assert.equal(advanced?.executed[0]?.specialistId, role);
+  assert.equal(advanced?.state.stage, "complete");
+  await h.store.createArtifactVersion({ ...file, artifactId: artifact.id, baseVersionId: version.id,
+    content: { hash: "b".repeat(64), size: 50 } });
+  assert.throws(() => reportForCheck(h.store, report), /one current report/);
+  assert.notEqual(h.controller.state()?.stage, "complete");
 });

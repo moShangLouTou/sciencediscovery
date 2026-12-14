@@ -133,7 +133,7 @@ const DELIVERY_BANDS: ReadonlyArray<{ at: number; hint: (turns: { used: number; 
  */
 export function researchProgress(contract: WorkflowContract | undefined, role: string | undefined,
   input: SubagentInput, check?: ReturnType<typeof evidenceIndex>, recheck?: () => Promise<string | undefined>,
-  budget?: () => { used: number; total: number }) {
+  budget?: () => { used: number; total: number; elapsedMs?: number; shareMs?: number }) {
   if (!role || !contract?.required.includes(role) || input.analysisPhase === "plan" || input.analysisPhase === "review-plan") return;
   const search = role === "builtin-literature-searcher";
   const extract = role === "builtin-evidence-extractor";
@@ -145,6 +145,7 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
   let repeated = 0;
   let reads = 0;
   let published = false;
+  const pendingPublications = new Set(contract.outputs ? Object.keys(contract.outputs.get(role) ?? {}) : []);
   let changed = false;
   /** Turns spent when the latest tool result arrived. */
   let spent = 0;
@@ -156,13 +157,17 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
   /** The delivery step due for the turn the model is about to take. A leg that crossed several bands at once is told the latest. */
   function deliveryBand() {
     if (!budget || published) return;
-    const { total } = budget();
+    const { total, elapsedMs, shareMs } = budget();
     if (!(total > 0)) return;
     const used = spent + 1;
-    const index = DELIVERY_BANDS.findLastIndex(band => used * 100 >= band.at * total);
+    // A slow connector can consume a stage's share long before the turn cap. This is a soft
+    // allowance only. The workflow deadline, unlike a stage share, is a hard limit.
+    const timeRatio = shareMs && elapsedMs ? elapsedMs / shareMs : 0;
+    const index = DELIVERY_BANDS.findLastIndex(band => Math.max(used / total, timeRatio) * 100 >= band.at);
     if (index <= announced) return;
     announced = index;
-    return DELIVERY_BANDS[index]!.hint({ used, left: Math.max(0, total - used), total }, search || extract ? "searches or fetches" : "analysis steps");
+    const notice = timeRatio > used / total ? "The time allowance for this stage is running down. Reserve time for downstream work. " : "";
+    return notice + DELIVERY_BANDS[index]!.hint({ used, left: Math.max(0, total - used), total }, search || extract ? "searches or fetches" : "analysis steps");
   }
   return {
     observe(step: SubagentStep) {
@@ -173,8 +178,9 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
       const name = step.toolName;
       const detail = record(step.details) ? step.details : {};
       if (name === "declare_artifact") {
-        published = true;
-        messages.clear();
+        if (typeof step.args?.path === "string") pendingPublications.delete(step.args.path.replace(/^\.\//, ""));
+        published = pendingPublications.size === 0;
+        if (published) messages.clear();
       }
       if (search && name?.startsWith("mcp__") && Array.isArray(detail.records)) {
         const before = seen.size;

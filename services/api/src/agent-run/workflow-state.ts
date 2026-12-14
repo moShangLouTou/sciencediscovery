@@ -29,6 +29,8 @@ export interface WorkflowBlocker {
 /** `automatic` stages need no model-authored objective; the host can run them as soon as they are the next step. */
 export type WorkflowAction =
   | { kind: "dispatch"; role: string }
+  | { kind: "verify_report"; role: string; writerId: string }
+  | { kind: "correct_report"; role: string; writerId: string; reason: string }
   | { kind: "plan" }
   | { kind: "implement"; planTaskId: string; planReviewTaskId: string; automatic: boolean }
   | { kind: "write_report"; role: string; implementationId: string; digest: string; evaluationId: string }
@@ -53,6 +55,8 @@ export interface WorkflowState {
 
 export function automaticAction(action: WorkflowAction): boolean {
   switch (action.kind) {
+    case "verify_report":
+    case "correct_report":
     case "review_plan":
     case "revise_plan":
     case "evaluate_implementation":
@@ -171,6 +175,8 @@ function stageLabel(actions: readonly WorkflowAction[], pendingRoles: readonly s
     case "evaluate_implementation": return "implementation_sealed";
     case "repair_implementation": return "repair";
     case "redeliver": return "delivery_incomplete";
+    case "verify_report": return "signoff";
+    case "correct_report": return "report_correction";
     case "write_report": return "report";
     case "dispatch": return `role:${first.role}`;
   }
@@ -199,6 +205,20 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
   for (const role of pendingRoles.filter(ready)) {
     // The analysis lineage above owns the engineer and evaluator roles.
     if (config && (role === config.engineerId || role === config.reviewerId)) continue;
+    const writer = completed.findLast(task => workflowRole(task) === "builtin-report-writer");
+    if (writer && contract.checkers?.has(role)) {
+      const failures = tasks.slice(tasks.indexOf(writer) + 1).filter(task => workflowRole(task) === role
+        && (task.status === "failed" || task.status === "timed_out"));
+      const last = failures.at(-1);
+      if (last?.error?.includes("deliverable_check reported missing sections")) {
+        const revisions = tasks.filter(task => workflowRole(task) === "builtin-report-writer" && delivered(task));
+        const attempted = tasks.slice(tasks.indexOf(writer) + 1).some(task => workflowRole(task) === "builtin-report-writer");
+        if (revisions.length >= 2 || attempted) blockers.push(taskFailed(role, last, "report correction"));
+        else actions.push({ kind: "correct_report", role: "builtin-report-writer", writerId: writer.id, reason: last.error });
+      } else if (last && failures.length >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(role, last, "report signoff"));
+      else actions.push({ kind: "verify_report", role, writerId: writer.id });
+      continue;
+    }
     const stopped = (task: WorkflowTask) => task.status !== "completed" && task.status !== "running";
     const cutOff = (task: WorkflowTask) => task.status === "failed" || task.status === "timed_out";
     const incomplete = (task: WorkflowTask) => task.delivery?.status === "partial" || task.delivery?.status === "missing";
@@ -237,6 +257,10 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
   // and been superseded; on 2026-12-14 that stale conclusion disabled every host-run stage of the run.
   const current = new Map(completed.map(task => [workflowRole(task), task]));
   for (const task of current.values()) {
+    if (task.delivery?.publication?.missing.length) {
+      blockers.push({ kind: "delivery_incomplete", role: workflowRole(task), taskId: task.id,
+        detail: `Missing requested publications: ${task.delivery.publication.missing.join(", ")}` });
+    }
     if (task.delivery?.coverage === "INSUFFICIENT" && !task.delivery.files?.length) {
       blockers.push({ kind: "evidence_insufficient", role: workflowRole(task), taskId: task.id,
         detail: `${workflowRole(task)} task ${task.id} concluded that no usable evidence is available. Narrow the question, supply other sources, or report the gap; do not repeat the same request.` });
@@ -245,7 +269,7 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
   // An explicit no-evidence conclusion is a decision for the lead at the next stage it authors. Once it
   // has decided to continue, the stages that follow still need no decision and still run by themselves.
   return {
-    stage: stageLabel(actions, pendingRoles),
+    stage: !pendingRoles.length && blockers.some(item => item.kind === "delivery_incomplete") ? "blocked" : stageLabel(actions, pendingRoles),
     pendingRoles,
     completed,
     activeTasks: tasks.filter(task => task.status === "running").map(task => task.id),
@@ -256,6 +280,8 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
 
 function describeAction(action: WorkflowAction): string {
   switch (action.kind) {
+    case "verify_report": return `verify report from ${action.writerId} (host-run)`;
+    case "correct_report": return `correct report from ${action.writerId} (host-run)`;
     case "dispatch": return `dispatch ${action.role} with its objective`;
     case "plan": return "dispatch the grouping plan (engineer, analysisPhase=plan) with the analysis objective";
     case "implement": return `implement the accepted plan (engineer, analysisPhase=implement)${action.automatic ? "; the host runs it" : ""}`;
