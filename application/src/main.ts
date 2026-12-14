@@ -15,6 +15,7 @@ import { dirname, isAbsolute, join, basename, relative, resolve } from "node:pat
 import { parseEnv } from "node:util";
 import { bootstrapPackaged, buildIdentity, needsUnpack, packagedEnv, packagedPaths, readBuildManifest, type PackagedPaths } from "./bootstrap.ts";
 import { healthUrl, resolveDataDir, resolveRepoRoot, tokenFilePath, uiUrl, usesJiuwenAdapter } from "./config.ts";
+import { startupFailureLogLines, startupFailureText } from "./startup-failure.ts";
 import {
   darwinRoleMenu, IS_DARWIN, shellLogDirFor, shouldInstallRoleMenu, shouldQuitOnAllWindowsClosed, wantsTray,
 } from "./shell-platform.ts";
@@ -573,6 +574,50 @@ function estimateText(sec: number): string {
   return `约还需 ${Math.round(sec / 60)} 分钟`;
 }
 
+/** One surfaced failure per startup attempt — the retry handler clears it. */
+let startupFailureSurfaced = false;
+
+/**
+ * [2506] Any startup rejection ends up here: log it, then put the reason on
+ * the loading page with its retry/log affordances.
+ *
+ * The order matters and is copied from surfaceBackendDead: showLoading starts
+ * an async loadFile, so a stage pushed before it is delivered to the outgoing
+ * document and dropped — the exact symptom the field report shows (timer
+ * running, no text, no buttons).
+ */
+async function surfaceStartupFailure(err: unknown): Promise<void> {
+  const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  log(`startup failed: ${detail}`);
+  for (const line of startupFailureLogLines(err)) log(line);
+  if (startupFailureSurfaced) return;
+  startupFailureSurfaced = true;
+  try {
+    await showLoading();
+  } catch {
+    // The loading page itself failed to load; pushing the stage is then a
+    // no-op, and the shell.log line above is all that is left to report.
+  }
+  pushStage("error", startupFailureText(err));
+  // A fail-closed payload gate means this launch can never reach the backend;
+  // release the lock so the reinstall → relaunch sequence the banner asks for
+  // is not answered with "second instance". Transient startup errors keep the
+  // lock: their retry path runs in THIS process.
+  const problems = (err as { problems?: unknown } | null | undefined)?.problems;
+  if (Array.isArray(problems) && problems.length > 0) app.releaseSingleInstanceLock();
+}
+
+/**
+ * startupFlow + a catch. Every call site used `void startupFlow(...).finally`
+ * with no `.catch`, so a bootstrap throw (integrity gate, unpack failure)
+ * became an unhandled rejection: nothing logged, no stage pushed, the page
+ * waited forever (#2506). The in-flight guard stays at the call sites — they
+ * each own a different reset policy.
+ */
+function runStartupFlow(proxyEnv: NodeJS.ProcessEnv | null): Promise<void> {
+  return startupFlow(proxyEnv).catch((err) => surfaceStartupFailure(err));
+}
+
 /**
  * Wrap a log sink so stack/bootstrap output lines both log (console) and drive
  * the loading page's stage text. Pure parsing lives in loading-stage.ts.
@@ -1049,13 +1094,21 @@ async function recoverStackAfterDeath(code: number | null): Promise<void> {
   startupFlowInFlight = true;
   backendWatchSeq += 1;    // supersede any startup-timeout watch
   stackDeathWatchSeq += 1; // the restart arms its own fresh watch
-  await startupFlow(startupProxyEnv).finally(() => { startupFlowInFlight = false; });
+  await runStartupFlow(startupProxyEnv).finally(() => { startupFlowInFlight = false; });
   // A restart that left no live stack means the crash reproduces on boot — do
   // not loop. Surface it and release the lock for a fresh launch instead.
   if (!quitConfirmed && !(stack && stackOwnedByShell && stack.running())) await surfaceBackendDead(code);
 }
 
 async function surfaceBackendDead(code: number | null): Promise<void> {
+  // A specific startup failure (integrity gate, unpack error) was already
+  // shown for this attempt: keep that message — the generic "backend stopped"
+  // copy would overwrite the reason and the reinstall instruction (#2506).
+  if (startupFailureSurfaced) {
+    log("backend dead after a startup failure was already surfaced; keeping that message");
+    app.releaseSingleInstanceLock();
+    return;
+  }
   log("backend recovery failed; surfacing the error and releasing the single-instance lock");
   const summary = summarizeStackFailure(code, stackErrTail);
   // showLoading starts an async loadFile; wait for the fresh loading page to
@@ -1087,6 +1140,8 @@ async function startupFlow(proxyEnv: NodeJS.ProcessEnv | null): Promise<void> {
   // wizard park-time before this moment is user think-time, not startup.
   startupFlowEnteredAt ??= Date.now();
   SD_PERF("startupFlow-enter");
+  // [2506] A retry gets its own chance to surface a failure.
+  startupFailureSurfaced = false;
   // The window shows the local loading page while we probe and (if needed)
   // cold-start the stack; loadUi replaces it once healthy.
   void showLoading();
@@ -1131,6 +1186,36 @@ ipcMain.handle("sd-shell:build-identity", () => buildIdentity(
   { appVersion: app.getVersion(), platform: process.platform },
 ));
 
+// One-click access to the shell log (first-run failures were undiagnosable
+// without it). Opens <install>\logs in packaged builds — shell.log and
+// install-diagnostics.log live there together. Service logs stay under
+// <dataDir>\logs.
+//
+// [2506] Registered at MODULE scope, not inside registerWizardIpc(): the
+// loading page shows this button on every "error" stage (preload.ts exposes
+// wizard.openLogs on every page), and the daily branch never calls
+// registerWizardIpc — so the integrity banner's "打开日志" was an inert
+// channel on exactly the failing start it was written for.
+ipcMain.handle("sd-shell:wizard-open-logs", async () => {
+  const dir = shellLogDir();
+  mkdirSync(dir, { recursive: true });
+  // openPath failures are silent (returns an error string instead of
+  // throwing), which once left a tester with zero feedback after clicking
+  // the open-logs button. Surface them: the message names the folder so
+  // the tester can still reach it by hand.
+  const err = await electronShell.openPath(dir);
+  if (err) {
+    log(`open logs folder FAILED: ${dir} (${err})`);
+    dialog.showErrorBox(
+      "打开日志失败",
+      `无法打开日志目录：\n${dir}\n\n${err}\n\n可手动打开上述路径查看 shell.log 与 install-diagnostics.log。`,
+    );
+    return dir;
+  }
+  logToDisk(`logs folder opened: ${dir} (service logs: ${join(effectiveDataDir(process.env, wizardData) ?? "?", "logs")})`);
+  return dir;
+});
+
 ipcMain.handle("sd-shell:retry-backend", () => {
   if (startupFlowInFlight || wizardMode) return;
   startupFlowInFlight = true;
@@ -1138,7 +1223,7 @@ ipcMain.handle("sd-shell:retry-backend", () => {
   stackRestartAttempts = 0; // a manual retry is a fresh recovery budget
   clearStackStableTimer();
   log("retry requested from the loading page");
-  void startupFlow(startupProxyEnv).finally(() => { startupFlowInFlight = false; });
+  void runStartupFlow(startupProxyEnv).finally(() => { startupFlowInFlight = false; });
 });
 
 // The renderer pulls the current JiuwenSwarm state once on mount because
@@ -1388,35 +1473,11 @@ function registerWizardIpc(proxyEnv: NodeJS.ProcessEnv | null): void {
     wizardMode = false;
     startupProxyEnv = proxyEnv;
     startupFlowInFlight = true;
-    void Promise.resolve(startupFlow(proxyEnv)).finally(() => { startupFlowInFlight = false; });
+    void runStartupFlow(proxyEnv).finally(() => { startupFlowInFlight = false; });
     return { ok: true, takeover: true };
   });
 
   ipcMain.handle("sd-shell:wizard-backend-status", () => wizardBackend);
-
-  // One-click access to the shell log (first-run failures were
-  // undiagnosable without it). Opens <install>\logs in packaged builds —
-  // shell.log and install-diagnostics.log live there together.
-  // Service logs stay under <dataDir>\logs.
-  ipcMain.handle("sd-shell:wizard-open-logs", async () => {
-    const dir = shellLogDir();
-    mkdirSync(dir, { recursive: true });
-    // openPath failures are silent (returns an error string instead of
-    // throwing), which once left a tester with zero feedback after clicking
-    // the open-logs button. Surface them: the message names the folder so
-    // the tester can still reach it by hand.
-    const err = await electronShell.openPath(dir);
-    if (err) {
-      log(`open logs folder FAILED: ${dir} (${err})`);
-      dialog.showErrorBox(
-        "打开日志失败",
-        `无法打开日志目录：\n${dir}\n\n${err}\n\n可手动打开上述路径查看 shell.log 与 install-diagnostics.log。`,
-      );
-      return dir;
-    }
-    logToDisk(`logs folder opened: ${dir} (service logs: ${join(effectiveDataDir(process.env, wizardData) ?? "?", "logs")})`);
-    return dir;
-  });
 
   ipcMain.handle("sd-shell:wizard-backend-retry", (_event, path: unknown) => {
     const dir = String(path ?? wizardData.dataDir ?? "").trim();
@@ -2628,11 +2689,17 @@ void app.whenReady().then(async () => {
     // the exact same flow.
     startupProxyEnv = proxyEnv;
     startupFlowInFlight = true;
-    await startupFlow(proxyEnv).finally(() => { startupFlowInFlight = false; });
+    await runStartupFlow(proxyEnv).finally(() => { startupFlowInFlight = false; });
   }
 
   app.on("activate", () => openMainWindow());
-});
+}).catch((err) => surfaceStartupFailure(err));
+// [2506 F2] The whole ready handler is covered, not just startupFlow: a throw
+// from the tray/window setup or the wizard IPC registration used to land in
+// the unhandledRejection net below with no reason surfaced. With this catch in
+// place that net is a last resort rather than the primary path — and it stays
+// log-only on purpose (Electron reports a main-process rejection without
+// exiting; the listener only routes it to shell.log instead of the console).
 
 app.on("window-all-closed", () => {
   // win32 convention: stay alive in tray until the user quits from the
@@ -2648,6 +2715,19 @@ if (IS_DARWIN) {
     app.quit();
   });
 }
+
+// [2506] Last-resort reporting: a main-process rejection with no handler of
+// its own used to exist only in the console the packaged app hides. Log it —
+// shell.log is what the loading page's "打开日志" opens, and what a support
+// report can carry. Startup rejections are already caught by runStartupFlow;
+// this net is for the rest and deliberately does not touch the loading page
+// (it may be a healthy window at that point). No uncaughtException twin on
+// purpose: installing one suppresses Node's crash-and-exit, leaving a broken
+// main process alive.
+process.on("unhandledRejection", (reason) => {
+  const detail = reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
+  log(`unhandledRejection: ${detail}`);
+});
 
 app.on("will-quit", event => {
   // An export still streaming when the app quits leaves no one to finish it: drop the
