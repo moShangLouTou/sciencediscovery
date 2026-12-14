@@ -338,6 +338,7 @@ export interface ModelGatewayLifecycle {
   onRequest?(input: { tools: WireToolSpec[]; systemPrompt: string; responseId?: string; deferredToolNames: readonly string[] }): void;
   onToolBatch?(calls: readonly ModelTurn["toolCalls"][number][]): void;
   turnReviewFeedback?: string;
+  takeResearchGuidance?(): Promise<string | undefined>;
   /**
    * The run waits on something outside it, so its deadlines stand still until
    * the returned release is called. Waiting for the client to renew an expired
@@ -507,6 +508,11 @@ export function prepareModelGateway(
         const message = history[index]!;
         history[index] = { ...message, content: `${textOf(message.content)}\n\n${feedback}` };
       }
+    }
+    // Do not change the cached prefix, tool receipts, or Worker budget/finalization messages.
+    if (!auxiliary && tools.length && history.at(-1)?.role === "tool" && lifecycle?.takeResearchGuidance) {
+      const guidance = await lifecycle.takeResearchGuidance().catch(() => undefined);
+      if (guidance) history.push({ role: "user", content: `Research workflow progress (host guidance): ${guidance}` });
     }
     // The legacy default-model route selects the latest active endpoint, not
     // necessarily the owner of its housekeeping work. It cannot renew a run.

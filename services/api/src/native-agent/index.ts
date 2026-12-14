@@ -125,6 +125,8 @@ export interface ToolResultNotice {
 }
 
 export interface NativeAgentOptions extends WorkspaceAgentOptions {
+  /** Optional owner-scoped progress guidance for the next active model turn. */
+  takeResearchGuidance?: () => Promise<string | undefined>;
   /** Owner-scoped completion notices piggyback on a model-visible tool result.
    * Acknowledgement occurs only when the complete notice survives bounding. */
   prepareToolResultNotice?: () => ToolResultNotice | undefined;

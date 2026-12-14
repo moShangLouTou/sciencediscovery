@@ -1956,3 +1956,24 @@ test("Hyperbot gateway attaches a registered image after the tool-result block",
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("research guidance reaches the next tool-enabled request without replacing a Worker final notice", async () => {
+  const { calls, streamer } = fakeStreamer(answer());
+  let taken = 0;
+  const g = await gatewayWithLifecycle(streamer, { progress() {}, async takeResearchGuidance() { taken++; return "Verify outputs"; } });
+  const tools = [{ type: "function", function: { name: "run_shell" } }];
+  const messages = [{ role: "user", content: "Inspect data" }, { role: "assistant", content: "", tool_calls: [
+    { id: "shell", type: "function", function: { name: "run_shell", arguments: "{}" } },
+  ] }, { role: "tool", tool_call_id: "shell", content: "ok" }];
+  try {
+    const final = { role: "user", content: "Hyperbot turn budget: FINAL iteration" };
+    for (const body of [{ messages, tools: [] }, { messages: [...messages, final], tools }, { messages, tools }]) {
+      assert.equal((await post(g, body)).status, 200);
+    }
+    assert.equal(taken, 1);
+    assert.deepEqual(calls[0]?.tools, []);
+    assert.deepEqual(calls[1]?.history.at(-1), final);
+    assert.deepEqual(calls[2]?.history.at(-2), calls[0]?.history.at(-1));
+    assert.match(JSON.stringify(calls[2]?.history.at(-1)), /Verify outputs/);
+  } finally { await g.close(); }
+});

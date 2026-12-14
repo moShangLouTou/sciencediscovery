@@ -514,6 +514,7 @@ class HyperbotAgent implements NativeAgentHandle {
           signal, { progress: () => this.deadlines.progress(), agentCoreCompaction: true, recoversWithheldCalls: false,
             toolPolicy: this.options.toolPolicy,
             recoverTruncatedTurns: true,
+            takeResearchGuidance: this.options.takeResearchGuidance,
             exposeTools: (visible, systemPrompt, history) => {
               // Consume the current replies before choosing this request's tool
               // set, so a final page immediately reopens normal execution.

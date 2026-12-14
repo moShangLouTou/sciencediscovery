@@ -34,6 +34,7 @@ import {
 } from "../native-agent/index.js";
 
 export interface AgentRunBindings {
+  takeResearchGuidance?: NativeAgentOptions["takeResearchGuidance"];
   prepareToolResultNotice?: NativeAgentOptions["prepareToolResultNotice"];
   pluginSettings?: import("@sciencediscovery/plugin-sdk").PluginSettingsMap;
   disabledPlugins?: readonly string[];
@@ -129,6 +130,7 @@ export function createAgentRun(
   const resolvedExecutor = bindings.createAgent ? undefined : configuredAgentExecutor();
   const agent = (bindings.createAgent ?? resolvedExecutor!.factory)({
     ...bindings.workspace,
+    ...(bindings.takeResearchGuidance ? { takeResearchGuidance: bindings.takeResearchGuidance } : {}),
     ...(bindings.prepareToolResultNotice ? { prepareToolResultNotice: bindings.prepareToolResultNotice } : {}),
     ...(bindings.pluginSettings ? { pluginSettings: structuredClone(bindings.pluginSettings) } : {}),
     ...(bindings.disabledPlugins ? { disabledPlugins: bindings.disabledPlugins } : {}),

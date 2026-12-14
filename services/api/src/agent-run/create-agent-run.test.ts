@@ -47,15 +47,17 @@ test("createAgentRun forwards capability-package context factories through the c
   };
   let received: NativeAgentOptions["contextContributorFactories"];
   const prepareToolResultNotice = () => undefined;
+  const takeResearchGuidance = async () => "Check coverage";
   const profile = createMainAgentProfile({
     connectorIds: [], gatewayThreadId: "session-context", runTimeoutMs: 30_000, workspaceRoot: "/workspace",
   });
   const handle = createAgentRun(profile, {
     contextContributorFactories: [factory],
-    prepareToolResultNotice,
+    prepareToolResultNotice, takeResearchGuidance,
     createAgent(options) {
       received = options.contextContributorFactories;
       assert.equal(options.prepareToolResultNotice, prepareToolResultNotice);
+      assert.equal(options.takeResearchGuidance, takeResearchGuidance);
       return {
         abort() {},
         beginExternalWait: () => () => undefined,

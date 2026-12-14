@@ -221,6 +221,7 @@ import { hyperbotConfigFromEnv, hyperbotWebSearchAvailable } from "../agent-run/
 import { resolveHyperbotConnection } from "../agent-run/hyperbot-connection.js";
 import { createConfigurationAgentTools } from "../configuration/agent-tools.js";
 import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestrators.js";
+import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress } from "../agent-run/research-progress.js";
 import { assertDeliveryCheck, implementationFiles, prepareAnalysisDelivery, researchRoleContext, sealAnalysisBundle } from "../agent-run/analysis-delivery.js";
 import { createAnalysisDispatcher, createDispatchFailureGuard } from "../agent-run/analysis-dispatch.js";
 import { selectedWorkflowContract, workflowCompletionFeedback, workflowRunIds } from "../agent-run/workflow-contract.js";
@@ -2296,6 +2297,14 @@ async function executeAgentRun(
           const subagentSkillIds = childCapabilities.skillIds;
           const subagentConnectorIds = childCapabilities.connectorIds;
           const subagentWorkspaceRoot = store.agentWorkspacePath(sessionId, subagent.id);
+          const versions = new VersionStore(store.dataDir);
+          if (subagent.input.analysisPhase === "plan") {
+            await assertPlanningEvidence(versions, handoff, id => store.getSubagent(sessionId, id));
+          }
+          const references = specialist?.id === "builtin-evidence-extractor" && workflowContract?.required.includes(specialist.id)
+            ? await deliveredReferences(versions, handoff) : undefined;
+          const progress = researchProgress(workflowContract, specialist?.id, subagent.input, references,
+            () => evidenceConflict(versions, subagentWorkspaceRoot, references));
           const subagentSnapshots = scopeRuntimeSkills(skillCatalog.resolve(subagentSkillIds), "subagent");
           const subagentSkillPackagesRoot = subagentSnapshots.length
             ? store.skillPackagesPath(sessionId, skillPackageSetHash(subagentSnapshots))
@@ -2569,7 +2578,9 @@ async function executeAgentRun(
           if (event.type === "tool_execution_end") {
             activeMessageStep = undefined;
             const runningStep = steps.find((step) => step.id === event.toolCallId && step.kind === "tool");
-            publishStep(buildSubagentToolStep(event, runningStep), event.evidence);
+            const step = buildSubagentToolStep(event, runningStep);
+            progress?.observe(step);
+            publishStep(step, event.evidence);
           }
           if (event.type === "model_usage" && event.usageReported) subagentReportedTurns += 1;
           if (event.type === "usage") {
@@ -2613,7 +2624,6 @@ async function executeAgentRun(
         const subagentExecutionPrompt = [formatSubagentExecutionPrompt(subagent.input, handoff),
           researchRoleContext(specialist?.id, specialist?.allowedTools, workflowContract),
           analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope)].filter(Boolean).join("\n\n");
-        const versions = new VersionStore(store.dataDir);
         const history = continuation?.contextRef
           ? closedModelContext((await versions.readRecord<{ history: AgentHistoryMessage[] }>(continuation.contextRef, "SubagentContext")).value.history) : [];
         const subagentRunOptions: Parameters<typeof runSubagentTask>[0] = {
@@ -2693,6 +2703,7 @@ async function executeAgentRun(
             } : {}),
             abortSignal: childExecution.abortSignal,
             observer: observeSubagentEvent,
+            takeResearchGuidance: progress?.take,
             recordEvent: async (event) => { finalizeMessageStep(); activeMessageStep = undefined; await emit(event); },
             prepareToolResultNotice: executionNoticesForToolResults(store, owner),
             planStore: createRunPlanStore(`subagent:${subagent.id}`, () => subagent.turnCount),
@@ -2835,6 +2846,8 @@ async function executeAgentRun(
           finishedAt: new Date().toISOString(),
           steps,
         };
+        const conflict = await evidenceConflict(versions, subagentWorkspaceRoot, references);
+        if (conflict) throw new Error(conflict);
         assertDeliveryCheck(specialist?.id, specialist?.allowedTools, workflowContract, steps);
         if (validation.resultValidation?.status !== "failed") await assertImplementedPlan(subagent.input, subagentWorkspaceRoot,
           workflowContract, id => store.getSubagent(sessionId, id), workflowScope);
