@@ -315,14 +315,18 @@ function formatSubagentToolInput(args: Record<string, unknown>): string {
  * fallback native loop that replaces an unavailable external runtime reports its
  * own clamped bound — which is why this reads the handle the run used instead of
  * predicting the executor when the record is created (#1113 review).
+ *
+ * A delivery resume continues a record whose `maxTurns` counts the turns of the task as a whole,
+ * so the bound stored for it is `resumedFrom` plus what the executor allowed this leg alone.
  */
 function stampEnforcedBound(
   subagent: Subagent,
   handle: { enforcedMaxModelTurns?: number } | undefined,
+  resumedFrom = 0,
 ): void {
   const enforced = handle?.enforcedMaxModelTurns;
   if (enforced === undefined) delete subagent.effectiveMaxTurns;
-  else subagent.effectiveMaxTurns = enforced;
+  else subagent.effectiveMaxTurns = resumedFrom + enforced;
 }
 
 export function cloneRunEventDetails(details: unknown): unknown | undefined {
@@ -2078,8 +2082,10 @@ async function executeAgentRun(
       // A role that delivers a package of files ends with a host-owned delivery result.
       if (!resumed && deliveryManifestRole(specialist?.id, workflowContract)) input = withDeliveryManifest(input);
       const subagentConfig = resolveSubagentConfig(input);
+      // Both legs restart the turn budget of one execution. The record of a delivery resume keeps a
+      // cumulative `maxTurns`; the executor is bound by this leg alone.
       if (continuation) subagentConfig.maxTurns = continuation.maxTurns;
-      else if (resume && resumeTurns) subagentConfig.maxTurns = resume.turnCount + resumeTurns;
+      else if (resume && resumeTurns) subagentConfig.maxTurns = resumeTurns;
       subagentConfig.tools = specialistToolAllowlist(specialist, subagentConfig.tools) ?? null;
       const codexRuntime = input.specialistId?.trim() && specialist?.runtime && specialist.runtime.kind !== "native" ? specialist.runtime : undefined;
       const effectiveCodexRuntime = resumed?.runtimeOptions ?? codexRuntime;
@@ -2751,11 +2757,13 @@ async function executeAgentRun(
         );
         if (notificationDelivery && !store.notifications.deliveryAllowed(notificationDelivery)) throw new Error("Agent stopped before notification delivery");
         let result = await subagentRunHandle.execute();
-        stampEnforcedBound(subagent, subagentBoundHandle);
+        // What the executor allowed this leg alone. A delivery resume stores it on top of the turns the task already had.
+        const enforcedTurns = subagentBoundHandle?.enforcedMaxModelTurns;
+        stampEnforcedBound(subagent, subagentBoundHandle, resume ? startingTurn : 0);
         const foreground = await collectForegroundExecutionDelivery(store, owner, childSignal, previousExecutionIds);
         foregroundDelivery = foreground.delivery;
         if (foregroundDelivery) {
-          const maxModelTurns = (subagent.effectiveMaxTurns ?? subagentProfile.budget.maxModelTurns)
+          const maxModelTurns = (enforcedTurns ?? subagentProfile.budget.maxModelTurns)
             - (subagent.turnCount - startingTurn);
           if (maxModelTurns <= 0) {
             maxTurnsExceeded = true;
@@ -2820,7 +2828,7 @@ async function executeAgentRun(
           input: subagent.input, result, output: assistantOutput, signal: childSignal,
           enabled: !effectiveCodexRuntime,
           remaining: () => ({
-            turns: (subagent.effectiveMaxTurns ?? subagentProfile.budget.maxModelTurns) - (subagent.turnCount - startingTurn),
+            turns: (enforcedTurns ?? subagentProfile.budget.maxModelTurns) - (subagent.turnCount - startingTurn),
             ms: Math.max(0, subagentConfig.timeoutSeconds * 1000 - (Date.now() - deadlineStarted)),
           }),
           repair: async ({ attempt, result: prior, prompt, timeoutMs }) => {
