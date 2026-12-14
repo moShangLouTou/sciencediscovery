@@ -2924,8 +2924,9 @@ async function executeAgentRun(
         }
         } catch (error) {
           // The handle knows which loop ran, so record the bound it enforced even
-          // when the child stopped by exhausting it (#1113 review).
-          stampEnforcedBound(subagent, subagentBoundHandle);
+          // when the child stopped by exhausting it (#1113 review). A delivery resume
+          // stores it on top of the turns the task already had, as the success path does.
+          stampEnforcedBound(subagent, subagentBoundHandle, resume ? startingTurn : 0);
           const failureError = wallClockTimeoutSignal.aborted
             ? new Error(`Subagent wall-clock timeout after ${subagentConfig.timeoutSeconds} seconds`)
             : error;
