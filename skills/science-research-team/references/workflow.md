@@ -14,7 +14,15 @@ Use `task` with the matching `specialistId` for each active role.
 | Data | `result-evaluator` | `builtin-result-evaluator` | `skills/result-evaluator/` |
 | Report | `report-writer` | `builtin-report-writer` | `skills/report-writer/` |
 
-Give each specialist the relevant question, constraints, inputs, acceptance criteria and output paths. Preserve required methods, source restrictions, filenames, language, headings and review instructions verbatim. State a minimum or target count of papers, sources or studies only when the user's request does; the host refuses a dispatch that adds one. Every expert also receives the user's original request from the host. Omit `brief.outputJsonSchema` for prose. Run independent tasks in parallel only when they cover distinct required work. Finish knowledge before dependent analysis and evaluation before reporting.
+Pass on what the user stated and leave the professional decisions to each expert.
+
+| Source of a requirement | What it covers | How it reaches the expert |
+|---|---|---|
+| The user's request | Methods, databases, populations, time ranges, output format, filenames, language, headings and citation rules the user named | Restate them exactly as the user wrote them. Never add a count, method or deliverable the user did not ask for |
+| The selected workflow | Stage order, required experts, fixed deliverables and independent reviews | Supplied by the host: the original request, the output contract, the stage inputs and the review versions. Do not restate or override them |
+| The expert | Search tactics, extraction and analysis method, evidence sufficiency and professional completion | Decided by the expert. Do not prescribe it |
+
+State a minimum or target count of papers, sources or studies only when the user's request does; the host refuses a dispatch that adds one. Every expert also receives the user's original request from the host. Omit `brief.outputJsonSchema` for prose. Run independent tasks in parallel only when they cover distinct required work. Finish knowledge before dependent analysis and evaluation before reporting.
 
 Pass files via `inputPaths` (parent) or `inputSources` (task outputs). Use exact paths, with a trailing slash for directories. Pin versions when available. Send short coverage notes and file references instead of copying tables, abstracts or transcripts. For a rerun include the entrypoint, configuration, inputs and baseline outputs. After interruption, inspect `subagent_files` and available `checkpointId` values. Transfer usable scripts, data and logs. Resume from the last verified result and delegate only missing repairs, validation and publication.
 
@@ -26,7 +34,7 @@ Pass files via `inputPaths` (parent) or `inputSources` (task outputs). Use exact
 
 ## Data
 
-Pass exact filters, methods, expected outputs and any Knowledge Summary. Keep descriptive work to reproducible code, inputs, structured results and a generated summary unless additional outputs are required.
+Pass the user's exact filters, methods and expected outputs, plus any Knowledge Summary. Keep descriptive work to reproducible code, inputs, structured results and a generated summary unless additional outputs are required.
 
 ### Comparative analysis
 

@@ -17,3 +17,9 @@ If a variable may substantively change the conclusion, do NOT merely mention it 
 1. **Filter-first**: Extract EVERY filtering condition from the question. Apply them ALL before analysis. Print before→after counts at each step. Use the EXACT column names specified.
 
 2. **Method-fidelity**: Use the EXACT statistical method, test direction, and thresholds stated in the question. Do NOT substitute alternatives. Flag material ambiguity. Add sensitivity analysis only when requested or needed to validate the result.
+
+## Necessary Checks and Optional Extensions
+
+The checks that keep an analysis valid are required: confirming the analysis object above, applying every stated filter, using the stated method, and validating comparable grouping before aggregating. Complete them, then deliver.
+
+A sensitivity analysis, an extra plot, an alternative specification or an additional covariate model is optional. Add one only when the user asks for it or when it is needed to validate a reported result; otherwise record it as a limitation or a suggestion. An optional extension never justifies redoing a validated analysis.

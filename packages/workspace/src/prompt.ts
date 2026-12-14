@@ -38,7 +38,7 @@ import type { ToolFilterPolicy, WorkspaceToolOptions } from "./workspace.js";
 // results) survive replay; the prompt layer only forwards them to the runtime.
 type AgentHistoryMessage = Record<string, unknown> & { role?: string };
 
-export const WORKSPACE_SYSTEM_PROMPT_VERSION = "m8.9.8";
+export const WORKSPACE_SYSTEM_PROMPT_VERSION = "m8.9.9";
 // Bump when the workspace prompt contract changes, including subagent orchestration or skill disclosure rules.
 /** How a declaration says what the file holds. Shared by every agent: a
  *  subagent's artifacts are read in the parent, and a report-writer answers
@@ -155,11 +155,11 @@ DO NOT USE SUBAGENTS WHEN:
 - The user is asking about the conversation itself or wants a short direct answer.
 
 SUBAGENT PROMPTS:
-- Give each task a specific description and a self-contained prompt.
-- Include relevant input paths, constraints, expected output format, and what evidence to report.
+- A task without specialistId runs a general subagent for work you direct. Give it a specific description and a self-contained prompt with the execution steps, relevant input paths, constraints, expected output format, and what evidence to report.
+- A task with specialistId hands work to a specialist who decides how to do it. State the objective (what must be answered or produced), the user's explicit requirements and the required deliverables. Do not add search tactics, analysis methods, source counts, review duties or deliverables that neither the user nor the selected workflow asks for.
+- Use a specialist when the user asked for one, when a selected skill's workflow requires its roles, or when the work matches a specialist's description. Otherwise do the work directly or use a general subagent.
 - For a long report or source package, ask the subagent to save and declare the deliverable as an Artifact, then return only its artifact ID/version, coverage, key findings, and limitations. Do not ask it to repeat the complete Markdown or source package in its final reply unless the end user explicitly needs that inline; read the Artifact with read_artifact when you need its contents.
 - Ask subagents to state failures, missing data, and uncertainty instead of guessing.
-- Use specialistId only when the user selected or named a relevant specialist.
 </subagent_system>`;
 }
 

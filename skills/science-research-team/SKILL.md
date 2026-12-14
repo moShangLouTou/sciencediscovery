@@ -68,7 +68,7 @@ Do not upgrade a lightweight request into a team workflow merely because team to
 
 ## Coordination
 
-Derive each brief from the user's question, required outputs and scientific validity checks. State which decision the work supports and what evidence will finish it. Never invent a minimum number of studies, databases, populations, metrics, branches or report sections. A missing optional detail can remain a documented limitation.
+You own the user's question, the choice of experts and the integration of their results. For each expert, state the objective (the question it must answer or what it must produce), the user's explicit requirements and the exact deliverables, and which decision the work supports. The expert decides the search tactics, the extraction and analysis method, whether the evidence suffices and when its work is complete. Do not add methods, databases, source counts, review duties or deliverables that neither the user nor the selected workflow asks for. Never invent a minimum number of studies, databases, populations, metrics, branches or report sections. A missing optional detail can remain a documented limitation.
 
 Read [references/workflow.md](references/workflow.md) in full before dispatch. For data analysis also read [references/analysis-principles.md](references/analysis-principles.md). Use the runtime Skill loader (Hyperbot `read_skill` with the same name and each continuation path in order). Only use filesystem access when explicitly supported. Never guess paths or reload pages already in context.
 
