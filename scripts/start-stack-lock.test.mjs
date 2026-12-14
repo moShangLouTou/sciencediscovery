@@ -475,6 +475,55 @@ printf 'end\\n' >> "$TRACE"
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("two stacks racing to take over a stale lock still serialize and leave the root lock pristine", async () => {
+  const root = fakeWorkspace();
+  try {
+    writeFileSync(join(root, "uv.lock"), "DIRTY-FROM-THE-DEAD-RUN\n");
+    writeFileSync(join(root, "uv.lock.stack-backup"), "PRISTINE\n");
+    mkdirSync(join(root, "uv.lock.stack-lock"));
+    writeFileSync(join(root, "uv.lock.stack-lock", "pid"), "2147483646\n");
+    writeFileSync(join(root, "bin", "uv"), `#!/usr/bin/env bash
+printf 'start\\n' >> "$TRACE"
+sleep 1
+printf 'REWRITTEN-BY-THE-MIRROR\\n' > "$REPO_ROOT/uv.lock"
+printf 'end\\n' >> "$TRACE"
+`, { mode: 0o755 });
+    const run = () => new Promise((resolveRun) => {
+      const script = [
+        "set -euo pipefail",
+        `repository_root="${root}"`,
+        uvSyncProjectSource(),
+        syncCall(root),
+        "echo SURVIVED",
+      ].join("\n");
+      const child = spawn("bash", ["-ec", script], {
+        cwd: root,
+        env: {
+          ...process.env,
+          PATH: `${join(root, "bin")}:${process.env.PATH}`,
+          SCIENCE_AGENT_PYPI_INDEX: "https://mirror.invalid/pypi/simple",
+          TRACE: join(root, "trace"),
+          REPO_ROOT: root,
+        },
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (chunk) => { out += chunk; });
+      child.stderr.on("data", (chunk) => { err += chunk; });
+      child.on("close", (code) => resolveRun({ code, out, err }));
+    });
+    const results = await Promise.all([run(), run()]);
+    for (const result of results) {
+      assert.equal(result.code, 0, `a stack died: ${result.err}`);
+      assert.match(result.out, /SURVIVED/);
+    }
+    assert.deepEqual(readFileSync(join(root, "trace"), "utf8").trim().split("\n"), ["start", "end", "start", "end"]);
+    assert.equal(readFileSync(join(root, "uv.lock"), "utf8"), "PRISTINE\n");
+    assert.ok(!existsSync(join(root, "uv.lock.stack-backup")), "the backup was left behind");
+    assert.ok(!existsSync(join(root, "uv.lock.stack-lock")), "the mutex was left behind");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("the .mjs twin syncs against the root lock under the same mutex", () => {
   const source = readFileSync(join(repo, "scripts/start-stack.mjs"), "utf8");
   assert.match(source, /const lockfile = join\(repositoryRoot, "uv\.lock"\);/);
@@ -486,4 +535,5 @@ test("the .mjs twin syncs against the root lock under the same mutex", () => {
   // Same directory name and pid file as the bash launcher, or they would not exclude each other.
   assert.match(readFileSync(join(repo, "scripts/start-stack.sh"), "utf8"), /uv\.lock\.stack-lock/);
   assert.match(source, /acquireLockfileMutex\(mutex\)/);
+  assert.match(source, /tryBreakStaleLockfileMutex\(dir\)/);
 });

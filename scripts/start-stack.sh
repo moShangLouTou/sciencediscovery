@@ -324,15 +324,42 @@ stack_lockfile_mutex=""
 # dirtied. A mkdir lock is portable (macOS has no flock) and its pid file lets a
 # waiter break the lock of a process that was killed outright. The .mjs twin
 # uses the same directory and pid file, so the two launchers exclude each other.
+stack_lockfile_mutex_is_stale() { # <mutex-dir>
+  local dir="$1" owner
+  owner="$(cat "$dir/pid" 2>/dev/null || true)"
+  if [[ -n "$owner" ]]; then
+    # Treat EPERM (another user's live process) as alive via ps -p.
+    ! kill -0 "$owner" 2>/dev/null && ! ps -p "$owner" >/dev/null 2>&1
+    return $?
+  fi
+  # No pid file and older than a minute: its creator died between mkdir and write.
+  [[ -d "$dir" && -z "$(find "$dir" -maxdepth 0 -mmin -1 2>/dev/null)" ]]
+}
+
+try_break_stale_stack_lockfile_mutex() { # <mutex-dir>
+  local dir="$1" reclaim="${1}.reclaim"
+  if ! mkdir "$reclaim" 2>/dev/null; then
+    if [[ -d "$reclaim" && -z "$(find "$reclaim" -maxdepth 0 -mmin -1 2>/dev/null)" ]]; then
+      rm -rf "$reclaim"
+    fi
+    return 1
+  fi
+  # Re-check inside .reclaim so a waiter that raced past the outer check
+  # cannot delete a fresh lock just created by the winner.
+  if stack_lockfile_mutex_is_stale "$dir"; then
+    rm -rf "$dir"
+    rm -rf "$reclaim"
+    return 0
+  fi
+  rm -rf "$reclaim"
+  return 1
+}
+
 acquire_stack_lockfile_mutex() { # <mutex-dir>
-  local dir="$1" waited=0 limit="${SCIENCE_STACK_LOCK_TIMEOUT_SECONDS:-900}" owner
+  local dir="$1" waited=0 limit="${SCIENCE_STACK_LOCK_TIMEOUT_SECONDS:-900}"
   until mkdir "$dir" 2>/dev/null; do
-    owner="$(cat "$dir/pid" 2>/dev/null || true)"
-    if [[ -n "$owner" ]]; then
-      if ! kill -0 "$owner" 2>/dev/null; then rm -rf "$dir"; continue; fi
-    elif [[ -d "$dir" && -z "$(find "$dir" -maxdepth 0 -mmin -1 2>/dev/null)" ]]; then
-      # No pid file and older than a minute: its creator died between mkdir and write.
-      rm -rf "$dir"; continue
+    if stack_lockfile_mutex_is_stale "$dir" && try_break_stale_stack_lockfile_mutex "$dir"; then
+      continue
     fi
     if (( waited >= limit )); then
       echo "ERROR: timed out waiting for another stack to finish syncing against $dir" >&2

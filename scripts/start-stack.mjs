@@ -411,6 +411,30 @@ function lockfileMutexIsStale(dir) {
   }
 }
 
+function tryBreakStaleLockfileMutex(dir) {
+  const reclaim = `${dir}.reclaim`;
+  try {
+    mkdirSync(reclaim);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    try {
+      if (Date.now() - statSync(reclaim).mtimeMs > 10_000) rmSync(reclaim, { recursive: true, force: true });
+    } catch {
+      // Already gone.
+    }
+    return false;
+  }
+  try {
+    // Re-check inside .reclaim so a waiter that raced past the outer check
+    // cannot delete a fresh lock just created by the winner.
+    if (!lockfileMutexIsStale(dir)) return false;
+    rmSync(dir, { recursive: true, force: true });
+    return true;
+  } finally {
+    rmSync(reclaim, { recursive: true, force: true });
+  }
+}
+
 async function acquireLockfileMutex(dir) {
   const deadline = Date.now() + LOCKFILE_MUTEX_TIMEOUT_MS;
   for (;;) {
@@ -421,8 +445,7 @@ async function acquireLockfileMutex(dir) {
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
     }
-    if (lockfileMutexIsStale(dir)) {
-      rmSync(dir, { recursive: true, force: true });
+    if (lockfileMutexIsStale(dir) && tryBreakStaleLockfileMutex(dir)) {
       continue;
     }
     if (Date.now() > deadline) fail(`timed out waiting for another stack to finish syncing against ${dir}`);
