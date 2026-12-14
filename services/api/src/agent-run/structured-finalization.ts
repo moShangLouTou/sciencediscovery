@@ -4,6 +4,7 @@
 import type { AgentHistoryMessage } from "@sciencediscovery/orchestration";
 import type { SubagentInput } from "@sciencediscovery/schema";
 import { parseFinalJsonObject, validateSubagentStructuredResult } from "../subagents/index.js";
+import { checkManifest } from "./analysis-delivery.js";
 import { MAX_GROUPING_PLAN_BYTES } from "./analysis-preflight.js";
 
 type HistoryResult = { finalMessages: AgentHistoryMessage[]; suspended?: boolean };
@@ -22,8 +23,15 @@ function failedValidation(input: SubagentInput, output: string, error: string): 
   } };
 }
 
-function validate(input: SubagentInput, output: string) {
+function validate(input: SubagentInput, output: string, files?: ReadonlySet<string>) {
   const validation = validateSubagentStructuredResult(input.brief, output);
+  if (files && input.analysisPhase === "implement" && validation.resultValidation?.status === "passed") {
+    try {
+      return validateSubagentStructuredResult(input.brief, JSON.stringify(checkManifest(validation.structuredResult, files)));
+    } catch (error) {
+      return failedValidation(input, output, error instanceof Error ? error.message : "Invalid analysis manifest");
+    }
+  }
   if (input.analysisPhase === "plan" && validation.resultValidation?.status === "passed"
     && Buffer.byteLength(JSON.stringify(validation.structuredResult)) > MAX_GROUPING_PLAN_BYTES) {
     return failedValidation(input, output, `Grouping plan JSON must be at most ${MAX_GROUPING_PLAN_BYTES} bytes; compact the existing proposal without changing its scientific design`);
@@ -55,6 +63,7 @@ function changesReviewDecision(input: SubagentInput, original: string, repaired:
 /** Reuses canonical history within the original task budget; never restarts evidence work. */
 export async function finalizeStructuredResult<Result extends HistoryResult>(options: {
   input: SubagentInput;
+  implementationFiles?: ReadonlySet<string>;
   result: Result;
   output: string;
   signal: AbortSignal;
@@ -64,7 +73,7 @@ export async function finalizeStructuredResult<Result extends HistoryResult>(opt
   onRepairFailure(message: string): void;
 }) {
   let { result, output } = options;
-  let validation = validate(options.input, output);
+  let validation = validate(options.input, output, options.implementationFiles);
   const original = output;
   for (let attempt = 1; options.enabled && !result.suspended && validation.resultValidation?.status === "failed" && attempt <= 2; attempt++) {
     options.signal.throwIfAborted();
@@ -85,7 +94,7 @@ export async function finalizeStructuredResult<Result extends HistoryResult>(opt
     result = repaired.result;
     if (result.suspended || !repaired.output?.trim()) break;
     output = repaired.output;
-    validation = validate(options.input, output);
+    validation = validate(options.input, output, options.implementationFiles);
     if (changesReviewDecision(options.input, original, output)) {
       const error = "Format repair changed scientific review decisions or introduced approval; obtain a new independent review";
       validation = failedValidation(options.input, output, error);

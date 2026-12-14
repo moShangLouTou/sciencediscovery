@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Huawei Technologies Co., Ltd
 // SPDX-License-Identifier: Apache-2.0
 
+import { committedWorkspaceSnapshot, workspaceSnapshotFiles, type VersionStore } from "@sciencediscovery/cas";
 import type { JsonSchema, Subagent, SubagentInput, SubagentStep } from "@sciencediscovery/schema";
 import type { SessionStore } from "../store.js";
 import { createSubagentFilesTool } from "../subagents/index.js";
@@ -9,9 +10,20 @@ import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 
 const roles = ["code", "data", "results", "summary"];
 const manifest: JsonSchema = { type: "object", additionalProperties: false, required: roles,
-  properties: Object.fromEntries([...roles, "supporting"].map(key => [key, {
-    type: "array", minItems: 1, maxItems: 49, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 2000 },
-  }])) };
+  properties: {
+    ...Object.fromEntries([...roles, "supporting"].map(key => [key, {
+      type: "array", description: `Existing relative file paths ONLY for ${key}. Put text, counts, hashes and artifact IDs in notes.`,
+      minItems: 1, maxItems: 49, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 2000 },
+    }])),
+    notes: { type: "array", maxItems: 64, items: { type: "string", maxLength: 2000 } },
+  } };
+
+export async function implementationFiles(versions: VersionStore, root: string) {
+  const files = await workspaceSnapshotFiles(versions, await committedWorkspaceSnapshot(versions, root));
+  return new Set(files.map(file => file.path).filter(path => path !== "handoff.json"
+    && !path.startsWith("subagents/") && !path.startsWith("tracks/")));
+}
+
 const evaluation: JsonSchema = { type: "object", additionalProperties: false, required: ["disposition", "findings"],
   properties: { disposition: { type: "string", enum: ["ACCEPT", "REPAIR", "REPLAN", "BLOCKED"] },
     findings: { type: "string", minLength: 1, maxLength: 6000 } } };
@@ -27,8 +39,26 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Persist an immutable package before reporting implementation success. */
-export async function sealAnalysisBundle(store: SessionStore, task: Subagent, result: unknown) {
+/** Keep the exact file names. A mixed summary may also carry coordinator-requested narrative. */
+export function checkManifest(result: unknown, files: ReadonlySet<string>) {
+  if (!record(result) || !Array.isArray(result.summary)) throw new Error("Missing analysis summary file list");
+  const notes = Array.isArray(result.notes) ? [...result.notes] : [];
+  const summary = result.summary.filter(item => {
+    if (typeof item !== "string" || files.has(item) || item.trim().split(/\s+/).length < 4
+      || /\.\w+$/.test(item) || item.startsWith("/") || item.includes("../")) return true;
+    notes.push(item);
+    return false;
+  });
+  const normalized = { ...result, summary, ...(notes.length ? { notes } : {}) };
+  const inventory = JSON.stringify([...files].filter(path => !path.startsWith("inputs/")).slice(0, 80)).slice(0, 4000);
+  const hint = `Return existing paths only, including an actual summary file. Put narrative and IDs in notes. Available files: ${inventory}`;
+  if (!summary.length || notes.length > 64) throw new Error(hint);
+  const paths = manifestPaths(normalized);
+  if (paths.some(path => !files.has(path))) throw new Error(`Manifest includes unavailable files. ${hint}`);
+  return normalized;
+}
+
+function manifestPaths(result: unknown) {
   if (!record(result)) throw new Error("Expected an analysis file manifest");
   const files = new Set(["grouping_plan.json"]);
   for (const role of [...roles, "supporting"]) {
@@ -41,7 +71,13 @@ export async function sealAnalysisBundle(store: SessionStore, task: Subagent, re
       files.add(path);
     }
   }
-  const paths = [...files];
+  if (files.size > 50) throw new Error("Select at most 50 distinct files including grouping_plan.json");
+  return [...files];
+}
+
+/** Persist an immutable package before reporting implementation success. */
+export async function sealAnalysisBundle(store: SessionStore, task: Subagent, result: unknown) {
+  const paths = manifestPaths(result);
   const { details } = await createSubagentFilesTool(store, task.sessionId, task.id).execute("seal", { operation: "checkpoint", paths });
   if (!record(details) || typeof details.checkpoint_id !== "string" || typeof details.snapshot_id !== "string") {
     throw new Error("Missing analysis checkpoint receipt");
@@ -90,6 +126,21 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
           || explicit.snapshotFromTaskId && explicit.snapshotFromTaskId !== decision?.id) throw new Error("Repair references a different analysis version");
         sources = sources.filter(s => s !== explicit);
       }
+      if (explicit && !bundle) {
+        // The approval already provides these exact inputs. A retry checkpoint
+        // can contain only the generated outputs and must never widen evidence.
+        const pinned = new Set([...(input.inputPaths ?? []), ...sources.filter(source =>
+          source !== explicit && source.snapshotFromTaskId === input.planReviewTaskId).flatMap(source => source.paths)]);
+        const paths = explicit.paths.filter(path => !pinned.has(path));
+        if (!paths.includes("grouping_plan.json") && !explicit.checkpointId && !explicit.snapshotFromTaskId) {
+          const { details } = await createSubagentFilesTool(store, sessionId).execute("recover-plan", { operation: "inspect", subagent_id: prior.id });
+          if (record(details) && Array.isArray(details.files) && details.files.some(file => record(file) && file.path === "grouping_plan.json")) {
+            paths.push("grouping_plan.json");
+          }
+        }
+        sources = sources.filter(source => source !== explicit);
+        if (paths.length) sources.push({ ...explicit, paths });
+      }
       const excluded = new Set([...(input.inputPaths ?? []), ...sources.flatMap(s => s.paths)]);
       const recovery = bundle ? { subagentId: prior.id, paths: bundle.paths.filter(p => !excluded.has(p)), checkpointId: bundle.checkpointId }
         : explicit ? undefined : await retained(store, prior, excluded);
@@ -97,13 +148,14 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
     }
     return structured({ ...input, inputSources: normalizeSubagentInputSources(sources) }, manifest,
       (prior ? "Resume retained work. Inspect existing code, logs and results first. Repair only failed checks, verify and publish. " : "")
-      + "Checkpoint successful files before edits. Regenerate the summary from the final results. Return workspace-relative file lists for code, data, results, summary and optional supporting files (logs/config). Include runnable inputs. The host adds grouping_plan.json.");
+      + "Checkpoint successful files before edits. Regenerate the summary from the final results. Publish requested artifacts before finalizing. Return ONLY existing relative paths in code, data, results, summary and supporting. Example summary: [\"analysis_summary.md\"]. Include runnable inputs and grouping_plan.json. Put requested findings, artifact IDs or gaps only in notes.");
   }
   if (input.analysisPhase) return input;
   const writing = role === "builtin-report-writer";
   if (!writing && role !== config.reviewerId) return input;
   const latest = implementations.filter(t => t.status === "completed" && t.turnCount > 0).at(-1);
-  const bundle = latest && get(latest.id)?.handoff?.analysisBundle;
+  const handoff = latest && get(latest.id)?.handoff;
+  const bundle = handoff?.analysisBundle;
   if (!latest || !bundle) return input;
   const sources = input.inputSources ?? [];
   const selected = sources.find(s => s.subagentId === latest.id);
@@ -125,8 +177,30 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
       throw new Error(`This snapshot already has evaluation ${decision.id} (${decision.delivery.disposition}). Follow that disposition before evaluating a new version.`);
     }
     if (selected?.snapshotFromTaskId || input.planReviewTaskId !== latest.input.planReviewTaskId) throw new Error("Select the current implementation checkpoint");
-    return structured({ ...input, inputSources: [{ ...source, checkpointId: bundle.checkpointId }, ...extra] }, evaluation,
-      "Check code, comparability, statistical results, summary counts, denominators, units, ratio direction and reproducibility. ACCEPT only consistent outputs. REPAIR local defects. REPLAN only for evidence or grouping changes. BLOCKED for unresolved prerequisites. Give concrete findings.");
+    // The manifest can list derived tables while the entrypoint reads the original evidence.
+    // Reuse only approved deliveries, never the mutable evidence workspace.
+    const covered = new Set(bundle.paths);
+    const inputs: NonNullable<SubagentInput["inputSources"]> = [{ ...source, checkpointId: bundle.checkpointId }, ...structuredClone(extra)];
+    for (const receipt of handoff.sourceSnapshots ?? []) {
+      if (receipt.snapshotFromTaskId !== latest.input.planReviewTaskId) continue;
+      const paths = receipt.paths.filter(path => !covered.has(path));
+      if (!paths.length) continue;
+      const existing = inputs.find(item => item.subagentId === receipt.subagentId);
+      if (existing) {
+        if (existing.checkpointId || existing.snapshotFromTaskId && existing.snapshotFromTaskId !== receipt.snapshotFromTaskId
+          || existing.paths.some(path => !paths.includes(path))) throw new Error("Evaluation evidence conflicts with the approved snapshot");
+        existing.paths = paths;
+        existing.snapshotFromTaskId = receipt.snapshotFromTaskId;
+      } else inputs.push({ subagentId: receipt.subagentId, paths, snapshotFromTaskId: receipt.snapshotFromTaskId });
+    }
+    const parent = handoff.parentSnapshot;
+    const parentPaths = parent?.paths.filter(path => !covered.has(path)) ?? [];
+    if (parentPaths.length && input.inputPaths?.some(path => !parentPaths.includes(path))) {
+      throw new Error("Keep extra parent files separate from the approved evaluation evidence");
+    }
+    return structured({ ...input, inputSources: normalizeSubagentInputSources(inputs),
+      ...(parentPaths.length ? { inputPaths: parentPaths, inputSnapshotFromTaskId: latest.id } : {}) }, evaluation,
+      "Publish any requested full evaluation artifact with the original verdict, limitations and revision guidance before returning the host disposition. Check code, comparability, statistical results, summary counts, denominators, units, ratio direction and reproducibility. ACCEPT only consistent outputs. REPAIR local defects. REPLAN only for evidence or grouping changes. BLOCKED for unresolved prerequisites. Give concrete findings.");
   }
   if (!decision || decision.delivery?.disposition !== "ACCEPT" || selected?.snapshotFromTaskId && selected.snapshotFromTaskId !== decision.id) {
     throw new Error("Report writing requires the latest accepted evaluation snapshot");

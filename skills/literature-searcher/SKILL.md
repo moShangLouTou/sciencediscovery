@@ -70,8 +70,8 @@ Minimum input is `Research Topic`. Other fields are optional.
 ### Source Type
 [academic_paper, preprint, report, clinical_study, etc.]
 
-### Minimum Sources
-[number, default 5]
+### Minimum Sources (only if the user specified one)
+[Otherwise stop after sufficient coverage or documented evidence gaps.]
 
 ### Scope Constraints
 [additional inclusion/exclusion criteria]

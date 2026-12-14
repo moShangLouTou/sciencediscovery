@@ -114,8 +114,8 @@ Run knowledge discovery and evidence extraction, then integrate findings into a 
    ### Source Type  *(optional)*
    [academic_paper, preprint, report, clinical_study, etc.]
 
-   ### Minimum Sources  *(optional)*
-   [number, default 5; keep focused on evidence coverage rather than inflating to large fixed quotas per branch]
+   ### Minimum Sources  *(omit unless explicitly requested by the user)*
+   [user-specified number only. Otherwise define coverage cells and stop once each is supported or documented as a gap.]
 
    ### Scope Constraints  *(optional)*
    [additional inclusion/exclusion criteria]
@@ -231,7 +231,7 @@ Run computational analysis through an evaluate-and-revise loop, then finalize th
    [Revision Guidance from result-evaluator]
    ```
 
-2. Receive code-engineer's output directly from the task result
+2. Receive code-engineer's output directly from the task result. For a host-managed implementation, delegate all required publication names including the analysis summary. Ask for path arrays only in the final manifest. Leave findings, numeric tables and execution logs in the files. Do not ask for a second narrative response or artifact IDs inside path lists.
 3. Validate the output:
    - **Code executed** — actual executed code is present, not a bare "code ran" claim
    - **Artifacts produced** — concrete outputs (numbers, plots, tables, files) are saved, not abstract descriptions

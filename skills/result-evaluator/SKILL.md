@@ -7,7 +7,7 @@ description: Audit supplied analysis results, source reliability and statistical
 
 ## Overview
 
-For a host-assigned full evaluation with a `disposition` schema, apply the scientific checks below and return only the host schema. Record concrete evidence, limitations and required corrections in `findings`. Choose ACCEPT only for a verified package, REPAIR for local defects, REPLAN for changes to grouping or evidence, and BLOCKED for missing prerequisites. Do not silently promote a conditional verdict to approval.
+For a host-assigned full evaluation with a `disposition` schema, apply the scientific checks below. If a full evaluation artifact is requested, publish it with the original verdict and revision guidance before returning only the host schema in chat. Record concrete evidence, limitations and required corrections in `findings`. Choose ACCEPT only for a verified package, REPAIR for local defects, REPLAN for changes to grouping or evidence, and BLOCKED for missing prerequisites. Do not silently promote a conditional verdict to approval.
 
 For a host-assigned read-only grouping-plan review, inspect the proposed field derivations and representative source rows before code exists. Check exposure, horizon, population, metric/units, dependence and whether keys over-split the evidence into singletons. Return the host's JSON checks and ACCEPT/REVISE decision; uncertainty requires revision or an explicit evidence-gap strategy. Do not request full implementation artifacts or perform the later reproducibility audit during this phase. A separate full result evaluation still follows implementation.
 

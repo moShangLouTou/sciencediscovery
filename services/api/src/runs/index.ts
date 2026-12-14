@@ -221,7 +221,7 @@ import { hyperbotConfigFromEnv, hyperbotWebSearchAvailable } from "../agent-run/
 import { resolveHyperbotConnection } from "../agent-run/hyperbot-connection.js";
 import { createConfigurationAgentTools } from "../configuration/agent-tools.js";
 import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestrators.js";
-import { assertDeliveryCheck, prepareAnalysisDelivery, researchRoleContext, sealAnalysisBundle } from "../agent-run/analysis-delivery.js";
+import { assertDeliveryCheck, implementationFiles, prepareAnalysisDelivery, researchRoleContext, sealAnalysisBundle } from "../agent-run/analysis-delivery.js";
 import { createAnalysisDispatcher, createDispatchFailureGuard } from "../agent-run/analysis-dispatch.js";
 import { selectedWorkflowContract, workflowCompletionFeedback, workflowRunIds } from "../agent-run/workflow-contract.js";
 import { finalizeStructuredResult } from "../agent-run/structured-finalization.js";
@@ -2777,7 +2777,10 @@ async function executeAgentRun(
         }
         childSignal.throwIfAborted();
         assistantOutput = subagentFinalText({ steps }) ?? "";
+        const verifyManifest = workflowContract?.analysisPreflight && subagent.input.analysisPhase === "implement"
+          && (!continuation || continuation.handoff?.analysisBundle);
         const finalized = await finalizeStructuredResult({
+          implementationFiles: verifyManifest && !result.suspended ? await implementationFiles(versions, subagentWorkspaceRoot) : undefined,
           input: subagent.input, result, output: assistantOutput, signal: childSignal,
           enabled: !effectiveCodexRuntime,
           remaining: () => ({
@@ -2835,8 +2838,7 @@ async function executeAgentRun(
         assertDeliveryCheck(specialist?.id, specialist?.allowedTools, workflowContract, steps);
         if (validation.resultValidation?.status !== "failed") await assertImplementedPlan(subagent.input, subagentWorkspaceRoot,
           workflowContract, id => store.getSubagent(sessionId, id), workflowScope);
-        if (workflowContract?.analysisPreflight && subagent.input.analysisPhase === "implement"
-          && validation.resultValidation?.status !== "failed" && (!continuation || continuation.handoff?.analysisBundle)) {
+        if (verifyManifest && validation.resultValidation?.status !== "failed") {
           if (!subagent.handoff || validation.resultValidation?.status !== "passed") throw new Error("Missing implementation manifest or handoff");
           const analysisBundle = await sealAnalysisBundle(store, subagent, validation.structuredResult);
           subagent = { ...subagent, handoff: { ...subagent.handoff, analysisBundle } };

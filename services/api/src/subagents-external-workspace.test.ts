@@ -26,7 +26,9 @@ import { createSubagentFilesTool, prepareSubagentHandoff, validateSubagentStruct
 import { normalizePersistedSubagent, normalizeSubagentInputSources } from "./store/subagents.js";
 import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, prepareAnalysisPreflight } from "./agent-run/analysis-preflight.js";
 import { createAnalysisDispatcher } from "./agent-run/analysis-dispatch.js";
-import { prepareAnalysisDelivery, sealAnalysisBundle } from "./agent-run/analysis-delivery.js";
+import { VersionStore } from "@sciencediscovery/cas";
+import { finalizeStructuredResult } from "./agent-run/structured-finalization.js";
+import { implementationFiles, prepareAnalysisDelivery, sealAnalysisBundle } from "./agent-run/analysis-delivery.js";
 import { workflowCompletionFeedback, type WorkflowContract } from "./agent-run/workflow-contract.js";
 import type { SubagentInput } from "@sciencediscovery/schema";
 import { prepareHyperbotTools } from "./agent-run/hyperbot-tools.js";
@@ -559,13 +561,14 @@ test("mixed parent and task evidence remains pinned through planning, review and
   assert.equal(implementation.input.inputSnapshotFromTaskId, review.id);
   await writeFile(join(root, "grouping_plan.json"), JSON.stringify(proposal));
   await assertImplementedPlan(implementation.input, root, contract, get, scope);
-  const manifest = { code: ["analysis.py"], data: ["parent.csv", "data.csv"], results: ["results.csv"], summary: ["summary.md"] };
+  const manifest = { code: ["analysis.py"], data: ["derived.csv"], results: ["results.csv"], summary: ["summary.md"] };
   const engineer = { description: "Repair", prompt: "Repair the summary", specialistId: "builtin-code-engineer" };
   const evaluator = { description: "Evaluate", prompt: "Inspect implementation", specialistId: "builtin-result-evaluator" };
   const writer = { description: "Write", prompt: "Use the accepted results", specialistId: "builtin-report-writer" };
   const states = () => store.listSubagentStates(session.id, scope);
   const feedback = () => workflowCompletionFeedback(contract, states(), scope);
   await writeFile(join(root, "analysis.py"), "print(44)");
+  await writeFile(join(root, "derived.csv"), "value\n44");
   await writeFile(join(root, "results.csv"), "count\n44");
   await writeFile(join(root, "summary.md"), "45 columns");
   await assert.rejects(sealAnalysisBundle(store, implementation, { ...manifest, summary: ["absent.md"] }), /absent/);
@@ -579,10 +582,30 @@ test("mixed parent and task evidence remains pinned through planning, review and
     assert.deepEqual(normalizePersistedSubagent(JSON.parse(JSON.stringify(saved)))?.handoff?.analysisBundle, analysisBundle);
     return analysisBundle;
   }
+  const inventory = await implementationFiles(new VersionStore(store.dataDir), root);
+  const finalize = (summary: string[], repair: (prompt: string) => string) => finalizeStructuredResult({
+    input: implementation.input, implementationFiles: inventory, result: { finalMessages: [] },
+    output: JSON.stringify({ ...manifest, summary }), enabled: true, signal: new AbortController().signal,
+    remaining: () => ({ turns: 1, ms: 5000 }), onRepairFailure: message => assert.fail(message),
+    repair: async ({ prompt }) => ({ result: { finalMessages: [] }, output: repair(prompt) }),
+  });
+  const note = "Group 1 n=2 validation passed";
+  const mixed = await finalize(["summary.md", note], () => assert.fail("valid paths need no model retry"));
+  assert.deepEqual(mixed.validation.structuredResult, { ...manifest, notes: [note] });
+  for (const bad of [[note], ["summary.md", "missing file with spaces.md"]]) {
+    const corrected = await finalize(bad, prompt => {
+      assert.match(prompt, /Available files.*summary.md/);
+      return JSON.stringify(manifest);
+    });
+    assert.deepEqual(corrected.validation.structuredResult, manifest);
+  }
   const first = await complete(implementation);
   await writeFile(join(root, "results.csv"), "corrupted");
   const evaluation = await dispatch(evaluator);
   assert.equal(evaluation.input.planReviewTaskId, review.id);
+  const evaluationRoot = store.agentWorkspacePath(session.id, evaluation.id);
+  assert.equal(await readFile(join(evaluationRoot, "data.csv"), "utf8"), "value\n44\n");
+  assert.equal(await readFile(join(evaluationRoot, "parent.csv"), "utf8"), "value\n10\n");
   assert.equal(evaluation.handoff?.sourceSnapshots?.[0]?.snapshot.digest, first.digest);
   assert.equal(await readFile(join(store.agentWorkspacePath(session.id, evaluation.id), "results.csv"), "utf8"), "count\n44");
   const decide = async (task: typeof evaluation, disposition: string) => store.updateSubagent({
@@ -596,10 +619,19 @@ test("mixed parent and task evidence remains pinned through planning, review and
   const interruptedRoot = store.agentWorkspacePath(session.id, interrupted.id);
   assert.equal(await readFile(join(interruptedRoot, "results.csv"), "utf8"), "count\n44");
   await writeFile(join(interruptedRoot, "summary.md"), "44 columns");
-  await createSubagentFilesTool(store, session.id, interrupted.id).execute("save", { operation: "checkpoint", paths: first.paths });
+  const saved = await createSubagentFilesTool(store, session.id, interrupted.id).execute("save", {
+    operation: "checkpoint", paths: first.paths,
+  });
   await writeFile(join(interruptedRoot, "summary.md"), "broken after checkpoint");
   await store.updateSubagent({ ...interrupted, status: "timed_out", turnCount: 1 });
-  const repaired = await dispatch(engineer);
+  const live = await prepareAnalysisDelivery(store, session.id, { ...implementation.input, inputSources: [
+    ...implementation.input.inputSources ?? [], { subagentId: interrupted.id, paths: ["analysis.py", "data.csv", "summary.md"] },
+  ] }, engineer.specialistId, contract, states());
+  assert.deepEqual(live.inputSources?.at(-1)?.paths, ["analysis.py", "summary.md", "grouping_plan.json"]);
+  const automatic = await prepareAnalysisDelivery(store, session.id, implementation.input, engineer.specialistId, contract, states());
+  assert.equal(automatic.inputSources?.at(-1)?.checkpointId, toolJson(saved).checkpoint_id);
+  const repaired = await dispatch({ ...engineer, inputSources: [{ subagentId: interrupted.id,
+    checkpointId: toolJson(saved).checkpoint_id, paths: [...first.paths, "parent.csv", "data.csv"] }] });
   const repairedRoot = store.agentWorkspacePath(session.id, repaired.id);
   assert.equal(await readFile(join(repairedRoot, "summary.md"), "utf8"), "44 columns");
   const second = await complete(repaired);

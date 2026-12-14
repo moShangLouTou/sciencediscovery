@@ -2752,8 +2752,12 @@ function analysisTaskHandoff(task: Subagent) {
   const evaluation = task.structuredResult;
   const disposition = !phase && task.resultValidation?.status === "passed" && evaluation && typeof evaluation === "object"
     && "disposition" in evaluation ? evaluation.disposition : undefined;
+  const receipts = task.handoff?.sourceSnapshots;
+  // The sealed implementation is delivered first. Additional evidence receipts
+  // belong to the approved plan and must not be reintroduced as repair inputs.
+  const implementation = disposition && receipts?.[0]?.checkpointId ? receipts.slice(0, 1) : receipts;
   if (!phase) return { ...base, ...(disposition ? { disposition } : {}),
-    implementation_sources: task.handoff?.sourceSnapshots?.map(source => ({ subagentId: source.subagentId, paths: source.paths,
+    implementation_sources: implementation?.map(source => ({ subagentId: source.subagentId, paths: source.paths,
       snapshotFromTaskId: task.id })) ?? [],
     next_step: disposition === "ACCEPT" ? "Pass the accepted evaluation snapshot to the writer. Omit duplicate analysis sources."
       : disposition === "REPLAN" ? "Revise the scientific plan and obtain a new independent review."

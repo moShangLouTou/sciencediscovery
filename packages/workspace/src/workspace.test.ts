@@ -3473,10 +3473,16 @@ test("analysis handoffs provide exact implementation arguments and keep full eva
         snapshot: { pool: "agent-state", digest: `sha256:${"a".repeat(64)}`, size: 1, mediaType: "application/json" } }] } };
   const full = await handoff();
   assert.equal(full.phase, "evaluate");
+  const receipts = current.handoff?.sourceSnapshots;
+  const source = receipts?.[0];
+  assert.ok(receipts && source);
+  source.checkpointId = "sealed";
+  receipts.push({ ...source, subagentId: "extract", checkpointId: undefined, paths: ["evidence.json"] });
   for (const [disposition, hint] of Object.entries({ ACCEPT: /writer/, REPAIR: /repair only/, REPLAN: /scientific plan/, BLOCKED: /missing prerequisite/ })) {
     current = { ...current, structuredResult: { disposition } };
     const routing = await handoff();
     assert.equal(routing.disposition, disposition);
+    assert.deepEqual(routing.implementation_sources, full.implementation_sources);
     assert.match(routing.next_step, hint);
   }
   assert.match(full.next_step, /repair the existing implementation package/);
