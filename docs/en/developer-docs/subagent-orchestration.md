@@ -183,3 +183,26 @@ The lead declares the requested stages in its first task dispatch, for example `
 Catalog availability and Session whitelists do not activate any stage. A profile workflow attached through `/` or imported from a Skill Library for this request requires a stage declaration before dispatch. The lead can also declare a workflow directly when following the user's request. The host validates Specialist availability and persists `SessionRun.workflowSelection` before accepting it. Identical declarations are idempotent; stages cannot be removed or replaced within the request. Host continuation lineages inherit the stages and package hash; a new user request starts a new selection. Dedicated extensions may add static contracts such as post-report delivery signoff without duplicating the scientific workflow.
 
 For malformed structured output, native subagents may reuse their existing task history for at most two format-only repairs. Each disables tools, allows one model turn and at most 60 seconds, and stays within the original remaining task budget. Repairs neither reread evidence nor extend the task deadline. A failed repair invocation preserves the original validation failure rather than misclassifying the entire task as one-turn budget exhaustion. Preflight review repairs cannot change existing verdicts/checks or introduce ACCEPT without clear original approval bound to the same plan. Changed scientific conclusions require a new independent review. External Specialist runtimes do not enter this automatic repair.
+
+## 14. Host-run workflow stages
+
+The host derives the workflow position from task records alone (`workflow-state.ts`): the current stage, the finished contributions, the tasks that are running, the steps still allowed and the reasons none can proceed. Nothing is stored; the position is recomputed from the same records that every dispatch guard reads.
+
+Execution and delivery are separate facts. When a task ends, the host assesses what it delivered and stores the assessment on the task record (`Subagent.delivery`):
+
+| Role in the active contract | Assessment | Ready when |
+| --- | --- | --- |
+| `builtin-literature-searcher`, `builtin-evidence-extractor` | Host-owned delivery result: coverage, delivered files and missing outputs | Every declared file exists in the workspace snapshot; or the role reports INSUFFICIENT |
+| `builtin-code-engineer`, implementation with `analysis_preflight` | Sealed package | The manifest was sealed |
+| `builtin-code-engineer`, `builtin-report-writer` (other workflows) | Structure | An Artifact or an output file was delivered |
+| Custom roles | None | The task ended normally |
+
+A finished task counts as a contribution only when its delivery is ready. Records written before delivery contracts existed still count.
+
+Stages that need no decision are run by the host (`workflow-controller.ts`) instead of being requested from the lead again: the independent plan review, a revised plan while the review asks for one, the full evaluation of a sealed implementation and the repair an evaluation requires. A chain stops at eight steps, three repair rounds or the existing three-proposal ceiling, and a host-run stage that failed twice is reported instead of attempted again. Nothing runs while another workflow task is running.
+
+The lead still writes the objective of the first grouping plan, the first implementation and the report, and dispatches every custom role. For those calls the host owns the stage inputs: evidence, plan, review and package references are supplied by the host, so the lead passes `description`, `prompt` and `brief` but no `inputSources` and no task IDs. A call for a stage the host runs itself is carried out as that stage.
+
+Every task result of an active workflow carries a `workflow` object: the stage, the stages the host ran, the next allowed step with one instruction, and any blocker. The completion check runs due stages itself before it returns feedback to the lead.
+
+An incomplete delivery is resumed once: the host continues the same task on its saved context for up to 20 model turns and asks only for the missing files. A second incomplete delivery is reported as a blocker instead of being resumed again.

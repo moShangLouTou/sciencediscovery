@@ -30,11 +30,11 @@ Pass exact filters, methods, expected outputs and any Knowledge Summary. Keep de
 
 ### Comparative analysis
 
-When the host advertises `analysis_preflight`, follow these phases. Use exact task references from `analysis_handoff` when ambiguous.
+When the host advertises `analysis_preflight`, follow `workflow.next` in each task result.
 
-1. Dispatch the engineer with `analysisPhase: "plan"` and evidence files. Obtain a read-only proposal with field derivations and representative rows.
-2. Dispatch the evaluator with `analysisPhase: "review-plan"` and `planTaskId`. Require ACCEPT and every check PASS. Revise only failed checks. Never resubmit an unchanged rejected plan.
-3. Dispatch the engineer with `analysisPhase: "implement"` and `planReviewTaskId`. Use the pinned evidence and save the approved object as `grouping_plan.json`. The host digest covers scope, plan and evidence. Preserve it unchanged.
+1. Dispatch the engineer with `analysisPhase: "plan"`, a description and a prompt stating the analysis objective. The host delivers the evidence unless you name other input files. Obtain a read-only proposal with field derivations and representative rows.
+2. The host runs the independent review and, while it asks for one, the revised plan. Do not dispatch reviews yourself. It stops after three reviewed proposals and reports the unresolved problem.
+3. Dispatch the engineer with `analysisPhase: "implement"`, a description and a prompt stating what the implementation must produce. The host binds the accepted review and its pinned evidence; pass no task IDs. The engineer saves the approved object as `grouping_plan.json`. The host digest covers scope, plan and evidence.
 
 Before full analysis of grouped estimates, require the engineer to validate every grouping family on normalized rows with `check_groups.py --require-dimensions`. Check metric, exposure or contrast, population, time horizon and units, justifying inapplicable dimensions. Keep unknown or incomparable observations separate. Revisit the approved plan only for changed grouping or evidence.
 
@@ -42,14 +42,16 @@ Before full analysis of grouped estimates, require the engineer to validate ever
 
 Require executed code and verified outputs from the engineer. Publish the first validated package promptly. In a host manifest, use file path arrays for `code`, `data`, `results`, `summary` and optional `supporting`. Keep prose in notes and files. After changes regenerate dependent outputs and the summary together.
 
-Always dispatch a separate full result evaluation after implementation. Limit engineer/evaluator rounds to `max_engineer_evaluator_iterations` (default 3). Never interpret the cap as approval.
+Once the implementation is sealed, the host runs the separate full result evaluation and every repair it requires, then reports the outcome under `workflow` in the task result. Never publish, transfer or verify a sealed package on the engineer's behalf, and never dispatch the evaluation or a repair yourself. Never interpret a stopped repair loop as approval.
 
-- With `analysis_handoff.snapshot_id`, let the host supply the sealed package without duplicate inputs or a parent-written summary. Follow the evaluator's `disposition` and `findings`. Only ACCEPT allows reporting. For REPAIR pass findings verbatim to the engineer with the existing approval and evaluate the repaired package. For REPLAN repeat planning and independent review. For BLOCKED or exhausted rounds disclose the blocker.
-- Without a sealed package, give the evaluator the original structured results, code, inputs, methods, logs and summary. Read `verdict` or legacy `decision`. For REVISE_AND_RETRY relay `revision_guidance` verbatim and reevaluate. Mark unaccepted results DATA INCOMPLETE. For ACCEPT_AND_PROCEED or CONDITIONAL (retain all limitations) pass the evaluated version unchanged to the writer via `inputSources` with `snapshotFromTaskId` referencing the evaluator receipt.
+- Follow the evaluator's `disposition` and `findings`. Only ACCEPT allows reporting. For REPAIR and REPLAN the host repeats the repair, the revised plan and the evaluation; it stops after three repair rounds or three reviewed proposals. For BLOCKED or an exhausted loop, disclose the blocker.
+- Without a sealed package (a `data` workflow without preflight), give the evaluator the original structured results, code, inputs, methods, logs and summary. Read `verdict` or legacy `decision`. For REVISE_AND_RETRY relay `revision_guidance` verbatim and reevaluate. Mark unaccepted results DATA INCOMPLETE. For ACCEPT_AND_PROCEED or CONDITIONAL (retain all limitations) pass the evaluated version unchanged to the writer via `inputSources` with `snapshotFromTaskId` referencing the evaluator receipt.
+
+A stage that needs a decision is yours: the objective of the first plan and the first implementation, the report requirements, and every custom role. For those calls pass the description, prompt and brief; the host supplies the stage inputs. If a task reports an incomplete delivery, the host resumes that task once before the result reaches you.
 
 ## Report (if active)
 
-Give the writer the active domain summaries, evaluated originals and exact output contract. Verify the declared path and format. Request at most one re-emission for malformed output.
+Give the writer the active domain summaries and the exact output contract, naming the report file in `brief.outputRequirements`. After an ACCEPT evaluation the host supplies the accepted package; pass no analysis files or task IDs. Verify the declared path and format. Request at most one re-emission for malformed output.
 
 After author self-checks, obtain one independent consistency check against the same inputs. Check key numbers, denominators, statistic labels, ratio direction, citations and unsupported claims. Request precise discrepancies with report locations and source paths. Recheck changed claims and dependent passages after correction. Reopen scientific evaluation only if data, code or methods change.
 
