@@ -174,8 +174,6 @@ jobs:
         with:
           node-version: ${{ inputs.backend == 'hyperbot' && '24.22.3' || '22.19.0' }}
           cache: ${{ env.CI_SELF_HOSTED != 'true' && 'pnpm' || '' }}
-      - name: Select PyPI package index
-        run: bash .ci/select-pypi-index.sh
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: ${{ env.CI_SELF_HOSTED != 'true' }}
@@ -271,8 +269,6 @@ jobs:
         with:
           node-version: ${{ inputs.backend == 'hyperbot' && '24.22.3' || '22.19.0' }}
           cache: ${{ env.CI_SELF_HOSTED != 'true' && 'pnpm' || '' }}
-      - name: Select PyPI package index
-        run: bash .ci/select-pypi-index.sh
       - run: pnpm install --frozen-lockfile
       - run: node test/sync-e2e.mjs --write
       - run: npm ci --prefix .e2e
