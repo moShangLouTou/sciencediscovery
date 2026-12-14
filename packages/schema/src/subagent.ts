@@ -38,6 +38,31 @@ export interface UpdateSubagentBriefRequest {
   brief: SubagentBrief;
 }
 
+/**
+ * Host assessment of what a task actually delivered, written when the task
+ * ends. It is independent of the execution status: a task can end normally and
+ * still have delivered nothing.
+ */
+export interface SubagentDelivery {
+  /**
+   * `ready` meets the role's delivery contract. `partial` delivered some of the
+   * requested outputs. `missing` delivered nothing usable and reported no
+   * explicit no-evidence conclusion.
+   */
+  status: "ready" | "partial" | "missing";
+  /** Delivered package files as workspace-relative paths, verified to exist when the task ended. */
+  files: string[];
+  /** Artifacts the task declared. */
+  artifacts: Array<{ artifactId: string; version: string }>;
+  /** Requested outputs that were not delivered. */
+  missing: string[];
+  /** Coverage the role reported for its package, when the role reports one. */
+  coverage?: "SUFFICIENT" | "PARTIAL" | "INSUFFICIENT";
+  assessedAt: string;
+  /** Why the host reached this status. */
+  note?: string;
+}
+
 export interface SubagentInput {
   /** Select declared workflow stages with the first dispatch; immutable for this request. */
   workflow?: { skillId: string; profiles: string[] };
@@ -160,6 +185,10 @@ export interface Subagent {
   parentTurnId: string;
   resultValidation?: SubagentResultValidation;
   rawStructuredResult?: string;
+  /** Automatic in-run delivery resumes already spent on this task. */
+  redeliveries?: number;
+  /** Host delivery assessment. Absent on records written before delivery contracts existed. */
+  delivery?: SubagentDelivery;
   structuredResult?: unknown;
   sessionId: string;
   /** Exact executable Specialist configuration used for this task. */

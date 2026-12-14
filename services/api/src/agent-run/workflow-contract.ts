@@ -88,18 +88,61 @@ export function workflowRunIds(runs: readonly Pick<SessionRun, "id" | "automatic
   return scope;
 }
 
+export interface WorkflowDelivery {
+  /** Delivery assessment. Absent on records written before delivery contracts existed; those count as ready. */
+  status?: "ready" | "partial" | "missing";
+  files?: string[];
+  /** Requested outputs the task did not deliver. */
+  missing?: string[];
+  coverage?: "SUFFICIENT" | "PARTIAL" | "INSUFFICIENT";
+  /** Analysis version binding derived from sealed bundles and delivery receipts. */
+  digest?: string;
+  /** Files in the sealed bundle, when the task carries one. */
+  fileCount?: number;
+  implementationId?: string;
+  disposition?: string;
+  evaluationId?: string;
+}
+
 export type WorkflowTask = Pick<Subagent, "id" | "specialistId" | "status" | "turnCount" | "parentTurnId"> & {
+  /** Bounded failure reason. */
+  error?: string;
   input: Pick<Subagent["input"], "specialistId" | "analysisPhase" | "planReviewTaskId" | "planTaskId">;
-  delivery?: { digest?: string; implementationId?: string; disposition?: string; evaluationId?: string };
+  delivery?: WorkflowDelivery;
+  /** Scientific decision of a validated plan review or full evaluation. */
+  decision?: { verdict?: string; checks?: Record<string, string>; reasons?: string[]; findings?: string };
+  redeliveries?: number;
   resultValidation?: Pick<NonNullable<Subagent["resultValidation"]>, "status">;
 };
 
-function completed(tasks: readonly WorkflowTask[], scope: ReadonlySet<string>) {
-  return tasks.filter(task => scope.has(task.parentTurnId) && task.status === "completed" && task.turnCount > 0
-    && task.resultValidation?.status !== "failed");
+export function workflowRole(task: WorkflowTask): string {
+  return task.specialistId ?? task.input.specialistId ?? "";
 }
 
-function contributions(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope: ReadonlySet<string>) {
+/** A task is a finished contribution only when it ended normally and met its delivery contract. */
+export function delivered(task: WorkflowTask): boolean {
+  return task.status === "completed" && task.turnCount > 0 && task.resultValidation?.status !== "failed"
+    && task.delivery?.status !== "partial" && task.delivery?.status !== "missing";
+}
+
+const REVIEW_CHECKS = ["measure", "exposure", "population", "time_horizon", "units", "useful_statistics", "independence"];
+
+/** ACCEPT alone is not approval: every independent scientific check must PASS. */
+export function workflowPlanAccepted(review: WorkflowTask): boolean {
+  const checks = review.decision?.checks;
+  return review.decision?.verdict === "ACCEPT" && !!checks && REVIEW_CHECKS.every(check => checks[check] === "PASS");
+}
+
+function inScope(task: WorkflowTask, scope: ReadonlySet<string> | undefined): boolean {
+  return !scope || scope.has(task.parentTurnId);
+}
+
+function completed(tasks: readonly WorkflowTask[], scope?: ReadonlySet<string>) {
+  return tasks.filter(task => inScope(task, scope) && delivered(task));
+}
+
+/** Finished contributions per role. Preflight planning and review never stand in for an implementation or evaluation. */
+export function contributions(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope?: ReadonlySet<string>) {
   const finished = completed(tasks, scope);
   const config = contract.analysisPreflight;
   const implementation = finished.filter(task => (task.specialistId ?? task.input.specialistId) === config?.engineerId
@@ -123,8 +166,8 @@ function contributions(contract: WorkflowContract, tasks: readonly WorkflowTask[
 }
 
 /** Formatting/execution failures cannot consume scientific revision slots or retry indefinitely. */
-export function analysisPlanAttempts(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope: ReadonlySet<string>, excludeId?: string) {
-  const plans = tasks.filter(task => task.id !== excludeId && scope.has(task.parentTurnId) && task.turnCount > 0
+export function analysisPlanAttempts(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope?: ReadonlySet<string>, excludeId?: string) {
+  const plans = tasks.filter(task => task.id !== excludeId && inScope(task, scope) && task.turnCount > 0
     && task.status !== "running" && task.input.analysisPhase === "plan"
     && (task.specialistId ?? task.input.specialistId) === contract.analysisPreflight?.engineerId);
   const validated = plans.filter(task => task.status === "completed" && task.resultValidation?.status === "passed").length;
@@ -147,16 +190,4 @@ export function assertWorkflowDispatch(contract: WorkflowContract | undefined, r
   const roles = new Set(finished.map(task => task.specialistId ?? task.input.specialistId));
   const missing = (contract.after.get(role) ?? []).filter(id => !roles.has(id));
   if (missing.length) throw new Error(`Workflow stage ${role} requires completed experts: ${missing.join(", ")}. Complete the prerequisites first and reuse their outputs.`);
-}
-
-export function workflowCompletionFeedback(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope: ReadonlySet<string>): string | undefined {
-  const finished = contributions(contract, tasks, scope);
-  const missing = contract.required.filter(id => !finished.some(task => (task.specialistId ?? task.input.specialistId) === id));
-  if (!missing.length) return undefined;
-  const existing = tasks.filter(task => scope.has(task.parentTurnId) && contract.required.includes(task.specialistId ?? task.input.specialistId ?? "")).slice(-32).map(task => ({
-    task_id: task.id, specialist_id: task.specialistId ?? task.input.specialistId, status: task.status, analysis_phase: task.input.analysisPhase, disposition: task.delivery?.disposition,
-  }));
-  return `Workflow completion is not accepted. Required experts have not completed: ${missing.join(", ")}.\n`
-    + `Recent workflow tasks (at most 32): ${JSON.stringify(existing)}\n`
-    + "Complete only the missing contributions in prerequisite order. Reuse existing artifacts and retained task files; inspect subagent_files for interrupted work. Do not repeat completed research or rebuild working code. Wait for any existing running task instead of creating a duplicate. Delegate to the actual Specialist IDs; doing their work yourself does not satisfy the contract. If a prerequisite cannot be completed, report the blocker honestly instead of claiming success.";
 }

@@ -15,7 +15,8 @@ import { assertDeliveryCheck, researchRoleContext } from "./analysis-delivery.js
 import { createAnalysisDispatcher, WorkflowDispatchBlocked } from "./analysis-dispatch.js";
 import { prepareHyperbotTools } from "./hyperbot-tools.js";
 import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, prepareAnalysisPreflight } from "./analysis-preflight.js";
-import { assertWorkflowDispatch, selectedWorkflowContract, workflowCompletionFeedback } from "./workflow-contract.js";
+import { assertWorkflowDispatch, selectedWorkflowContract } from "./workflow-contract.js";
+import { workflowCompletionFeedback } from "./workflow-state.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 const SCOPE = new Set(["request"]);

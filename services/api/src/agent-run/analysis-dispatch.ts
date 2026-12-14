@@ -4,7 +4,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
 import { prepareAnalysisPreflight } from "./analysis-preflight.js";
-import { analysisPlanAttempts, assertWorkflowDispatch, type WorkflowContract, type WorkflowTask } from "./workflow-contract.js";
+import { analysisPlanAttempts, assertWorkflowDispatch, delivered, type WorkflowContract, type WorkflowTask } from "./workflow-contract.js";
 
 interface Dispatch {
   input: SubagentInput;
@@ -40,8 +40,7 @@ function route(dispatch: Dispatch, contract: WorkflowContract, tasks: readonly W
   if (role === "builtin-literature-searcher" && contract.required.includes(role)
     && !input.inputPaths?.length && !input.inputSources?.length) {
     for (const task of tasks) {
-      if ((task.specialistId ?? task.input.specialistId) !== role || (task.status !== "running"
-        && (task.status !== "completed" || !task.turnCount || task.resultValidation?.status === "failed"))) continue;
+      if ((task.specialistId ?? task.input.specialistId) !== role || (task.status !== "running" && !delivered(task))) continue;
       const previous = getTask(task.id)?.input;
       if (!previous || previous.inputPaths?.length || previous.inputSources?.length) continue;
       if (previous.prompt.trim() === input.prompt.trim() && isDeepStrictEqual(previous.brief, input.brief
@@ -51,7 +50,7 @@ function route(dispatch: Dispatch, contract: WorkflowContract, tasks: readonly W
     }
   }
   if (!config || (role !== config.engineerId && role !== config.reviewerId)) return input;
-  const completed = tasks.filter(t => t.status === "completed" && t.turnCount > 0 && t.resultValidation?.status !== "failed");
+  const completed = tasks.filter(delivered);
   const forRole = (t: WorkflowTask) => t.specialistId ?? t.input.specialistId;
   const plans = completed.filter(t => forRole(t) === config.engineerId && t.input.analysisPhase === "plan" && t.resultValidation?.status === "passed");
   const implementations = completed.filter(t => forRole(t) === config.engineerId && t.input.analysisPhase === "implement");

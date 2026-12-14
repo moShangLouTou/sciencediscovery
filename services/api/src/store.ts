@@ -232,6 +232,7 @@ import { normalizeEnvironmentSourceSettings } from "./environment-sources.js";
 import { BUNDLED_SKILL_IDS } from "@sciencediscovery/specialist";
 import { BUILTIN_SPECIALISTS } from "@sciencediscovery/specialist";
 import { normalizeSubagentBrief } from "./subagent-brief.js";
+import type { WorkflowDelivery, WorkflowTask } from "./agent-run/workflow-contract.js";
 import {
   emptyCatalog,
   ENVIRONMENT_PROXY_SERVER_ID,
@@ -5592,23 +5593,52 @@ export class SessionStore {
     const tasks = this.catalog.subagents.filter(task => task.sessionId === sessionId && parentTurnIds.has(task.parentTurnId));
     const bundles = new Map(tasks.flatMap(task => task.handoff?.analysisBundle
       ? [[task.id, task.handoff.analysisBundle] as const] : []));
-    const delivery = (task: Subagent) => {
-      if (task.handoff?.analysisBundle) return { digest: task.handoff.analysisBundle.digest };
-      for (const receipt of task.handoff?.sourceSnapshots ?? []) {
+    const validated = (task: Subagent): Record<string, unknown> | undefined => task.resultValidation?.status === "passed"
+      && !!task.structuredResult && typeof task.structuredResult === "object" ? task.structuredResult as Record<string, unknown> : undefined;
+    /** The host assessment says what a task delivered; the binding says which analysis version it concerns. */
+    const delivery = (task: Subagent): WorkflowDelivery | undefined => {
+      const assessed = task.delivery;
+      let binding: WorkflowDelivery | undefined;
+      if (task.handoff?.analysisBundle) binding = { digest: task.handoff.analysisBundle.digest, fileCount: task.handoff.analysisBundle.paths.length };
+      else for (const receipt of task.handoff?.sourceSnapshots ?? []) {
         const bundle = bundles.get(receipt.subagentId);
         if (!bundle || receipt.snapshot.digest !== bundle.digest || !bundle.paths.every(path => receipt.paths.includes(path))) continue;
-        const result = task.structuredResult;
-        const disposition = task.resultValidation?.status === "passed" && result && typeof result === "object"
-          && "disposition" in result && typeof result.disposition === "string" ? result.disposition : undefined;
-        return { implementationId: receipt.subagentId, digest: bundle.digest, evaluationId: receipt.snapshotFromTaskId, disposition };
+        const result = validated(task);
+        const disposition = result && typeof result.disposition === "string" ? result.disposition : undefined;
+        binding = { implementationId: receipt.subagentId, digest: bundle.digest,
+          ...(receipt.snapshotFromTaskId !== undefined ? { evaluationId: receipt.snapshotFromTaskId } : {}),
+          ...(disposition !== undefined ? { disposition } : {}) };
+        break;
       }
-      return undefined;
+      if (!assessed && !binding) return undefined;
+      return {
+        ...(assessed ? { status: assessed.status, files: assessed.files, missing: assessed.missing,
+          ...(assessed.coverage ? { coverage: assessed.coverage } : {}) } : {}),
+        ...binding,
+      };
+    };
+    /** A review verdict or evaluation finding is a decision downstream stages act on; it is not a trajectory. */
+    const decision = (task: Subagent): WorkflowTask["decision"] => {
+      const result = validated(task);
+      if (!result) return undefined;
+      if (task.input.analysisPhase === "review-plan") {
+        const checks = result.checks;
+        return {
+          ...(typeof result.verdict === "string" ? { verdict: result.verdict } : {}),
+          ...(checks && typeof checks === "object" ? { checks: Object.fromEntries(Object.entries(checks).filter(([, value]) => typeof value === "string")) } : {}),
+          ...(Array.isArray(result.reasons) ? { reasons: result.reasons.filter((reason): reason is string => typeof reason === "string").map(reason => reason.slice(0, 1500)).slice(0, 12) } : {}),
+        };
+      }
+      return !task.input.analysisPhase && typeof result.findings === "string" ? { findings: result.findings.slice(0, 6000) } : undefined;
     };
     return tasks
       .map(task => ({ id: task.id, delivery: delivery(task), createdAt: task.createdAt, parentTurnId: task.parentTurnId,
         specialistId: task.specialistId, input: { specialistId: task.input.specialistId, analysisPhase: task.input.analysisPhase, planTaskId: task.input.planTaskId, planReviewTaskId: task.input.planReviewTaskId },
         status: task.status, turnCount: task.turnCount,
+        ...(task.error ? { error: task.error.slice(0, 300) } : {}),
         ...(task.resultValidation ? { resultValidation: { status: task.resultValidation.status } } : {}),
+        ...(task.redeliveries !== undefined ? { redeliveries: task.redeliveries } : {}),
+        ...(decision(task) ? { decision: decision(task) } : {}),
       })).toSorted((left, right) => left.createdAt.localeCompare(right.createdAt));
   }
 

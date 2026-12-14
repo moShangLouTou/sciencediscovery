@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { parse } from "yaml";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
-import { selectedWorkflowContract, workflowCompletionFeedback } from "./workflow-contract.js";
+import { selectedWorkflowContract } from "./workflow-contract.js";
+import { workflowCompletionFeedback } from "./workflow-state.js";
 import { availableWorkflowProfiles, createWorkflowActivation, resolveWorkflowProfiles } from "./workflow-profiles.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });

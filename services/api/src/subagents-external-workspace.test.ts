@@ -29,7 +29,8 @@ import { createAnalysisDispatcher } from "./agent-run/analysis-dispatch.js";
 import { VersionStore } from "@sciencediscovery/cas";
 import { finalizeStructuredResult } from "./agent-run/structured-finalization.js";
 import { implementationFiles, prepareAnalysisDelivery, sealAnalysisBundle } from "./agent-run/analysis-delivery.js";
-import { workflowCompletionFeedback, type WorkflowContract } from "./agent-run/workflow-contract.js";
+import { type WorkflowContract } from "./agent-run/workflow-contract.js";
+import { workflowCompletionFeedback } from "./agent-run/workflow-state.js";
 import type { SubagentInput } from "@sciencediscovery/schema";
 import { prepareHyperbotTools } from "./agent-run/hyperbot-tools.js";
 

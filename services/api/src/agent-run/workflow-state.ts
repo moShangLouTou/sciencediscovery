@@ -1,0 +1,262 @@
+// Copyright (C) 2026 Huawei Technologies Co., Ltd
+// SPDX-License-Identifier: Apache-2.0
+
+import type { Subagent } from "@sciencediscovery/schema";
+import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
+import { analysisPlanAttempts, contributions, delivered, workflowPlanAccepted, workflowRole } from "./workflow-contract.js";
+
+/** One host-run chain stops here and reports its state, so a single task call stays bounded. */
+export const WORKFLOW_AUTO_STEP_LIMIT = 8;
+/** Engineer/evaluator rounds before an unaccepted analysis is handed back for a decision. */
+export const WORKFLOW_MAX_REPAIR_ROUNDS = 3;
+/** Two failed attempts at the same host-run stage mean a third identical attempt is not the answer. */
+const MAX_AUTOMATIC_FAILURES = 2;
+/** Automatic delivery resumes spent on one task before its owner decides. */
+export const WORKFLOW_MAX_REDELIVERIES = 1;
+
+export type WorkflowBlockerKind = "plan_attempts_exhausted" | "repair_rounds_exhausted" | "evaluation_blocked"
+  | "evidence_insufficient" | "delivery_incomplete" | "task_failed";
+
+export interface WorkflowBlocker {
+  kind: WorkflowBlockerKind;
+  detail: string;
+  role?: string;
+  taskId?: string;
+}
+
+/** `automatic` stages need no model-authored objective; the host can run them as soon as they are the next step. */
+export type WorkflowAction =
+  | { kind: "dispatch"; role: string }
+  | { kind: "plan" }
+  | { kind: "implement"; planTaskId: string; planReviewTaskId: string; automatic: boolean }
+  | { kind: "write_report"; role: string; implementationId: string; digest: string; evaluationId: string }
+  | { kind: "review_plan"; planTaskId: string }
+  | { kind: "revise_plan"; planTaskId: string; reasons: string[]; reviewTaskId?: string; evaluationId?: string }
+  | { kind: "evaluate_implementation"; implementationId: string; digest: string; files: number }
+  | { kind: "repair_implementation"; implementationId: string; evaluationId: string; planTaskId: string; planReviewTaskId: string; findings: string }
+  | { kind: "redeliver"; taskId: string; role: string; missing: string[] };
+
+export interface WorkflowState {
+  /** Compact label such as `implementation_sealed`, or `complete` once every required role has delivered. */
+  stage: string;
+  /** Roles that still owe a contribution, in contract order. */
+  pendingRoles: string[];
+  /** Finished contributions, one per role at most. */
+  completed: WorkflowTask[];
+  activeTasks: string[];
+  nextActions: WorkflowAction[];
+  /** Reasons no stage can proceed without a decision. They never authorize a retry of the same step. */
+  blockers: WorkflowBlocker[];
+}
+
+export function automaticAction(action: WorkflowAction): boolean {
+  switch (action.kind) {
+    case "review_plan":
+    case "revise_plan":
+    case "evaluate_implementation":
+    case "repair_implementation":
+    case "redeliver":
+      return true;
+    case "implement":
+      return action.automatic;
+    default:
+      return false;
+  }
+}
+
+type Phase = Subagent["input"]["analysisPhase"];
+interface StageResult { actions: WorkflowAction[]; blockers: WorkflowBlocker[] }
+
+function taskFailed(role: string, task: WorkflowTask, label: string): WorkflowBlocker {
+  return { kind: "task_failed", role, taskId: task.id,
+    detail: `${label} task ${task.id} ended as ${task.status}${task.error ? `: ${task.error.slice(0, 300)}` : "."} Inspect its retained files before trying again.` };
+}
+
+function exhaustedPlans(config: NonNullable<WorkflowContract["analysisPreflight"]>, reasons: string[]): WorkflowBlocker {
+  return { kind: "plan_attempts_exhausted", role: config.engineerId,
+    detail: `Three grouping plans were reviewed without approval. Report the unresolved grouping problem instead of planning again.${reasons.length ? ` Latest review reasons: ${reasons.join(" ").slice(0, 1500)}` : ""}` };
+}
+
+/** Grouping plan, independent review, implementation, full evaluation and its repair loop form one lineage. */
+function analysisStage(contract: WorkflowContract, tasks: readonly WorkflowTask[]): StageResult {
+  const config = contract.analysisPreflight!;
+  const of = (role: string, phase: Phase | undefined) => tasks.filter(task => workflowRole(task) === role && task.input.analysisPhase === phase);
+  const ended = (task: WorkflowTask) => task.status !== "running";
+  const validated = (task: WorkflowTask) => delivered(task) && task.resultValidation?.status === "passed";
+  const actions: WorkflowAction[] = [];
+  const blockers: WorkflowBlocker[] = [];
+  const attempts = analysisPlanAttempts(contract, tasks);
+  const plans = of(config.engineerId, "plan").filter(validated);
+  const plan = plans.at(-1);
+  if (!plan) {
+    if (attempts.failed >= 3) blockers.push(taskFailed(config.engineerId, of(config.engineerId, "plan").findLast(ended)!, "grouping plan"));
+    else actions.push({ kind: "plan" });
+    return { actions, blockers };
+  }
+  const planReviews = of(config.reviewerId, "review-plan").filter(task => ended(task) && task.input.planTaskId === plan.id);
+  const review = planReviews.filter(validated).at(-1);
+  if (!review) {
+    const failed = planReviews.filter(task => !validated(task));
+    if (failed.length >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.reviewerId, failed.at(-1)!, "plan review"));
+    else actions.push({ kind: "review_plan", planTaskId: plan.id });
+    return { actions, blockers };
+  }
+  if (!workflowPlanAccepted(review)) {
+    const reasons = review.decision?.reasons ?? [];
+    if (plans.length >= 3 || attempts.failed >= 3) blockers.push(exhaustedPlans(config, reasons));
+    else actions.push({ kind: "revise_plan", planTaskId: plan.id, reviewTaskId: review.id, reasons });
+    return { actions, blockers };
+  }
+  const lineage = of(config.engineerId, "implement").filter(task => ended(task) && task.input.planReviewTaskId === review.id);
+  const sealed = lineage.filter(task => delivered(task) && task.delivery?.digest).at(-1);
+  const digest = sealed?.delivery?.digest;
+  if (!sealed || !digest) {
+    // A first implementation gets its objective from the model. After REPLAN the earlier objective still applies.
+    const automatic = of(config.engineerId, "implement").some(delivered);
+    const failed = lineage.filter(task => !delivered(task)).length;
+    if (automatic && failed >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.engineerId, lineage.at(-1)!, "implementation"));
+    else actions.push({ kind: "implement", planTaskId: plan.id, planReviewTaskId: review.id, automatic });
+    return { actions, blockers };
+  }
+  const evaluations = of(config.reviewerId, undefined).filter(task => ended(task)
+    && task.delivery?.implementationId === sealed.id && task.delivery.digest === digest);
+  const decision = evaluations.filter(task => delivered(task) && task.delivery?.disposition).at(-1);
+  const disposition = decision?.delivery?.disposition;
+  if (!decision || !disposition) {
+    const failed = evaluations.filter(task => !delivered(task));
+    if (failed.length >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.reviewerId, failed.at(-1)!, "full result evaluation"));
+    else actions.push({ kind: "evaluate_implementation", implementationId: sealed.id, digest,
+      files: sealed.delivery?.fileCount ?? sealed.delivery?.files?.length ?? 0 });
+    return { actions, blockers };
+  }
+  const findings = decision.decision?.findings ?? "";
+  switch (disposition) {
+    case "REPAIR": {
+      const rounds = of(config.reviewerId, undefined).filter(task => delivered(task) && task.delivery?.disposition === "REPAIR").length;
+      const failedRepairs = lineage.filter(task => !delivered(task)).length;
+      if (rounds >= WORKFLOW_MAX_REPAIR_ROUNDS) {
+        blockers.push({ kind: "repair_rounds_exhausted", role: config.reviewerId, taskId: decision.id,
+          detail: `${rounds} repair rounds did not produce an accepted analysis. Latest findings: ${findings.slice(0, 1500)}` });
+      } else if (failedRepairs >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.engineerId, lineage.at(-1)!, "implementation repair"));
+      else actions.push({ kind: "repair_implementation", implementationId: sealed.id, evaluationId: decision.id,
+        planTaskId: plan.id, planReviewTaskId: review.id, findings });
+      return { actions, blockers };
+    }
+    case "REPLAN":
+      if (plans.length >= 3 || attempts.failed >= 3) blockers.push(exhaustedPlans(config, [findings]));
+      else actions.push({ kind: "revise_plan", planTaskId: plan.id, reviewTaskId: review.id, evaluationId: decision.id, reasons: [findings].filter(Boolean) });
+      return { actions, blockers };
+    case "ACCEPT":
+      // The accepted evaluation is itself the reviewer's contribution; later roles follow from it.
+      return { actions, blockers };
+    default:
+      blockers.push({ kind: "evaluation_blocked", role: config.reviewerId, taskId: decision.id,
+        detail: `Evaluation ${decision.id} is ${disposition}. Resolve its findings before another evaluation: ${findings.slice(0, 1500)}` });
+      return { actions, blockers };
+  }
+}
+
+function stageLabel(actions: readonly WorkflowAction[], pendingRoles: readonly string[]): string {
+  if (!pendingRoles.length) return "complete";
+  const first = actions[0];
+  if (!first) return "blocked";
+  switch (first.kind) {
+    case "plan": return "plan";
+    case "review_plan": return "review";
+    case "revise_plan": return "revise";
+    case "implement": return "implement";
+    case "evaluate_implementation": return "implementation_sealed";
+    case "repair_implementation": return "repair";
+    case "redeliver": return "delivery_incomplete";
+    case "write_report": return "report";
+    case "dispatch": return `role:${first.role}`;
+  }
+}
+
+/**
+ * Derives the workflow position from task records alone. Nothing here is stored: the stage is
+ * always recomputed from the same records every guard reads, so there is no second state to drift.
+ * Tasks arrive in creation order, already limited to the request's continuation lineage.
+ */
+export function deriveWorkflowState(contract: WorkflowContract | undefined, tasks: readonly WorkflowTask[]): WorkflowState | undefined {
+  if (!contract) return undefined;
+  const completed = contributions(contract, tasks);
+  const doneRoles = new Set(completed.map(workflowRole));
+  const pendingRoles = contract.required.filter(role => !doneRoles.has(role));
+  const ready = (role: string) => (contract.after.get(role) ?? []).every(dependency => doneRoles.has(dependency));
+  const actions: WorkflowAction[] = [];
+  const blockers: WorkflowBlocker[] = [];
+  const config = contract.analysisPreflight;
+  if (config && pendingRoles.some(role => role === config.engineerId || role === config.reviewerId) && ready(config.engineerId)) {
+    const analysis = analysisStage(contract, tasks);
+    actions.push(...analysis.actions);
+    blockers.push(...analysis.blockers);
+  }
+  const evaluation = config ? completed.find(task => workflowRole(task) === config.reviewerId) : undefined;
+  for (const role of pendingRoles.filter(ready)) {
+    // The analysis lineage above owns the engineer and evaluator roles.
+    if (config && (role === config.engineerId || role === config.reviewerId)) continue;
+    const undelivered = tasks.findLast(task => workflowRole(task) === role && task.status === "completed"
+      && (task.delivery?.status === "partial" || task.delivery?.status === "missing"));
+    if (undelivered) {
+      if ((undelivered.redeliveries ?? 0) < WORKFLOW_MAX_REDELIVERIES) {
+        actions.push({ kind: "redeliver", taskId: undelivered.id, role, missing: undelivered.delivery?.missing ?? [] });
+      } else {
+        blockers.push({ kind: "delivery_incomplete", role, taskId: undelivered.id,
+          detail: `Task ${undelivered.id} (${role}) ended without a complete delivery after an automatic resume. Missing: ${(undelivered.delivery?.missing ?? []).join(", ") || "no package file"}. Decide whether to narrow the request or report the gap.` });
+      }
+      continue;
+    }
+    const accepted = role === "builtin-report-writer" && evaluation?.delivery?.implementationId && evaluation.delivery.digest;
+    actions.push(accepted
+      ? { kind: "write_report", role, implementationId: evaluation.delivery!.implementationId!, digest: evaluation.delivery!.digest!, evaluationId: evaluation.id }
+      : { kind: "dispatch", role });
+  }
+  for (const task of completed) {
+    if (task.delivery?.coverage === "INSUFFICIENT" && !task.delivery.files?.length) {
+      blockers.push({ kind: "evidence_insufficient", role: workflowRole(task), taskId: task.id,
+        detail: `${workflowRole(task)} task ${task.id} concluded that no usable evidence is available. Narrow the question, supply other sources, or report the gap; do not repeat the same request.` });
+    }
+  }
+  // An explicit no-evidence conclusion is a decision point: nothing downstream may start on its own.
+  const decided = blockers.some(blocker => blocker.kind === "evidence_insufficient");
+  return {
+    stage: stageLabel(actions, pendingRoles),
+    pendingRoles,
+    completed,
+    activeTasks: tasks.filter(task => task.status === "running").map(task => task.id),
+    nextActions: decided ? actions.filter(action => !automaticAction(action)) : actions,
+    blockers,
+  };
+}
+
+function describeAction(action: WorkflowAction): string {
+  switch (action.kind) {
+    case "dispatch": return `dispatch ${action.role} with its objective`;
+    case "plan": return "dispatch the grouping plan (engineer, analysisPhase=plan) with the analysis objective";
+    case "implement": return `implement the accepted plan (engineer, analysisPhase=implement)${action.automatic ? "; the host runs it" : ""}`;
+    case "write_report": return `dispatch ${action.role} with the report requirements; the host binds the accepted package`;
+    case "review_plan": return `review grouping plan ${action.planTaskId} (host-run)`;
+    case "revise_plan": return `revise grouping plan ${action.planTaskId} (host-run)`;
+    case "evaluate_implementation": return `evaluate implementation ${action.implementationId} (host-run)`;
+    case "repair_implementation": return `repair implementation ${action.implementationId} per evaluation ${action.evaluationId} (host-run)`;
+    case "redeliver": return `complete the delivery of task ${action.taskId} (host-run)`;
+  }
+}
+
+/** Returned when the lead tries to finish while the contract is unmet. It names the exact steps still allowed. */
+export function workflowCompletionFeedback(contract: WorkflowContract | undefined, tasks: readonly WorkflowTask[], scope: ReadonlySet<string>): string | undefined {
+  const scoped = tasks.filter(task => scope.has(task.parentTurnId));
+  const state = deriveWorkflowState(contract, scoped);
+  if (!contract || !state || state.stage === "complete") return undefined;
+  const existing = scoped.filter(task => contract.required.includes(workflowRole(task))).slice(-32).map(task => ({
+    task_id: task.id, specialist_id: workflowRole(task), status: task.status, analysis_phase: task.input.analysisPhase,
+    disposition: task.delivery?.disposition, ...(task.delivery?.status ? { delivery: task.delivery.status } : {}),
+  }));
+  const next = state.nextActions.map(describeAction);
+  return `Workflow completion is not accepted. Required experts have not completed: ${state.pendingRoles.join(", ")}. Current stage: ${state.stage}.\n`
+    + (state.blockers.length ? `Blockers: ${JSON.stringify(state.blockers)}\n` : "")
+    + `Allowed next steps: ${next.length ? next.join("; ") : "none without resolving the blockers above"}\n`
+    + `Recent workflow tasks (at most 32): ${JSON.stringify(existing)}\n`
+    + "Complete only the missing contributions in prerequisite order. Reuse existing artifacts and retained task files; inspect subagent_files for interrupted work. Do not repeat completed research or rebuild working code. Wait for any existing running task instead of creating a duplicate. Delegate to the actual Specialist IDs; doing their work yourself does not satisfy the contract. If a prerequisite cannot be completed, report the blocker honestly instead of claiming success.";
+}

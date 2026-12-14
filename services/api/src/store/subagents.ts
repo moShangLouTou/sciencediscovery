@@ -30,6 +30,29 @@ import { normalizeSubagentBrief } from "../subagent-brief.js";
 import { INTERRUPTION_PLACEHOLDER_ERRORS, SUBAGENT_RESTART_LOAD_PLACEHOLDER_ERROR } from "../subagent-continuation.js";
 import { hasOwn, isRecord } from "./catalog.js";
 
+const DELIVERY_STATUSES = new Set(["ready", "partial", "missing"]);
+const DELIVERY_COVERAGE = new Set(["SUFFICIENT", "PARTIAL", "INSUFFICIENT"]);
+
+function deliveryPaths(value: unknown, limit: number, maxLength: number): string[] {
+  return (Array.isArray(value) ? value : []).filter((item): item is string => typeof item === "string" && item.length > 0 && item.length <= maxLength).slice(0, limit);
+}
+
+/** A delivery assessment is host metadata. A malformed one is dropped, never repaired into a passing status. */
+function normalizeDelivery(value: unknown): Subagent["delivery"] {
+  if (!isRecord(value) || !DELIVERY_STATUSES.has(String(value.status))) return undefined;
+  const artifacts = (Array.isArray(value.artifacts) ? value.artifacts : []).flatMap((item) =>
+    isRecord(item) && typeof item.artifactId === "string" && typeof item.version === "string" ? [{ artifactId: item.artifactId, version: item.version }] : []).slice(0, 100);
+  return {
+    status: value.status as NonNullable<Subagent["delivery"]>["status"],
+    files: deliveryPaths(value.files, 50, 2000),
+    artifacts,
+    missing: deliveryPaths(value.missing, 20, 500),
+    ...(DELIVERY_COVERAGE.has(String(value.coverage)) ? { coverage: value.coverage as NonNullable<Subagent["delivery"]>["coverage"] } : {}),
+    assessedAt: typeof value.assessedAt === "string" ? value.assessedAt : new Date().toISOString(),
+    ...(typeof value.note === "string" && value.note ? { note: value.note.slice(0, 1000) } : {}),
+  };
+}
+
 function persistedBriefVersion(value: unknown): number | undefined {
   if (!isRecord(value)) return undefined;
   const version = Number(value.version);
@@ -161,6 +184,7 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
         totalTokens: rawUsage.totalTokens,
       }
     : undefined;
+  const delivery = normalizeDelivery(value.delivery);
   return {
     createdAt: typeof value.createdAt === "string" ? value.createdAt : new Date().toISOString(),
     ...(isRecord(value.contextRef) && value.contextRef.pool === "agent-state"
@@ -181,7 +205,9 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
     maxTurns: typeof value.maxTurns === "number" && value.maxTurns > 0 ? value.maxTurns : DEFAULT_SUBAGENT_MAX_TURNS,
     ...(model ? { model } : {}),
     parentTurnId: typeof value.parentTurnId === "string" ? value.parentTurnId : "migrated",
+    ...(delivery ? { delivery } : {}),
     ...(typeof value.rawStructuredResult === "string" ? { rawStructuredResult: value.rawStructuredResult } : {}),
+    ...(Number.isInteger(value.redeliveries) && Number(value.redeliveries) >= 0 && Number(value.redeliveries) <= 10 ? { redeliveries: Number(value.redeliveries) } : {}),
     ...(resultValidation ? { resultValidation } : {}),
     ...(hasOwn(value, "structuredResult") ? { structuredResult: structuredClone(value.structuredResult) } : {}),
     sessionId: typeof value.sessionId === "string" ? value.sessionId : "",
