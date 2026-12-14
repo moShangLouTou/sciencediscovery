@@ -2047,14 +2047,11 @@ async function executeAgentRun(
       input = taskInput;
       // A lead call for the stage that is due keeps its objective and gets host-owned stage
       // inputs. A call for a stage the host runs itself becomes that stage.
-      const dispatch = context?.initiatedBy === "host" || continuation ? undefined : workflowController.normalize(input);
-      const hostStep = context?.initiatedBy === "host" || dispatch?.kind === "run" && dispatch.initiatedBy === "host";
-      if (dispatch?.kind === "run") input = dispatch.input;
-      // A delegation that adds a count of evidence the user never asked for is refused before any guard or record.
-      if (dispatch?.kind === "refuse") throw new Error(dispatch.reason);
+      const hostStep = context?.initiatedBy === "host";
+      if (!hostStep && !continuation) input = workflowController.admit(input);
       // A delivery resume continues a finished task on its saved context instead of starting a new one.
-      const resumeId = context?.resume?.taskId ?? (dispatch?.kind === "run" ? dispatch.resume?.taskId : undefined);
-      const resumeTurns = context?.resume?.maxTurns ?? (dispatch?.kind === "run" ? dispatch.resume?.maxTurns : undefined);
+      const resumeId = context?.resume?.taskId;
+      const resumeTurns = context?.resume?.maxTurns;
       const resume = resumeId ? store.getSubagent(sessionId, resumeId) : undefined;
       if (resumeId && (!resume || !resumeTurns)) throw new Error(`The task to resume (${resumeId}) is not available in this request`);
       const resumed = resume ?? continuation;

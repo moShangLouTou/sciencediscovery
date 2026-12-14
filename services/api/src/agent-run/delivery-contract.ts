@@ -90,7 +90,7 @@ export function deliveredManifest(task: Subagent, files: readonly string[]): Rec
   if (!record(result) || !Array.isArray(result.files) || !Array.isArray(result.missing)) return undefined;
   const declared = strings(result.files, 50, 2000);
   const absent = declared.filter(path => !files.includes(path));
-  if (!absent.length) return undefined;
+  if (!absent.length && files.length === declared.length && files.every((path, i) => path === declared[i])) return undefined;
   return { ...result, files: [...files], missing: [...new Set([...absent, ...strings(result.missing, 20, 500)])].slice(0, 20) };
 }
 
@@ -145,20 +145,23 @@ export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: W
     }
     const declared = strings(result.files, 50, 2000);
     // A path the manifest names but the workspace lacks is an undelivered file, not a delivered one.
-    const files = declared.filter(exists);
+    const files = [...new Set([...requested, ...declared].filter(exists))];
+    const absent = declared.filter(path => !exists(path));
     const reported = strings(result.missing, 20, 500);
     const undelivered = [...new Set([...requested.filter(path => !exists(path)), ...declared.filter(path => !exists(path)),
       ...reported.filter(filePath)])];
     const coverage = COVERAGE.has(String(result.status)) ? result.status as NonNullable<SubagentDelivery["coverage"]> : undefined;
     // INSUFFICIENT can stand for a package that was never needed. It never stands for a file that was asked
     // for: on 2026-12-14 a task reported INSUFFICIENT because it ran out of turns before writing its table.
+    if (files.length > 50) return { ...base, status: "partial", files: files.slice(0, 50),
+      missing: ["Consolidate the package into at most 50 files including required outputs."] };
     const complete = undelivered.length === 0;
     const delivered = complete && (files.length > 0 || coverage === "INSUFFICIENT");
     return { ...base, status: !delivered ? (files.length ? "partial" : "missing") : "ready", files,
       // Gaps the role reports in prose are kept for the reader; only absent files make a delivery incomplete.
       missing: [...new Set([...undelivered, ...reported])].slice(0, 20),
       ...(coverage ? { coverage } : {}),
-      ...(declared.length !== files.length ? { note: `${declared.length - files.length} declared file(s) do not exist in the workspace: ${declared.filter(path => !exists(path)).slice(0, 5).join(", ")}` } : {}),
+      ...(absent.length ? { note: `${absent.length} declared file(s) do not exist in the workspace: ${absent.slice(0, 5).join(", ")}` } : {}),
     };
   }
   if (!FILE_ROLES.has(role)) return undefined;

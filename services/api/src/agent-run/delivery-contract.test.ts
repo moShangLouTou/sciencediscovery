@@ -212,3 +212,12 @@ test("workspace output sizes exclude handoff bookkeeping", async context => {
   const files = await workspaceOutputFiles(new VersionStore(cas), root);
   assert.deepEqual(Object.fromEntries(files), { "sources.json": 2, "empty.csv": 0 });
 });
+
+test("a requested file omitted from the model manifest still reaches the next stage", () => {
+  const source = task(searcher, { brief: { goal: "Sources", constraints: [], collaborationRules: [], outputRequirements: ["evidence.json"] },
+    result: manifest("SUFFICIENT", ["fetch.py"]) });
+  const delivery = assessDelivery(source, facts(["fetch.py", "evidence.json"]), contract);
+  assert.equal(delivery?.status, "ready");
+  assert.deepEqual(delivery?.files, ["evidence.json", "fetch.py"]);
+  assert.deepEqual(deliveredManifest(source, delivery.files)?.files, delivery.files);
+});

@@ -139,6 +139,8 @@ test("a call for a stage that is not due is left to the guards, and the due host
   assert.deepEqual(h.controller.normalize({ specialistId: engineer, analysisPhase: "implement", description: "Publish implementation outputs",
     prompt: "Publish", planTaskId: "plan-1", planReviewTaskId: "review-1" }), { kind: "reject" });
   assert.deepEqual(h.controller.normalize({ specialistId: engineer, analysisPhase: "plan", description: "Replan", prompt: "Plan again" }), { kind: "reject" });
+  assert.throws(() => h.controller.admit({ specialistId: engineer, analysisPhase: "implement",
+    description: "Publish", prompt: "Repeat", planReviewTaskId: "review-1" }), /not due/);
   h.scripted.push(() => ({ structuredResult: { disposition: "ACCEPT", findings: "" } }));
   const advanced = await h.controller.tick();
   assert.ok(advanced);

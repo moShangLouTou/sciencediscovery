@@ -400,6 +400,9 @@ test("a dedicated section checker needs its own successful tool call and cannot 
   const role = "reviewer";
   const allowed = ["mcp__signoff__deliverable_check"];
   const contract = { required: [role], after: new Map([[role, ["builtin-report-writer"]]]) };
+  const registered = ["mcp__custom-0d12cf3f920d__deliverable_check_800f0806"];
+  assert.throws(() => assertDeliveryCheck(role, registered, contract, []), /did not complete/);
+  assert.match(researchRoleContext(role, registered, contract) ?? "", /limited to section/);
   assert.match(researchRoleContext(role, allowed, contract) ?? "", /limited to section/);
   assert.equal(researchRoleContext(role, [...allowed, "read_file"], contract), undefined);
   const step = { kind: "tool" as const, toolName: allowed[0], id: "call", status: "completed" as const,

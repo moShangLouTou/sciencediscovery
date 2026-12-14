@@ -272,6 +272,14 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
   let queue: Promise<unknown> = Promise.resolve();
   return {
     normalize,
+    /** Only admitted objectives enter the ordinary dispatcher. Host work always uses the serialized queue. */
+    admit(input: SubagentInput) {
+      const dispatch = normalize(input);
+      if (dispatch.kind === "refuse") throw new Error(dispatch.reason);
+      if (dispatch.kind === "reject") throw new Error("The requested role or phase is not due in this workflow.");
+      if (dispatch.initiatedBy === "host") throw new Error("The host owns this stage and will advance it automatically.");
+      return dispatch.input;
+    },
     state,
     /** Runs the due host stages one at a time. Parallel task calls share one queue, so a stage is never started twice. */
     tick(): Promise<WorkflowAdvance | undefined> {

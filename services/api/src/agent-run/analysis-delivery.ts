@@ -241,9 +241,9 @@ export function researchRoleContext(role: string | undefined, allowed: readonly 
   }
 }
 
-function sectionChecker(role: string | undefined, allowed: readonly string[] | undefined, contract?: WorkflowContract) {
+export function sectionChecker(role: string | undefined, allowed: readonly string[] | undefined, contract?: WorkflowContract) {
   const tool = allowed?.length === 1 ? allowed[0] : undefined;
-  return role && contract?.after.get(role)?.includes("builtin-report-writer") && tool && /(?:^|__)deliverable_check$/.test(tool)
+  return role && contract?.after.get(role)?.includes("builtin-report-writer") && tool && /(?:^|__)deliverable_check(?:_[a-f0-9]{8})?$/.test(tool)
     ? tool : undefined;
 }
 
