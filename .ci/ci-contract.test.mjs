@@ -306,7 +306,7 @@ test("CI workflows set official PyPI for fixed hosted jobs and run select-pypi-i
   }
   assert.match(extJobs["st-external"], /SCIENCE_AGENT_PYPI_INDEX:\s*https:\/\/pypi\.org\/simple/);
 
-  for (const name of ["ut", "st", "e2e"]) {
+  for (const name of ["ut", "st", "e2e", "desktop-mocked"]) {
     assert.match(ciJobs[name], /run:\s*bash \.ci\/select-pypi-index\.sh/, `ci.yml:${name}`);
   }
   for (const name of ["real-e2e", "desktop-real"]) {

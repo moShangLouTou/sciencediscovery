@@ -931,7 +931,6 @@ jobs:
     timeout-minutes: 60
     env:
       CI_RESULTS_DIR: ${{ github.workspace }}/.ci-results
-      SCIENCE_AGENT_PYPI_INDEX: https://pypi.org/simple
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -939,6 +938,12 @@ jobs:
         with:
           node-version: 22.19.0
           cache: ${{ needs.policy.outputs.self_hosted != 'true' && 'pnpm' || '' }}
+      # This job runs on the UT pool, which may be self-hosted: route the index
+      # by runner locality like ut/st/e2e instead of pinning the official one.
+      - name: Select PyPI package index
+        env:
+          CI_SELF_HOSTED: ${{ needs.policy.outputs.self_hosted }}
+        run: bash .ci/select-pypi-index.sh
       - run: pnpm install --frozen-lockfile
       - run: node test/sync-e2e.mjs --write
       - run: npm ci --prefix .e2e
