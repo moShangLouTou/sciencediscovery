@@ -13,6 +13,8 @@ export const WORKFLOW_MAX_REPAIR_ROUNDS = 3;
 const MAX_AUTOMATIC_FAILURES = 2;
 /** Automatic delivery resumes spent on one task before its owner decides. */
 export const WORKFLOW_MAX_REDELIVERIES = 1;
+/** Model turns in one delivery resume: enough to write and verify files from results already in context. */
+export const WORKFLOW_REDELIVERY_MAX_TURNS = 20;
 
 export type WorkflowBlockerKind = "plan_attempts_exhausted" | "repair_rounds_exhausted" | "evaluation_blocked"
   | "evidence_insufficient" | "delivery_incomplete" | "task_failed";

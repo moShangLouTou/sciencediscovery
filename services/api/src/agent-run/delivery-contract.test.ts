@@ -1,0 +1,139 @@
+// Copyright (C) 2026 Huawei Technologies Co., Ltd
+// SPDX-License-Identifier: Apache-2.0
+
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { VersionStore } from "@sciencediscovery/cas";
+import type { Subagent } from "@sciencediscovery/schema";
+import { createTest } from "../../../../test/support/tagged/compat.mjs";
+import { normalizeSubagentBrief } from "../subagent-brief.js";
+import { workspaceOutputFiles } from "./analysis-delivery.js";
+import { assessDelivery, deliveryManifestRole, redeliveryPrompt, withDeliveryManifest } from "./delivery-contract.js";
+import type { WorkflowContract } from "./workflow-contract.js";
+import { selectedWorkflowContract } from "./workflow-contract.js";
+
+const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
+
+const searcher = "builtin-literature-searcher";
+const extractor = "builtin-evidence-extractor";
+const engineer = "builtin-code-engineer";
+const evaluator = "builtin-result-evaluator";
+const writer = "builtin-report-writer";
+const selected = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: { version: 1,
+  required_specialist_ids: [searcher, extractor, engineer, evaluator, writer], after: { [engineer]: [extractor] },
+  analysis_preflight: { engineer_id: engineer, reviewer_id: evaluator } } } }]);
+assert.ok(selected);
+const contract: WorkflowContract = selected;
+
+type Extra = Partial<Pick<Subagent, "handoff" | "resultValidation" | "status">> & { brief?: Subagent["input"]["brief"]; result?: unknown };
+function task(role: string, extra: Extra = {}): Subagent {
+  const { brief, result, ...rest } = extra;
+  return { id: `task-${role}`, specialistId: role, sessionId: "session", parentTurnId: "run", createdAt: "2026-12-14T00:00:00.000Z",
+    input: { description: `${role} task`, prompt: "Do the work", specialistId: role, ...(brief ? { brief } : {}) },
+    status: "completed", turnCount: 5, maxTurns: 60, timeoutSeconds: 600, steps: [],
+    ...(result !== undefined ? { structuredResult: result, resultValidation: { status: "passed", errors: [], validatedAt: "2026-12-14T00:00:00.000Z" } } : {}),
+    ...rest };
+}
+const facts = (paths: string[], artifacts: Array<{ artifactId: string; version: number }> = []) =>
+  ({ files: new Map(paths.map(path => [path, 120])), artifacts });
+const manifest = (status: string, files: string[], missing: string[] = []) => ({ status, files, missing, summary: "Coverage notes" });
+
+test("a package-delivering role ends with the host delivery result and keeps its objective", () => {
+  assert.equal(deliveryManifestRole(searcher, contract), true);
+  assert.equal(deliveryManifestRole(engineer, contract), false);
+  assert.equal(deliveryManifestRole(searcher, undefined), false, "outside an active workflow the role keeps its own contract");
+  assert.equal(deliveryManifestRole("custom-role", contract), false);
+  const prepared = withDeliveryManifest({ description: "Retrieve BRCA1 evidence", prompt: "Find sources", specialistId: searcher,
+    brief: { goal: "Verified sources", constraints: ["2020-2025 only"], collaborationRules: ["Report gaps"], outputRequirements: ["literature_sources.json"] } });
+  assert.ok(prepared.brief);
+  assert.equal(prepared.brief.goal, "Verified sources");
+  assert.deepEqual(prepared.brief.constraints, ["2020-2025 only"]);
+  assert.deepEqual(prepared.brief.outputRequirements.map(item => item.slice(0, 40)), ["Write the complete package to the worksp", "Return only the host delivery result: ex"]);
+  assert.equal(prepared.prompt, "Find sources");
+  assert.deepEqual(Object.keys(prepared.brief.outputJsonSchema?.properties as object).sort(), ["files", "missing", "status", "summary"]);
+  assert.doesNotThrow(() => normalizeSubagentBrief(prepared.brief), "the host result stays within the public Brief limits");
+  const bare = withDeliveryManifest({ description: "Extract effect sizes", prompt: "Extract", specialistId: extractor });
+  assert.equal(bare.brief?.goal, "Extract effect sizes");
+});
+
+test("a delivery resume asks only for the missing files and restates the delivery result", () => {
+  const prompt = redeliveryPrompt(["literature_sources.json", "source_notes.md"]);
+  assert.match(prompt, /- literature_sources\.json\n- source_notes\.md/);
+  assert.match(prompt, /Do not repeat retrieval or extraction/);
+  assert.match(prompt, /status INSUFFICIENT/);
+  assert.match(prompt, /"required":\["status","files","summary"\]/);
+  assert.match(redeliveryPrompt([]), /No package file was written/);
+});
+
+test("a delivered package is ready; an absent requested output makes it partial; nothing delivered is missing", () => {
+  // Only a bare relative path is a deliverable identity; prose requirements are not (see declaredDeliverablePath).
+  const brief = { goal: "Sources", constraints: ["Verified only"], collaborationRules: ["Report gaps"], outputRequirements: ["literature_sources.json"] };
+  const ready = assessDelivery(task(searcher, { brief, result: manifest("SUFFICIENT", ["literature_sources.json"]) }), facts(["literature_sources.json", "build_package.py"]), contract);
+  assert.deepEqual(ready?.status, "ready");
+  assert.deepEqual(ready?.files, ["literature_sources.json"]);
+  assert.equal(ready?.coverage, "SUFFICIENT");
+  const partial = assessDelivery(task(searcher, { brief, result: manifest("SUFFICIENT", ["literature_candidates.jsonl"]) }),
+    facts(["literature_candidates.jsonl"]), contract);
+  assert.deepEqual(partial?.status, "partial");
+  assert.deepEqual(partial?.missing, ["literature_sources.json"]);
+  // The 2026-12-14 run: the search ended normally after 59 turns with no package file.
+  const nothing = assessDelivery(task(searcher, { brief, result: manifest("PARTIAL", []) }), facts(["build_package.py"]), contract);
+  assert.deepEqual(nothing?.status, "missing");
+  assert.deepEqual(nothing?.files, []);
+});
+
+test("an explicit no-evidence conclusion is delivered; a declared file that does not exist is not", () => {
+  const insufficient = assessDelivery(task(searcher, { result: manifest("INSUFFICIENT", []) }), facts([]), contract);
+  assert.equal(insufficient?.status, "ready");
+  assert.equal(insufficient?.coverage, "INSUFFICIENT");
+  const phantom = assessDelivery(task(extractor, { result: manifest("SUFFICIENT", ["data/evidence.json", "coverage.md"]) }), facts(["coverage.md"]), contract);
+  assert.equal(phantom?.status, "partial");
+  assert.deepEqual(phantom?.files, ["coverage.md"]);
+  assert.deepEqual(phantom?.missing, ["data/evidence.json"]);
+  assert.match(phantom?.note ?? "", /1 declared file\(s\) do not exist/);
+  // A gap the role reports in prose is information for the reader, not an undelivered file.
+  const gap = assessDelivery(task(extractor, { result: manifest("PARTIAL", ["data/evidence.json"], ["abstracts for two sources"]) }), facts(["data/evidence.json"]), contract);
+  assert.equal(gap?.status, "ready");
+  assert.deepEqual(gap?.missing, ["abstracts for two sources"]);
+  assert.equal(assessDelivery(task(extractor, { status: "failed", result: manifest("SUFFICIENT", []) }), facts([]), contract), undefined);
+});
+
+test("file-delivering roles are checked structurally and custom roles keep their own contract", () => {
+  const brief = { goal: "Brief", constraints: ["Cite sources"], collaborationRules: ["No new findings"], outputRequirements: ["evidence_brief.md"] };
+  assert.equal(assessDelivery(task(writer, { brief }), facts(["evidence_brief.md", "inputs/evidence.json"]), contract)?.status, "ready");
+  assert.deepEqual(assessDelivery(task(writer, { brief }), facts(["draft.md"], [{ artifactId: "a", version: 2 }]), contract)?.artifacts, [{ artifactId: "a", version: 2 }]);
+  const undelivered = assessDelivery(task(writer, { brief }), facts(["draft.md"]), contract);
+  assert.equal(undelivered?.status, "missing");
+  assert.deepEqual(undelivered?.missing, ["evidence_brief.md"]);
+  assert.deepEqual(assessDelivery(task(writer, { brief }), facts(["evidence_brief.md", "draft.md"]), contract)?.missing, []);
+  const plain = { ...contract, analysisPreflight: undefined };
+  assert.equal(assessDelivery(task(engineer), facts(["inputs/data.csv"]), plain)?.status, "missing", "delivered inputs are not outputs");
+  assert.equal(assessDelivery(task(engineer), facts(["inputs/data.csv", "analysis.py"]), plain)?.status, "ready");
+  assert.equal(assessDelivery(task("custom-checker"), facts([]), contract), undefined);
+  assert.equal(assessDelivery(task(searcher), facts([]), undefined), undefined);
+});
+
+test("a sealed implementation is ready with its package; one resumed from before sealing still counts", () => {
+  const bundle = { checkpointId: "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d", digest: `sha256:${"c".repeat(64)}`, paths: ["analysis/run.py", "results/summary.csv"] };
+  const sealed = task(engineer, { handoff: { workspaceId: "ws", inputPaths: [], manifestPath: "handoff.json", privateWorkspacePath: "subagents/x", analysisBundle: bundle },
+    result: { code: ["analysis/run.py"], data: ["data.csv"], results: ["results/summary.csv"], summary: ["README.md"] } });
+  sealed.input.analysisPhase = "implement";
+  const delivered = assessDelivery(sealed, facts([]), contract);
+  assert.equal(delivered?.status, "ready");
+  assert.deepEqual(delivered?.files, bundle.paths);
+});
+
+test("workspace output sizes exclude handoff bookkeeping", async context => {
+  const root = await mkdtemp(join(tmpdir(), "sd-delivery-files-"));
+  const cas = await mkdtemp(join(tmpdir(), "sd-delivery-cas-"));
+  context.after(() => Promise.all([rm(root, { recursive: true, force: true }), rm(cas, { recursive: true, force: true })]));
+  await mkdir(join(root, "subagents", "child"), { recursive: true });
+  await writeFile(join(root, "sources.json"), "{}");
+  await writeFile(join(root, "handoff.json"), "{}");
+  await writeFile(join(root, "subagents", "child", "notes.txt"), "x");
+  await writeFile(join(root, "empty.csv"), "");
+  const files = await workspaceOutputFiles(new VersionStore(cas), root);
+  assert.deepEqual(Object.fromEntries(files), { "sources.json": 2, "empty.csv": 0 });
+});

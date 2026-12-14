@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
+import { redeliveryPrompt } from "./delivery-contract.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 import { workflowRole } from "./workflow-contract.js";
 import {
   automaticAction,
   deriveWorkflowState,
   WORKFLOW_AUTO_STEP_LIMIT,
+  WORKFLOW_REDELIVERY_MAX_TURNS,
   type WorkflowAction,
   type WorkflowState,
 } from "./workflow-state.js";
@@ -18,13 +20,13 @@ export interface WorkflowControllerOptions {
   tasks(): WorkflowTask[];
   getTask(id: string): Subagent | undefined;
   /** Runs one child through the ordinary dispatch path with a host-authored objective and host-bound inputs. */
-  run(input: SubagentInput): Promise<Subagent>;
+  run(input: SubagentInput, resume?: { resumeTaskId: string; maxTurns: number }): Promise<Subagent>;
   stepLimit?: number;
 }
 
 /** How the lead's own `task` call proceeds: unchanged, with host-owned bindings, or through the ordinary guards. */
 export type WorkflowDispatch =
-  | { kind: "run"; input: SubagentInput; initiatedBy: "model" | "host" }
+  | { kind: "run"; input: SubagentInput; initiatedBy: "model" | "host"; resume?: { taskId: string; maxTurns: number } }
   | { kind: "reject" };
 
 export interface WorkflowAdvance {
@@ -126,6 +128,8 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
           prompt: `${implementation.input.prompt}\n\nAn independent evaluation of this package requires REPAIR. Repair only the defects listed below in the existing package: keep the approved grouping plan, the evidence and every result not named here. Then verify, publish the requested artifacts and return the updated manifest.\n\nEvaluation findings:\n${action.findings}`,
         };
       }
+      case "redeliver":
+        return { specialistId: action.role, description: "Complete the delivery of the task", prompt: redeliveryPrompt(action.missing) };
       case "implement": {
         const previous = latest(config?.engineerId ?? "", "implement");
         if (!previous) throw new Error("A host-run implementation needs the objective of an earlier implementation");
@@ -204,8 +208,11 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     const role = input.specialistId?.trim() ?? "";
     const config = preflight();
     // A call for a stage the host runs itself becomes that stage, whatever references the lead guessed.
-    const automatic = current.nextActions.find(action => automaticAction(action) && action.kind !== "redeliver" && actionRole(action, config) === role);
-    if (automatic) return { kind: "run", input: build(automatic), initiatedBy: "host" };
+    const due = current.nextActions.find(action => actionRole(action, config) === role && automaticAction(action));
+    if (due?.kind === "redeliver") {
+      return { kind: "run", input: build(due), initiatedBy: "host", resume: { taskId: due.taskId, maxTurns: WORKFLOW_REDELIVERY_MAX_TURNS } };
+    }
+    if (due) return { kind: "run", input: build(due), initiatedBy: "host" };
     if (config && role === config.engineerId) {
       const implement = current.nextActions.find(action => action.kind === "implement" && !action.automatic);
       if (implement && (input.analysisPhase === "implement" || input.planReviewTaskId)) return { kind: "run", input: assisted(implement, input, contract), initiatedBy: "model" };
@@ -221,10 +228,11 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
     const executed: Subagent[] = [];
     for (let step = 0; step < stepLimit; step++) {
       const current = state();
-      const action = current && !current.activeTasks.length
-        ? current.nextActions.find(item => automaticAction(item) && item.kind !== "redeliver") : undefined;
+      const action = current && !current.activeTasks.length ? current.nextActions.find(automaticAction) : undefined;
       if (!action) break;
-      const child = await options.run(build(action));
+      const child = action.kind === "redeliver"
+        ? await options.run(build(action), { resumeTaskId: action.taskId, maxTurns: WORKFLOW_REDELIVERY_MAX_TURNS })
+        : await options.run(build(action));
       executed.push(child);
       if (child.status !== "completed") break;
     }

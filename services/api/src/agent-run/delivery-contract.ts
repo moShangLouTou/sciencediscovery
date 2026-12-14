@@ -1,0 +1,121 @@
+// Copyright (C) 2026 Huawei Technologies Co., Ltd
+// SPDX-License-Identifier: Apache-2.0
+
+import type { JsonSchema, Subagent, SubagentDelivery, SubagentInput } from "@sciencediscovery/schema";
+import { declaredDeliverablePath } from "../reviewer-specialist/required-deliverables.js";
+import type { WorkflowContract } from "./workflow-contract.js";
+
+/** Roles whose deliverable is a package of files and whose final answer the host therefore owns. */
+const MANIFEST_ROLES: ReadonlySet<string> = new Set(["builtin-literature-searcher", "builtin-evidence-extractor"]);
+/** Roles that deliver files or Artifacts without a host schema. Which file is which is the evaluator's question. */
+const FILE_ROLES: ReadonlySet<string> = new Set(["builtin-code-engineer", "builtin-report-writer"]);
+const COVERAGE = new Set(["SUFFICIENT", "PARTIAL", "INSUFFICIENT"]);
+
+/**
+ * The final answer of a package-delivering role. It states what was written, what is missing and
+ * how complete the package is, so "the task ended" and "the package exists" become separate facts.
+ */
+const DELIVERY_SCHEMA: JsonSchema = {
+  type: "object", additionalProperties: false, required: ["status", "files", "summary"],
+  properties: {
+    status: { type: "string", enum: [...COVERAGE],
+      description: "SUFFICIENT: the requested coverage is met. PARTIAL: a usable package with named gaps. INSUFFICIENT: no usable evidence; explain why in summary." },
+    files: { type: "array", maxItems: 50, items: { type: "string", minLength: 1, maxLength: 2000 },
+      description: "Existing relative workspace paths of the delivered package files. Paths only; put counts, queries and identifiers in summary." },
+    missing: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 500 },
+      description: "Requested outputs that were not delivered, if any." },
+    summary: { type: "string", minLength: 1, maxLength: 4000, description: "Coverage, queries, gaps and limitations." },
+  },
+};
+
+/** Only a role the active contract requires gets a host contract; a custom role keeps its own. */
+export function deliveryManifestRole(role: string | undefined, contract: WorkflowContract | undefined): boolean {
+  return !!role && !!contract?.required.includes(role) && MANIFEST_ROLES.has(role);
+}
+
+/** Replaces any caller-supplied result schema: the delivery manifest is how the host learns what the task delivered. */
+export function withDeliveryManifest(input: SubagentInput): SubagentInput {
+  return { ...input, brief: {
+    goal: input.description,
+    constraints: ["Use the stated criteria and source restrictions. Never invent a source quota or a minimum number of results."],
+    collaborationRules: ["Report evidence gaps honestly."],
+    ...input.brief,
+    outputRequirements: [
+      "Write the complete package to the workspace before the final response. Files that exist only in your answer are not delivered.",
+      "Return only the host delivery result: existing package paths, requested outputs you could not produce, and your coverage. This supersedes conflicting response formats.",
+    ],
+    outputJsonSchema: structuredClone(DELIVERY_SCHEMA),
+  } };
+}
+
+/** One more leg on the same saved context: the work is done, only its files are missing. */
+export function redeliveryPrompt(missing: readonly string[]): string {
+  const absent = missing.length
+    ? `These requested outputs were not delivered:\n${missing.map(item => `- ${item}`).join("\n")}`
+    : "No package file was written to the workspace.";
+  return `Your task ended, but its delivery is incomplete. ${absent}\n`
+    + "Write the missing package files now from the results already in your context. Do not repeat retrieval or extraction that is already done, and do not start new work. "
+    + "If no usable evidence was found, write nothing more and return status INSUFFICIENT with the reason. "
+    + "Verify the files exist, then return the host delivery result again: the existing package paths, anything still missing and your coverage.\nOutput schema:\n"
+    + JSON.stringify(DELIVERY_SCHEMA);
+}
+
+export interface DeliveryFacts {
+  /** Workspace-relative paths of the task's files with their sizes in bytes. */
+  files: ReadonlyMap<string, number>;
+  artifacts: Array<{ artifactId: string; version: number }>;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function strings(value: unknown, limit: number, maxLength: number): string[] {
+  return (Array.isArray(value) ? value : []).filter((item): item is string => typeof item === "string" && item.length > 0 && item.length <= maxLength).slice(0, limit);
+}
+
+/**
+ * Assesses a finished task against its role's delivery contract from facts the host can check:
+ * files in the workspace snapshot, declared Artifacts and a validated manifest. It does not read
+ * the content: whether the package is scientifically sufficient is the evaluator's question.
+ *
+ * `undefined` means the role has no host contract, or the task did not finish; such records keep
+ * their earlier meaning.
+ */
+export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: WorkflowContract | undefined): SubagentDelivery | undefined {
+  const role = task.specialistId ?? task.input.specialistId;
+  if (!role || !contract?.required.includes(role) || task.status !== "completed") return undefined;
+  const exists = (path: string) => (facts.files.get(path) ?? 0) > 0;
+  const requested = [...new Set((task.input.brief?.outputRequirements ?? [])
+    .map(declaredDeliverablePath).filter((path): path is string => !!path))];
+  const base = { artifacts: facts.artifacts, assessedAt: new Date().toISOString() };
+  const preflight = contract.analysisPreflight;
+  if (deliveryManifestRole(role, contract)) {
+    const result = task.resultValidation?.status === "passed" && record(task.structuredResult) ? task.structuredResult : undefined;
+    if (!result) return { ...base, status: "missing", files: [], missing: requested, note: "The final response was not a valid delivery result." };
+    const declared = strings(result.files, 50, 2000);
+    // A path the manifest names but the workspace lacks is an undelivered file, not a delivered one.
+    const files = declared.filter(exists);
+    const undelivered = [...new Set([...requested.filter(path => !exists(path)), ...declared.filter(path => !exists(path))])];
+    const coverage = COVERAGE.has(String(result.status)) ? result.status as NonNullable<SubagentDelivery["coverage"]> : undefined;
+    // An explicit no-evidence conclusion is a delivered answer; silence with no file is not.
+    const delivered = files.length > 0 || coverage === "INSUFFICIENT";
+    return { ...base, status: delivered ? (undelivered.length ? "partial" : "ready") : "missing", files,
+      // Gaps the role reports itself are kept for the reader; only absent files make a delivery incomplete.
+      missing: [...new Set([...undelivered, ...strings(result.missing, 20, 500)])].slice(0, 20),
+      ...(coverage ? { coverage } : {}),
+      ...(declared.length !== files.length ? { note: `${declared.length - files.length} declared file(s) do not exist in the workspace: ${declared.filter(path => !exists(path)).slice(0, 5).join(", ")}` } : {}),
+    };
+  }
+  const sealed = preflight && role === preflight.engineerId && task.input.analysisPhase === "implement";
+  if (!sealed && !FILE_ROLES.has(role)) return undefined;
+  const bundle = sealed ? task.handoff?.analysisBundle : undefined;
+  if (bundle) return { ...base, status: "ready", files: [...bundle.paths], missing: [] };
+  // An implementation resumed from before sealing never passes through the manifest check; it keeps counting.
+  if (sealed && task.resultValidation?.status !== "passed") return undefined;
+  const outputs = [...facts.files].filter(([path, size]) => size > 0 && !path.startsWith("inputs/")).map(([path]) => path);
+  const missing = requested.filter(path => !exists(path));
+  const delivered = facts.artifacts.length > 0 || requested.some(exists) || (!requested.length && outputs.length > 0);
+  return { ...base, status: delivered ? (missing.length ? "partial" : "ready") : "missing",
+    files: requested.length ? requested.filter(exists) : outputs.slice(0, 50), missing };
+}

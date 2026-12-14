@@ -41,7 +41,8 @@ function deliveryPaths(value: unknown, limit: number, maxLength: number): string
 function normalizeDelivery(value: unknown): Subagent["delivery"] {
   if (!isRecord(value) || !DELIVERY_STATUSES.has(String(value.status))) return undefined;
   const artifacts = (Array.isArray(value.artifacts) ? value.artifacts : []).flatMap((item) =>
-    isRecord(item) && typeof item.artifactId === "string" && typeof item.version === "string" ? [{ artifactId: item.artifactId, version: item.version }] : []).slice(0, 100);
+    isRecord(item) && typeof item.artifactId === "string" && Number.isInteger(item.version) && Number(item.version) > 0
+      ? [{ artifactId: item.artifactId, version: Number(item.version) }] : []).slice(0, 100);
   return {
     status: value.status as NonNullable<Subagent["delivery"]>["status"],
     files: deliveryPaths(value.files, 50, 2000),

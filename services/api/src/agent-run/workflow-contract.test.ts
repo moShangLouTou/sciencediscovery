@@ -130,7 +130,7 @@ test("a delivery assessment and its resume count survive a reload and reach the 
   const session = await store.createSession(project.id, "Current", {}, {}, { allowUnconfiguredModel: true });
   const input = { description: "Search", prompt: "Find sources", specialistId: "builtin-literature-searcher" };
   const child = await store.createSubagent(session.id, "current", input);
-  const delivery = { status: "partial" as const, files: ["sources.json"], artifacts: [{ artifactId: "artifact", version: "1" }],
+  const delivery = { status: "partial" as const, files: ["sources.json"], artifacts: [{ artifactId: "artifact", version: 1 }],
     missing: ["source_notes.md"], coverage: "PARTIAL" as const, assessedAt: "2026-12-14T00:00:00.000Z" };
   await store.updateSubagent({ ...child, status: "completed", turnCount: 1, redeliveries: 1, delivery });
   const reloaded = new SessionStore(root);

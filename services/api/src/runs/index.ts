@@ -223,7 +223,8 @@ import { resolveHyperbotConnection } from "../agent-run/hyperbot-connection.js";
 import { createConfigurationAgentTools } from "../configuration/agent-tools.js";
 import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestrators.js";
 import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress } from "../agent-run/research-progress.js";
-import { assertDeliveryCheck, implementationFiles, prepareAnalysisDelivery, researchRoleContext, sealAnalysisBundle } from "../agent-run/analysis-delivery.js";
+import { assertDeliveryCheck, prepareAnalysisDelivery, researchRoleContext, sealAnalysisBundle, workspaceOutputFiles } from "../agent-run/analysis-delivery.js";
+import { assessDelivery, deliveryManifestRole, withDeliveryManifest } from "../agent-run/delivery-contract.js";
 import { createAnalysisDispatcher, createDispatchFailureGuard } from "../agent-run/analysis-dispatch.js";
 import { selectedWorkflowContract, workflowRunIds } from "../agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "../agent-run/workflow-state.js";
@@ -407,7 +408,7 @@ export function buildSubagentToolStep(event: ToolExecutionEndRunEvent, runningSt
 }
 import { generateRefinedSessionTitle } from "../session-naming.js";
 import { executionNoticesForToolResults, notificationPrompt, runtimeNotice } from "../notification-dispatch.js";
-import { reopenSubagentForContinuation, settleSubagentContinuation, SUBAGENT_RESTART_PLACEHOLDER_ERROR } from "../subagent-continuation.js";
+import { reopenSubagentForContinuation, reopenSubagentForRedelivery, settleSubagentContinuation, SUBAGENT_RESTART_PLACEHOLDER_ERROR } from "../subagent-continuation.js";
 import type { NotificationBatch } from "../agent-notifications.js";
 
 import { type ServerConfig } from "../bootstrap/config.js";
@@ -2042,6 +2043,12 @@ async function executeAgentRun(
       const dispatch = context?.initiatedBy === "host" || continuation ? undefined : workflowController.normalize(input);
       const hostStep = context?.initiatedBy === "host" || dispatch?.kind === "run" && dispatch.initiatedBy === "host";
       if (dispatch?.kind === "run") input = dispatch.input;
+      // A delivery resume continues a finished task on its saved context instead of starting a new one.
+      const resumeId = context?.resume?.taskId ?? (dispatch?.kind === "run" ? dispatch.resume?.taskId : undefined);
+      const resumeTurns = context?.resume?.maxTurns ?? (dispatch?.kind === "run" ? dispatch.resume?.maxTurns : undefined);
+      const resume = resumeId ? store.getSubagent(sessionId, resumeId) : undefined;
+      if (resumeId && (!resume || !resumeTurns)) throw new Error(`The task to resume (${resumeId}) is not available in this request`);
+      const resumed = resume ?? continuation;
       if (ideaTreeRuntime) {
         const activeIdeaTreeExecution = await ideaTreeRuntime.activeExecution();
         if (activeIdeaTreeExecution && activeIdeaTreeExecution.ownerRunId !== runId) {
@@ -2064,15 +2071,18 @@ async function executeAgentRun(
           return [...paths];
         },
       });
-      if (!continuation && workflowContract?.analysisPreflight) {
+      if (!resumed && workflowContract?.analysisPreflight) {
         const delivery = prepareAnalysisDelivery(store, sessionId, input, specialist?.id, workflowContract, workflowTasks);
         input = await (hostStep ? delivery : delivery.catch(error => rejectDelivery(error, input, specialist?.id, workflowTasks)));
       }
+      // A role that delivers a package of files ends with a host-owned delivery result.
+      if (!resumed && deliveryManifestRole(specialist?.id, workflowContract)) input = withDeliveryManifest(input);
       const subagentConfig = resolveSubagentConfig(input);
       if (continuation) subagentConfig.maxTurns = continuation.maxTurns;
+      else if (resume && resumeTurns) subagentConfig.maxTurns = resume.turnCount + resumeTurns;
       subagentConfig.tools = specialistToolAllowlist(specialist, subagentConfig.tools) ?? null;
       const codexRuntime = input.specialistId?.trim() && specialist?.runtime && specialist.runtime.kind !== "native" ? specialist.runtime : undefined;
-      const effectiveCodexRuntime = continuation?.runtimeOptions ?? codexRuntime;
+      const effectiveCodexRuntime = resumed?.runtimeOptions ?? codexRuntime;
       if (effectiveCodexRuntime && (input.analysisPhase === "plan" || input.analysisPhase === "review-plan")) {
         throw new Error("Analysis preflight planning and review require native Specialists");
       }
@@ -2088,7 +2098,9 @@ async function executeAgentRun(
       let childId: string | undefined;
       try {
         parentSignal.throwIfAborted();
-        let subagent = continuation ? await store.updateSubagent(reopenSubagentForContinuation(continuation)) : await store.createSubagent(sessionId, runId, subagentInput, {
+        let subagent = resume && resumeTurns ? await store.updateSubagent(reopenSubagentForRedelivery(resume, resumeTurns))
+          : continuation ? await store.updateSubagent(reopenSubagentForContinuation(continuation))
+          : await store.createSubagent(sessionId, runId, subagentInput, {
           maxTurns: subagentConfig.maxTurns,
           model: codexRuntime
             ? { id: codexRuntime.kind, model: codexRuntime.model ?? `${codexRuntime.kind} default`, name: codexRuntime.kind }
@@ -2119,7 +2131,7 @@ async function executeAgentRun(
         const wallClockTimeoutSignal = timeoutController.signal;
         const childSignal = AbortSignal.any([parentSignal, childController.signal, wallClockTimeoutSignal]);
         const owner = { sessionId, agentId: `subagent:${subagent.id}` };
-        const previousExecutionIds = continuation
+        const previousExecutionIds = resumed
           ? new Set(store.shellExecutions.list(owner).map((record) => record.id)) : undefined;
         await ideaTreeRuntime?.recordSubagent(subagent.id);
         await emit({ subagent, type: "subagent.updated" });
@@ -2147,7 +2159,7 @@ async function executeAgentRun(
         let assistantOutput = "";
         let foregroundDelivery: NotificationBatch | undefined;
         let additionalLegStartedAt: string | undefined;
-        let additionalLegSuffix: string | undefined;
+        let additionalLegSuffix: string | undefined = resume ? ":redelivery" : undefined;
         let activeMessageStep: { id: string; kind: Extract<SubagentStep["kind"], "assistant" | "thinking"> } | undefined;
         /** Turns the child actually reported a figure for, which is what its
          *  ledger row sums — `turnCount` also counts a turn that started and
@@ -2274,7 +2286,7 @@ async function executeAgentRun(
           scheduleProgressFlush();
         };
         try {
-          handoff = continuation?.handoff ?? await prepareSubagentHandoff(store, sessionId, subagent.id, subagent.input);
+          handoff = resumed?.handoff ?? await prepareSubagentHandoff(store, sessionId, subagent.id, subagent.input);
           assertSubagentRequiredInputs(subagent.input, handoff.inputPaths);
           assertPlanningInputs(subagent.input, handoff);
           childSignal.throwIfAborted();
@@ -2633,8 +2645,8 @@ async function executeAgentRun(
         const subagentExecutionPrompt = [formatSubagentExecutionPrompt(subagent.input, handoff),
           researchRoleContext(specialist?.id, specialist?.allowedTools, workflowContract),
           analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope)].filter(Boolean).join("\n\n");
-        const history = continuation?.contextRef
-          ? closedModelContext((await versions.readRecord<{ history: AgentHistoryMessage[] }>(continuation.contextRef, "SubagentContext")).value.history) : [];
+        const history = resumed?.contextRef
+          ? closedModelContext((await versions.readRecord<{ history: AgentHistoryMessage[] }>(resumed.contextRef, "SubagentContext")).value.history) : [];
         const subagentRunOptions: Parameters<typeof runSubagentTask>[0] = {
           bindings: {
             pluginSettings: settingsSnapshot.plugins,
@@ -2724,7 +2736,7 @@ async function executeAgentRun(
           },
           profile: subagentProfile,
           history,
-          prompt: continuation ? modelContent : subagentExecutionPrompt,
+          prompt: resume ? input.prompt : continuation ? modelContent : subagentExecutionPrompt,
           requestExecutionId: childExecution.identity.executionId,
           runContract: subagentExecutionPrompt,
         };
@@ -2798,9 +2810,10 @@ async function executeAgentRun(
         childSignal.throwIfAborted();
         assistantOutput = subagentFinalText({ steps }) ?? "";
         const verifyManifest = workflowContract?.analysisPreflight && subagent.input.analysisPhase === "implement"
-          && (!continuation || continuation.handoff?.analysisBundle);
+          && (!resumed || resumed.handoff?.analysisBundle);
+        const outputFiles = verifyManifest && !result.suspended ? await workspaceOutputFiles(versions, subagentWorkspaceRoot) : undefined;
         const finalized = await finalizeStructuredResult({
-          implementationFiles: verifyManifest && !result.suspended ? await implementationFiles(versions, subagentWorkspaceRoot) : undefined,
+          implementationFiles: outputFiles && new Set(outputFiles.keys()),
           input: subagent.input, result, output: assistantOutput, signal: childSignal,
           enabled: !effectiveCodexRuntime,
           remaining: () => ({
@@ -2871,6 +2884,16 @@ async function executeAgentRun(
           ...validation,
           status: validation.resultValidation?.status === "failed" ? "failed" : "completed",
         };
+        // Execution and delivery are separate facts: a task can end normally and have delivered nothing.
+        if (workflowContract?.required.includes(specialist?.id ?? "")) {
+          const delivery = assessDelivery(subagent, {
+            files: outputFiles ?? await workspaceOutputFiles(versions, subagentWorkspaceRoot),
+            artifacts: store.listArtifacts(sessionId)
+              .filter(artifact => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)
+              .map(artifact => ({ artifactId: artifact.id, version: artifact.currentVersion })),
+          }, workflowContract);
+          if (delivery) subagent = { ...subagent, delivery };
+        }
         if (subagent.resultValidation?.status === "failed") {
           subagent = {
             ...subagent,
@@ -2991,7 +3014,8 @@ async function executeAgentRun(
     contract: () => workflowContract,
     tasks: () => workflowContract ? store.listSubagentStates(sessionId, workflowScope) : [],
     getTask: id => store.getSubagent(sessionId, id),
-    run: input => agentOptions.runSubagent!(input, requestExecution.abortSignal, { initiatedBy: "host" }),
+    run: (input, resume) => agentOptions.runSubagent!(input, requestExecution.abortSignal, { initiatedBy: "host",
+      ...(resume ? { resume: { taskId: resume.resumeTaskId, maxTurns: resume.maxTurns } } : {}) }),
   });
   agentOptions.afterSubagent = async outcome => {
     if (!workflowContract) return undefined;

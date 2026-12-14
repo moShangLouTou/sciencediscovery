@@ -52,8 +52,8 @@ export interface SubagentDelivery {
   status: "ready" | "partial" | "missing";
   /** Delivered package files as workspace-relative paths, verified to exist when the task ended. */
   files: string[];
-  /** Artifacts the task declared. */
-  artifacts: Array<{ artifactId: string; version: string }>;
+  /** Artifacts the task declared, with the version each was declared at. */
+  artifacts: Array<{ artifactId: string; version: number }>;
   /** Requested outputs that were not delivered. */
   missing: string[];
   /** Coverage the role reported for its package, when the role reports one. */

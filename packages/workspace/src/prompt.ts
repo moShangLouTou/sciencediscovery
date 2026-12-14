@@ -405,6 +405,8 @@ export function buildWorkspaceSystemPrompt(
 /** Who asked for a child: the model through `task`, or the host's own workflow logic. */
 export interface RunSubagentContext {
   initiatedBy: "model" | "host";
+  /** Host only: continue a finished task on its saved context for one more leg instead of starting a new task. */
+  resume?: { taskId: string; maxTurns: number };
 }
 
 /** How one `task` call ended: a child that ran, or a refusal before any child started. */

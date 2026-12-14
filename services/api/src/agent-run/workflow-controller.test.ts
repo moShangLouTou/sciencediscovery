@@ -6,6 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
+import { reopenSubagentForRedelivery } from "../subagent-continuation.js";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
 import { SessionStore } from "../store.js";
 import { normalizePersistedSubagent } from "../store/subagents.js";
@@ -16,6 +17,7 @@ import { createWorkflowController, type WorkflowController, type WorkflowControl
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 
+const searcher = "builtin-literature-searcher";
 const extractor = "builtin-evidence-extractor";
 const engineer = "builtin-code-engineer";
 const evaluator = "builtin-result-evaluator";
@@ -59,15 +61,23 @@ async function harness(context: { after(fn: () => Promise<void>): void }, active
   };
   const scripted: Scripted[] = [];
   const inputs: SubagentInput[] = [];
+  const resumes: Array<{ resumeTaskId: string; maxTurns: number } | null> = [];
   let controller: WorkflowController;
   const options: WorkflowControllerOptions = {
     contract: () => active ?? undefined,
     tasks: (): WorkflowTask[] => store.listSubagentStates(session.id, new Set(["run"])),
     getTask: (id: string) => store.getSubagent(session.id, id),
-    run: async (input: SubagentInput) => {
+    run: async (input: SubagentInput, resume) => {
       inputs.push(input);
+      resumes.push(resume ?? null);
       const script = scripted.shift();
       assert.ok(script, `no scripted outcome for ${input.specialistId}`);
+      if (resume) {
+        // A resume continues the same record; its workspace and history are the first leg's.
+        const record = store.getSubagent(session.id, resume.resumeTaskId);
+        assert.ok(record);
+        return store.updateSubagent({ ...record, ...script(input) });
+      }
       const id = `run-${inputs.length}`;
       // As the real handoff would, an evaluation is bound to the implementation the due action names.
       const action = controller.state()?.nextActions.find(item => automaticAction(item));
@@ -82,7 +92,7 @@ async function harness(context: { after(fn: () => Promise<void>): void }, active
     assert.ok(record, `${id} exists`);
     await store.updateSubagent({ ...record, status });
   };
-  return { store, put, setStatus, scripted, inputs, controller, rebuild: (stepLimit: number) => { controller = createWorkflowController({ ...options, stepLimit }); return controller; } };
+  return { store, put, setStatus, scripted, inputs, resumes, controller, rebuild: (stepLimit: number) => { controller = createWorkflowController({ ...options, stepLimit }); return controller; } };
 }
 
 const evidence = () => ({ id: "extract", specialistId: extractor, input: { description: "Extract", prompt: "Extract effect sizes", specialistId: extractor },
@@ -252,6 +262,52 @@ test("parallel ticks share one queue, and a chain stops at its step limit", asyn
   assert.equal(advanced?.executed.length, 1, "the repair that follows is left for the next tick");
   assert.equal(advanced?.state.nextActions[0]?.kind, "repair_implementation");
   assert.equal(limited.inputs.length, 1);
+});
+
+test("an incomplete delivery is resumed on its own saved context, and the lead's call for that role becomes the resume", async context => {
+  const retrieval = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: { ...declaration,
+    required_specialist_ids: [searcher, ...declaration.required_specialist_ids], after: { ...declaration.after, [extractor]: [searcher] } } } }]);
+  assert.ok(retrieval);
+  const h = await harness(context, retrieval);
+  const assessedAt = "2026-12-14T00:00:00.000Z";
+  // The 2026-12-14 run: the search ended normally after 59 turns and declared no package file.
+  await h.put({ id: "search", specialistId: searcher, turnCount: 59, maxTurns: 60,
+    input: { description: "Retrieve evidence", prompt: "Find sources", specialistId: searcher },
+    delivery: { status: "missing", files: [], artifacts: [], missing: ["literature_sources.json"], assessedAt } });
+  h.scripted.push(() => ({ delivery: { status: "ready", files: ["literature_sources.json"], artifacts: [], missing: [], coverage: "SUFFICIENT", assessedAt } }));
+  const advanced = await h.controller.tick();
+  assert.deepEqual(advanced?.executed.map(child => child.id), ["search"], "the same task, not a new one");
+  assert.deepEqual(h.resumes, [{ resumeTaskId: "search", maxTurns: 20 }]);
+  assert.equal(h.inputs[0]?.specialistId, searcher);
+  assert.match(h.inputs[0]?.prompt ?? "", /literature_sources\.json/);
+  assert.match(h.inputs[0]?.prompt ?? "", /Do not repeat retrieval/);
+  assert.deepEqual(advanced?.state.nextActions.map(action => action.kind), ["dispatch"]);
+  assert.equal(h.controller.state()?.pendingRoles.includes(searcher), false);
+
+  const pending = await harness(context, retrieval);
+  await pending.put({ id: "search", specialistId: searcher,
+    input: { description: "Retrieve evidence", prompt: "Find sources", specialistId: searcher },
+    delivery: { status: "missing", files: [], artifacts: [], missing: [], assessedAt } });
+  const call = pending.controller.normalize({ specialistId: searcher, description: "Search again", prompt: "Redo the search" });
+  assert.ok(call.kind === "run");
+  assert.equal(call.initiatedBy, "host");
+  assert.deepEqual(call.resume, { taskId: "search", maxTurns: 20 });
+});
+
+test("a delivery resume keeps the task's history and handoff, restarts only its own turn budget and is counted", () => {
+  const finished = normalizePersistedSubagent({ id: "search", sessionId: "session", parentTurnId: "run", status: "completed", turnCount: 59, maxTurns: 60,
+    input: { description: "Retrieve", prompt: "Find sources", specialistId: searcher }, resultValidation: { status: "passed", errors: [], validatedAt: "now" },
+    structuredResult: { status: "PARTIAL", files: [], summary: "nothing written" } });
+  assert.ok(finished);
+  const resumed = reopenSubagentForRedelivery(finished, 20);
+  assert.equal(resumed.status, "running");
+  assert.equal(resumed.maxTurns, 79, "20 turns for this leg on top of the 59 already spent");
+  assert.equal(resumed.turnCount, 59);
+  assert.equal(resumed.redeliveries, 1);
+  assert.equal(resumed.input.prompt, "Find sources");
+  assert.equal("structuredResult" in resumed, false, "an older result cannot look current if this leg fails");
+  assert.equal("resultValidation" in resumed, false);
+  assert.equal(reopenSubagentForRedelivery({ ...resumed, status: "completed" }, 20).redeliveries, 2);
 });
 
 test("without an active workflow every call is the lead's own", async context => {

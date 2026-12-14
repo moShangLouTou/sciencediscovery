@@ -35,6 +35,16 @@ export function reopenSubagentForContinuation(previous: Subagent): Subagent {
 }
 
 /**
+ * Open a finished task for one host-initiated delivery leg. Its history, handoff and workspace
+ * stay; only the turn budget restarts, for this leg alone. The previous leg's result is dropped so
+ * that a leg which fails validation cannot leave an older result looking current.
+ */
+export function reopenSubagentForRedelivery(previous: Subagent, maxTurns: number): Subagent {
+  const { resultValidation: _validation, structuredResult: _result, rawStructuredResult: _raw, ...task } = reopenSubagentForContinuation(previous);
+  return { ...task, maxTurns: previous.turnCount + maxTurns, redeliveries: (previous.redeliveries ?? 0) + 1 };
+}
+
+/**
  * Close a wake turn. The turn reports on work the child already finished; it
  * never rewrites how that work ended. A recorded failure therefore outranks a
  * wake turn that closed normally, while a failure inside the wake turn itself

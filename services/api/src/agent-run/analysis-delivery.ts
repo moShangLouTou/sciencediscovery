@@ -6,6 +6,7 @@ import type { JsonSchema, Subagent, SubagentInput, SubagentStep } from "@science
 import type { SessionStore } from "../store.js";
 import { createSubagentFilesTool } from "../subagents/index.js";
 import { normalizeSubagentInputSources } from "../store/subagents.js";
+import { deliveryManifestRole } from "./delivery-contract.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 
 const roles = ["code", "data", "results", "summary"];
@@ -18,11 +19,21 @@ const manifest: JsonSchema = { type: "object", additionalProperties: false, requ
     notes: { type: "array", maxItems: 64, items: { type: "string", maxLength: 2000 } },
   } };
 
-export async function implementationFiles(versions: VersionStore, root: string) {
+/** A task's own files with their sizes. Handoff bookkeeping is not a deliverable. */
+export async function workspaceOutputFiles(versions: VersionStore, root: string): Promise<Map<string, number>> {
   const files = await workspaceSnapshotFiles(versions, await committedWorkspaceSnapshot(versions, root));
-  return new Set(files.map(file => file.path).filter(path => path !== "handoff.json"
-    && !path.startsWith("subagents/") && !path.startsWith("tracks/")));
+  const sizes = new Map<string, number>();
+  for (const file of files) {
+    if (file.path !== "handoff.json" && !file.path.startsWith("subagents/") && !file.path.startsWith("tracks/")) sizes.set(file.path, file.content.size);
+  }
+  return sizes;
 }
+
+export async function implementationFiles(versions: VersionStore, root: string) {
+  return new Set((await workspaceOutputFiles(versions, root)).keys());
+}
+
+const DELIVERY_CONTEXT = "Write the complete package to your workspace before the final response; files that exist only in your answer are not delivered. Save verified records as you go so an interrupted task keeps them. Your final response is the host delivery result: the existing package paths, any requested output you could not produce, and your coverage.";
 
 const evaluation: JsonSchema = { type: "object", additionalProperties: false, required: ["disposition", "findings"],
   properties: { disposition: { type: "string", enum: ["ACCEPT", "REPAIR", "REPLAN", "BLOCKED"] },
@@ -211,9 +222,11 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
 /** Keep user-configured checker scope separate from scientific and report authoring work. */
 export function researchRoleContext(role: string | undefined, allowed: readonly string[] | undefined, contract?: WorkflowContract) {
   if (!contract || !role || !contract.required.includes(role)) return;
+  const delivery = deliveryManifestRole(role, contract) ? DELIVERY_CONTEXT : "";
   if (role === "builtin-literature-searcher") {
-    return "Cover the assigned evidence gaps. Deduplicate by DOI, PMID or study identity and report gaps and overlap. Stop at sufficient coverage unless the user explicitly requires a minimum.";
+    return ["Cover the assigned evidence gaps. Deduplicate by DOI, PMID or study identity and report gaps and overlap. Stop at sufficient coverage unless the user explicitly requires a minimum.", delivery].filter(Boolean).join(" ");
   }
+  if (delivery) return delivery;
   if (role === "builtin-report-writer" && contract.analysisPreflight) {
     return "Use only the evaluated package for analysis claims. Cross-check each reported number, denominator, unit, ratio direction and citation against it before publication. Leave deterministic section checks to the designated checker.";
   }
