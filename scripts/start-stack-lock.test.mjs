@@ -70,11 +70,11 @@ exit 0
   return root;
 }
 
-function runHarness(root, { body, call }) {
+function runHarness(root, { body, call, index = "https://mirror.invalid/pypi/simple" }) {
   const env = {
     ...process.env,
     PATH: `${join(root, "bin")}:${process.env.PATH}`,
-    SCIENCE_AGENT_PYPI_INDEX: "https://mirror.invalid/pypi/simple",
+    SCIENCE_AGENT_PYPI_INDEX: index,
     TRACE: join(root, "trace"),
   };
   const script = [
@@ -366,3 +366,23 @@ test("the .mjs twin's finally restores through the idempotent helper, not a clea
   assert.ok(!/finally \{[^}]*await copyFile/s.test(fn),
     "the finally awaits copyFile again: an awaited restore can be abandoned by the process.exit a signal handler calls");
 });
+
+for (const index of ["https://pypi.org/simple", "https://pypi.org/simple/", " HTTPS://PyPI.org/simple "]) {
+  test(`the official index ${JSON.stringify(index)} syncs --locked without touching the lockfile backup`, () => {
+    // CI exports the official index on hosted runners. Backing the lock up there
+    // made concurrent stacks race on one fixed uv.lock.stack-backup path; a
+    // pre-existing backup stands in for the stack that got there first.
+    const root = fakeWorkspace();
+    try {
+      writeFileSync(join(root, "uv.lock.stack-backup"), "OTHER-STACKS-BACKUP\n");
+      const out = runHarness(root, {
+        index,
+        body: uvSyncProjectSource(),
+        call: `uv_sync_project services/paper "${join(root, "envs", "paper")}" 1`,
+      });
+      assert.match(out, /SURVIVED/, "the official-index path aborted instead of syncing");
+      assert.match(readFileSync(join(root, "trace"), "utf8"), /args=sync --locked/);
+      assert.equal(readFileSync(join(root, "uv.lock.stack-backup"), "utf8"), "OTHER-STACKS-BACKUP\n");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}

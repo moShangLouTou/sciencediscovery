@@ -417,6 +417,15 @@ if (recoverLeftoverLockfile(repositoryRoot)) {
   say("[lockfile] restored uv.lock from a sync that a previous run did not finish");
 }
 
+// True only for a mirror: the official index is what uv.lock already records, so
+// `--locked` holds and no backup is needed (mirrors the bash twin's
+// stack_pypi_index_is_mirror). Keep the literal in step with
+// package_indexes.pypi_simple in config/external-urls.json.
+function pypiIndexIsMirror() {
+  const index = (process.env.SCIENCE_AGENT_PYPI_INDEX ?? "").trim().replace(/\/+$/, "").toLowerCase();
+  return index !== "" && index !== "https://pypi.org/simple";
+}
+
 async function uvSyncProject(projectDir, envDir, { locked, extraArgs = [] }) {
   const env = { UV_PROJECT_ENVIRONMENT: envDir };
   if (process.env.SCIENCE_AGENT_PYPI_INDEX) env.UV_DEFAULT_INDEX = process.env.SCIENCE_AGENT_PYPI_INDEX;
@@ -425,7 +434,7 @@ async function uvSyncProject(projectDir, envDir, { locked, extraArgs = [] }) {
   // the working tree (same semantics as the bash uv_sync_project). The bash
   // version cds into the project directory in a subshell before syncing
   // (`uv sync` resolves by cwd).
-  if (process.env.SCIENCE_AGENT_PYPI_INDEX && locked) {
+  if (pypiIndexIsMirror() && locked) {
     const lockfile = join(projectDir, "uv.lock");
     const backup = join(projectDir, "uv.lock.stack-backup");
     // Copy, not rename: a rename parks the lockfile away, so a hard kill

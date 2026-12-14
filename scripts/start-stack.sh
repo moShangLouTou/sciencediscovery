@@ -340,6 +340,23 @@ interrupt_stack_lockfile() { # <signal>
   exit 130
 }
 
+# True when SCIENCE_AGENT_PYPI_INDEX names a mirror, i.e. something other than
+# the official index uv.lock already records. Pointing at the official index
+# (CI sets it on hosted runners) re-resolves nothing, so `--locked` still holds
+# and the lockfile never needs a backup. Backing it up anyway made concurrent
+# stacks sharing one checkout race on the fixed uv.lock.stack-backup path: the
+# second `cp` hit an existing file and, under set -e, killed that stack.
+# Keep the literal in step with package_indexes.pypi_simple in
+# config/external-urls.json.
+stack_pypi_index_is_mirror() {
+  local index="${SCIENCE_AGENT_PYPI_INDEX:-}"
+  index="${index#"${index%%[![:space:]]*}"}"
+  index="${index%"${index##*[![:space:]]}"}"
+  while [[ "$index" == */ ]]; do index="${index%/}"; done
+  index="$(printf '%s' "$index" | tr '[:upper:]' '[:lower:]')"
+  [[ -n "$index" && "$index" != "https://pypi.org/simple" ]]
+}
+
 # Sync one uv project into its service environment. With a custom PyPI index
 # (SCIENCE_AGENT_PYPI_INDEX), `--locked` fails and uv re-resolves because
 # uv.lock records index URLs; back up and restore the checked-in lockfile so
@@ -356,7 +373,7 @@ interrupt_stack_lockfile() { # <signal>
 # same trap over the same pair of paths.
 uv_sync_project() { # <project-dir> <env-dir> <locked: 0|1>
   local project_dir="$1" env_dir="$2" locked="$3"
-  if [[ -n "${SCIENCE_AGENT_PYPI_INDEX:-}" ]]; then
+  if stack_pypi_index_is_mirror; then
     stack_lockfile_target="$repository_root/uv.lock"
     stack_lockfile_backup="$repository_root/uv.lock.stack-backup"
     cp "$stack_lockfile_target" "$stack_lockfile_backup"
