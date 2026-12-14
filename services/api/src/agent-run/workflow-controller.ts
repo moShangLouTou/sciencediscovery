@@ -190,7 +190,9 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
           const record = options.getTask(source.subagentId);
           return !!record && record.input.analysisPhase === undefined && !record.input.planReviewTaskId;
         });
+        // Parent files the lead chose, such as a knowledge summary, still travel with the report.
         return { ...authored, specialistId: action.role,
+          ...(inputPaths?.length ? { inputPaths } : {}), ...(inputSnapshotFromTaskId ? { inputSnapshotFromTaskId } : {}),
           inputSources: [{ subagentId: implementation.id, paths: [...bundle.paths], snapshotFromTaskId: action.evaluationId }, ...extra] };
       }
       case "dispatch":

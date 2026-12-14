@@ -180,6 +180,7 @@ test("report writing receives the accepted package and loses unverifiable source
   await h.put(implementation("impl"));
   await h.put(evaluation("eval", "impl", DIGEST, "ACCEPT"));
   const report = h.controller.normalize({ specialistId: writer, description: "Report", prompt: "Write the evidence brief",
+    inputPaths: ["knowledge_summary.md"],
     inputSources: [{ subagentId: "ws_fragment", paths: ["analysis/"] }, { subagentId: "eval", paths: ["notes.md"] }, { subagentId: "extract", paths: ["coverage.md"] }] });
   assert.ok(report.kind === "run");
   assert.equal(report.initiatedBy, "model");
@@ -188,6 +189,7 @@ test("report writing receives the accepted package and loses unverifiable source
     { subagentId: "extract", paths: ["coverage.md"] },
   ]);
   assert.equal(report.input.prompt, "Write the evidence brief");
+  assert.deepEqual(report.input.inputPaths, ["knowledge_summary.md"], "a parent file the lead wrote still reaches the writer");
 });
 
 test("a sealed implementation is evaluated, repaired and re-evaluated without the lead", async context => {
