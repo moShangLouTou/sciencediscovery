@@ -19,6 +19,68 @@ const input = { description: "Analyze", prompt: "Review sources" };
 function tool(toolName: string, details: unknown = {}, args: Record<string, unknown> = {}): SubagentStep {
   return { kind: "tool", toolName, details, args, id: "step", content: "", status: "completed", createdAt: new Date().toISOString() };
 }
+/** A run whose latest tool result, one no milestone watches, arrived after `spent` of the leg's turns. */
+function leg(total: number, role: string) {
+  const state = { used: 0 };
+  const progress = researchProgress(contract, role, input, undefined, undefined, () => ({ used: state.used, total }));
+  assert.ok(progress);
+  return { async after(spent: number) { state.used = spent; progress.observe(tool("list_files")); return progress.take(); } };
+}
+
+test("the turn budget asks in turn for saved results, the output files and the final result, once each", async () => {
+  const run = leg(60, searcher);
+  assert.equal(await run.after(28), undefined, "29 of 60 turns is still the first half");
+  assert.match(await run.after(29) ?? "", /^Turn budget: 30 of 60 model turns used\. Check what is already saved/);
+  assert.equal(await run.after(40), undefined);
+  assert.match(await run.after(41) ?? "", /^Turn budget: 42 of 60 model turns used\. Write the requested output files now/);
+  assert.equal(await run.after(49), undefined);
+  assert.match(await run.after(50) ?? "", /^Turn budget: 51 of 60 model turns used, 9 remaining\. Start no new searches or fetches\./);
+  assert.equal(await run.after(55), undefined);
+  assert.match(await run.after(56) ?? "", /^Turn budget: 57 of 60 model turns used, 3 remaining\. Finish with your final result/);
+  assert.equal(await run.after(59), undefined, "nothing is repeated once the last band was announced");
+});
+
+test("a delivery resume gets the same steps on its own 20-turn budget", async () => {
+  const run = leg(20, extractor);
+  assert.equal(await run.after(8), undefined);
+  assert.match(await run.after(9) ?? "", /10 of 20.*Check what is already saved/);
+  assert.match(await run.after(13) ?? "", /14 of 20.*Write the requested output files now/);
+  assert.match(await run.after(16) ?? "", /17 of 20.*Start no new searches or fetches/);
+  assert.match(await run.after(18) ?? "", /19 of 20.*Finish with your final result/);
+  assert.equal(await run.after(19), undefined);
+});
+
+test("a leg that crosses several bands between two tool results is told the latest step only", async () => {
+  const run = leg(60, engineer);
+  assert.match(await run.after(54) ?? "", /55 of 60.*Start no new analysis steps/, "an engineer is not told to stop searching");
+  assert.match(await run.after(59) ?? "", /60 of 60 model turns used, 0 remaining\./);
+});
+
+test("publication ends the budget hints, which precede a suggestion that was already waiting", async () => {
+  let used = 0;
+  const progress = researchProgress(contract, searcher, input, undefined, undefined, () => ({ used, total: 60 }));
+  assert.ok(progress);
+  progress.observe(tool("mcp__index__search", { records: Array.from({ length: 5 }, (_, i) => ({ identifier: String(i) })) }));
+  used = 29;
+  progress.observe(tool("read_file"));
+  assert.match(await progress.take() ?? "", /^Turn budget: 30 of 60/);
+  assert.match(await progress.take() ?? "", /Candidate count alone/);
+  progress.observe(tool("declare_artifact"));
+  used = 56;
+  progress.observe(tool("read_file"));
+  assert.equal(await progress.take(), undefined);
+});
+
+test("an identifier conflict is reported before the delivery schedule", async () => {
+  let used = 0;
+  const check = evidenceIndex([{ sources: [{ ref: "A1", pmid: 1234 }] }]);
+  const progress = researchProgress(contract, extractor, input, check, undefined, () => ({ used, total: 60 }));
+  assert.ok(progress);
+  used = 29;
+  progress.observe(tool("write_file", {}, { path: "evidence.json", content: '{"observations":[{"source_id":"A1","pmid":8888}]}' }));
+  assert.match(await progress.take() ?? "", /^Evidence identifier conflict/);
+  assert.match(await progress.take() ?? "", /^Turn budget: 30 of 60/);
+});
 
 test("search notices distinguish fresh identifiers from overlap and never claim sufficient coverage", async () => {
   const progress = researchProgress(contract, searcher, input);

@@ -116,9 +116,24 @@ export async function assertPlanningEvidence(versions: VersionStore, handoff: Su
   }
 }
 
-/** One execution-local state machine. Milestones are suggestions, never tool restrictions or proof of correctness. */
+/**
+ * Share of a leg's model turns, in percent, at which the host asks for the next step toward delivery.
+ * Each is said once. These are starting values: calibrate them on real runs.
+ */
+const DELIVERY_BANDS: ReadonlyArray<{ at: number; hint: (turns: { used: number; left: number; total: number }, fresh: string) => string }> = [
+  { at: 50, hint: ({ used, total }) => `Turn budget: ${used} of ${total} model turns used. Check what is already saved in the workspace. Results that exist only in this conversation are lost if the task ends, so write them to the requested output files as you verify them.` },
+  { at: 70, hint: ({ used, total }) => `Turn budget: ${used} of ${total} model turns used. Write the requested output files now from the results at hand, then extend them only for a gap you can name.` },
+  { at: 85, hint: ({ used, left, total }, fresh) => `Turn budget: ${used} of ${total} model turns used, ${left} remaining. Start no new ${fresh}. Check that every requested output file exists and is complete enough to hand over.` },
+  { at: 95, hint: ({ used, left, total }) => `Turn budget: ${used} of ${total} model turns used, ${left} remaining. Finish with your final result: the files delivered, what is missing and the questions still open. Report an incomplete package as incomplete.` },
+];
+
+/**
+ * One execution-local state machine. Milestones are suggestions, never tool restrictions or proof of correctness.
+ * `budget` reports the model turns of the running leg, spent and allowed, for the delivery hints.
+ */
 export function researchProgress(contract: WorkflowContract | undefined, role: string | undefined,
-  input: SubagentInput, check?: ReturnType<typeof evidenceIndex>, recheck?: () => Promise<string | undefined>) {
+  input: SubagentInput, check?: ReturnType<typeof evidenceIndex>, recheck?: () => Promise<string | undefined>,
+  budget?: () => { used: number; total: number }) {
   if (!role || !contract?.required.includes(role) || input.analysisPhase === "plan" || input.analysisPhase === "review-plan") return;
   const search = role === "builtin-literature-searcher";
   const extract = role === "builtin-evidence-extractor";
@@ -131,11 +146,29 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
   let reads = 0;
   let published = false;
   let changed = false;
+  /** Turns spent when the latest tool result arrived. */
+  let spent = 0;
+  /** The highest delivery band already announced. */
+  let announced = -1;
   function suggest(key: string, message: string) {
     if (!sent.has(key) && !published) messages.set(key, message);
   }
+  /** The delivery step due for the turn the model is about to take. A leg that crossed several bands at once is told the latest. */
+  function deliveryBand() {
+    if (!budget || published) return;
+    const { total } = budget();
+    if (!(total > 0)) return;
+    const used = spent + 1;
+    const index = DELIVERY_BANDS.findLastIndex(band => used * 100 >= band.at * total);
+    if (index <= announced) return;
+    announced = index;
+    return DELIVERY_BANDS[index]!.hint({ used, left: Math.max(0, total - used), total }, search || extract ? "searches or fetches" : "analysis steps");
+  }
   return {
     observe(step: SubagentStep) {
+      // A turn start and its model request are reported in either order, but every runtime has counted
+      // the turn of a tool result by the time that result ends.
+      if (budget && step.kind === "tool") spent = Math.max(spent, budget().used);
       if (step.kind !== "tool" || step.status !== "completed") return;
       const name = step.toolName;
       const detail = record(step.details) ? step.details : {};
@@ -191,6 +224,11 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
         messages.delete("conflict");
         const conflict = await recheck();
         if (conflict) return conflict;
+      }
+      // A reported conflict concerns correctness and stays ahead of the delivery schedule.
+      if (!messages.has("conflict")) {
+        const due = deliveryBand();
+        if (due) return due;
       }
       const next = messages.entries().next().value;
       if (!next) return;
