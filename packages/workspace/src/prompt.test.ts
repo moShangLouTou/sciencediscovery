@@ -425,6 +425,9 @@ test("workspaceRulesForTool leaves out rules already in the fixed prompt", () =>
 });
 
 test("the orchestration section names only the delegation entries the run offers", () => {
+  const general = buildWorkspaceSystemPrompt([], false, { subagentOrchestration: { hasSpecialists: false } });
+  assert.match(general, /task runs a general subagent/);
+  assert.doesNotMatch(general, /specialistId|delegate_specialist|Use a specialist when/);
   const taskOnly = buildWorkspaceSystemPrompt([], false, { subagentOrchestration: true });
   assert.match(taskOnly, /Maximum 10 task calls in a single model response/);
   assert.match(taskOnly, /A task with specialistId hands work to a specialist/);

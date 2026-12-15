@@ -55,8 +55,9 @@ Specialist and no tool allowlist withholds it.
 The specialist catalog appears once, with stable IDs, descriptions, skills and
 connectors, in the `specialistId` argument of whichever entry selects a
 specialist. The system prompt does not repeat the roster. Where
-`delegate_specialist` is offered, `task` has no `specialistId` argument. Where it
-is not, `task` keeps that argument: an explicit `specialistId` selects specialist
+`delegate_specialist` is offered, `task` has no `specialistId` argument. When policy
+withholds the tool and enabled specialists remain, `task` keeps that argument.
+An explicit `specialistId` selects specialist
 instructions, capabilities and runtime, and omission inherits the session
 specialist. `subagent_type` remains a compatible
 preset/skill label: `general` and `general-purpose` select the general preset;
@@ -249,13 +250,13 @@ The hints restrict no tool and do not change the turn limit, and none is sent af
 | --- | --- |
 | `specialistId` (required) | A Specialist enabled in this Session. The argument's description lists them with their skills, connectors and any tool ceiling |
 | `objective` (required) | What the specialist must answer or produce, with the user's explicit requirements stated as the user gave them |
-| `deliverables` | Files the specialist must deliver, as bare relative paths. They become the output requirements the host checks for non-empty content. A role with a configured output contract receives the contract's list |
+| `deliverables` | Files the specialist must deliver, as relative paths with a file extension, no spaces and at most 200 characters each. The host checks the committed snapshot for non-empty files and returns delivery status, delivered paths and missing paths separately from execution status. A role with a configured output contract receives the contract's list |
 | `inputPaths`, `inputSources` | Parent files and files of finished tasks, as for `task`. A parent file named in `inputPaths` is required: when it is missing, the handoff is refused before the specialist starts |
 | `workflow` | The workflow stage declaration, as for `task` |
 
-The tool offers no free-text prompt, Brief, budget, tool list or analysis-phase argument. The host writes the Brief from the call: the objective is the instruction, the deliverables are the output requirements, and two fixed lines ask the specialist to choose the method within its role and to report gaps. The turn and wall-clock budgets, the tool scope and any tool ceiling are the Specialist's and the Session's defaults. The specialist also receives the user's original request and its host scope (section 15).
+The tool offers no free-text prompt, Brief, budget, tool list or analysis-phase argument. The host writes the Brief from the call: the objective is the instruction, the deliverables are the output requirements, and two fixed lines ask the specialist to choose the method within its role and to report gaps. The turn and wall-clock budgets, the tool scope and any tool ceiling are the Specialist's and the Session's defaults. The host supplies the original user request even outside a workflow. Long requests retain both ends and a truncation notice. Required workflow roles also receive the applicable host scope (section 15).
 
-The entry is offered only where a Specialist can be delegated to: at least one enabled Specialist is listed and no tool allowlist withholds the tool. `task` then stops selecting specialists and answers a call that sends `specialistId` with instructions to use `delegate_specialist`, so no specialist can be reached through the entry that accepts lead-written instructions. Where `delegate_specialist` is not offered, `task` keeps its `specialistId` argument, so a run never loses its only way to reach a Specialist. Internal host dispatches, workflow continuations and stored task records keep one internal representation and work with either entry. Neither entry is available inside a subagent.
+The entry is offered only where a Specialist can be delegated to: at least one enabled Specialist is listed and no tool allowlist withholds the tool. `task` then stops selecting specialists and answers a call that sends `specialistId` with instructions to use `delegate_specialist`, so no specialist can be reached through the entry that accepts lead-written instructions. When policy withholds `delegate_specialist`, `task` can select only enabled Specialists. With an empty roster, `task` omits `specialistId` and rejects explicit selection. Internal host dispatches, workflow continuations and stored task records keep one internal representation and work with either entry. Neither entry is available inside a subagent.
 
 In an active workflow, the instruction for a stage the lead dispatches names the entry the run offers. With `delegate_specialist` it asks for the objective and the deliverables only: the plan and implementation stages are selected from the workflow position, and the plan and review references are bound by the host.
 

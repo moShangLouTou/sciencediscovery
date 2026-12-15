@@ -149,7 +149,6 @@ export const SUBAGENT_DELEGATION_SECTION = [
 export const UNSANDBOXED_SUBAGENT_SECTION = [
   "## Delegation is restricted in this execution mode",
   "This run executes directly on the host without a sandbox, so JiuwenSwarm's own sub-agent tools (subagent_spawn, subagent_wait and their lifecycle tools) are disabled: those agents would run outside ScienceDiscovery's tools, approvals, workspace handoff and audit.",
-  "Use ScienceDiscovery's own `task` tool for delegation, or `delegate_specialist` for a registered specialist; each runs a fully governed nested run.",
   "Installing the sandbox engine plugin (Provider B) re-enables the native sub-agent delegation.",
 ].join("\n");
 
@@ -927,12 +926,18 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       ...(jiuwenSwarmPlans ? [TODO_PLANNING_SECTION] : []),
       ...(jiuwenSwarmSubagents ? [SUBAGENT_DELEGATION_SECTION] : []),
     ];
-    const delegationRule = jiuwenSwarmSubagents ? [] : [toolNames.has("task")
-      ? "Delegation for this run uses only the platform task tool. Swarm-native subagent tools are unavailable; ignore any generic instructions recommending them. If task is not visible, discover it with tool_search(query=\"select:task\"); then use task to delegate and collect results."
-        + (toolNames.has(SPECIALIST_DELEGATION_TOOL)
-          ? " To hand an objective to a registered specialist use delegate_specialist instead; if it is not visible, discover it with tool_search(query=\"select:delegate_specialist\")."
-          : "")
-      : "Delegation is unavailable for this run. Ignore any generic instructions recommending Swarm-native subagent tools; complete the assigned work with the available tools."];
+    const delegationRule = jiuwenSwarmSubagents ? [] : waitsForChildren ? [
+      "Swarm-native subagent tools are unavailable; ignore any generic instructions recommending them.",
+      ...(toolNames.has("task") ? [
+        toolNames.has(SPECIALIST_DELEGATION_TOOL)
+          ? "Use task for general work whose steps you direct."
+          : "Delegation for this run uses only the platform task tool.",
+        'If task is not visible, discover it with tool_search(query="select:task"); then use task to delegate and collect results.',
+      ] : []),
+      ...(toolNames.has(SPECIALIST_DELEGATION_TOOL) ? [
+        'To hand an objective to a registered specialist use delegate_specialist. If it is not visible, discover it with tool_search(query="select:delegate_specialist").',
+      ] : []),
+    ] : ["Delegation is unavailable for this run. Ignore any generic instructions recommending Swarm-native subagent tools; complete the assigned work with the available tools."];
     const systemPromptSeed = this.options.seedModelContext && this.options.gatewayHistory?.length
       ? seedHistoryText(this.options.gatewayHistory) : "";
     const clarificationRule = "Ask clarification questions in a regular assistant message. Include any choices the user needs and end the turn so they can reply in chat.";

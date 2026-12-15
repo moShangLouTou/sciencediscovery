@@ -274,6 +274,8 @@ test("a parent file named for a specialist is required: a missing one rejects th
     return dispatched;
   };
   const input = await delegation();
+  const saved = await store.createSubagent(session.id, "run", input);
+  assert.equal(normalizePersistedSubagent(store.getSubagent(session.id, saved.id))?.input.specialistDelegation, true);
   // estimates.csv does not exist in the parent workspace: the call was right, the file is not there yet.
   await assert.rejects(prepareSubagentHandoff(store, session.id, "specialist-missing-input", input),
     /Required subagent input was requested but is missing from the parent workspace: estimates\.csv/);
@@ -526,6 +528,10 @@ test("mixed parent and task evidence remains pinned through planning, review and
     config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir: store.dataDir },
     enabledConnectorIds: [], sessionId: session.id, workspaceRoot: parentRoot, analysisPreflightEnabled: true,
     executePython: unused, executeShell: unused,
+    toolPolicy: { allowed: ["task"] },
+    specialists: ["builtin-code-engineer", "builtin-result-evaluator", "builtin-report-writer"].map(id => ({
+      id, name: id, description: id, enabledSkillIds: [], connectorIds: [],
+    })),
     runSubagent: async input => {
       const tasks = store.listSubagentStates(session.id, scope);
       const routed = chooseDispatch({ input, role: input.specialistId, tasks,

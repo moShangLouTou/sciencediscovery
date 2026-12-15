@@ -120,12 +120,19 @@ function strings(value: unknown, limit: number, maxLength: number): string[] {
 export function assessDelivery(task: Subagent, facts: DeliveryFacts, contract: WorkflowContract | undefined): SubagentDelivery | undefined {
   const role = task.specialistId ?? task.input.specialistId;
   const interrupted = task.status === "failed" || task.status === "timed_out";
-  if (!role || !contract?.required.includes(role) || !(task.status === "completed" || interrupted)) return undefined;
+  if (!role || !(task.status === "completed" || interrupted)) return undefined;
   const exists = (path: string) => (facts.files.get(path) ?? 0) > 0;
   const requested = [...new Set((task.input.brief?.outputRequirements ?? [])
     .map(declaredDeliverablePath).filter((path): path is string => !!path))];
   const outputs = [...facts.files].filter(([path, size]) => size > 0 && !path.startsWith("inputs/")).map(([path]) => path);
   const base = { artifacts: facts.artifacts, assessedAt: new Date().toISOString() };
+  // Ordinary delegations require only the named files, never a workflow manifest or automatic publication.
+  if (!contract?.required.includes(role)) {
+    if (!task.input.specialistDelegation || !requested.length) return undefined;
+    const files = requested.filter(exists);
+    const missing = requested.filter(path => !exists(path));
+    return { ...base, files, missing, status: missing.length ? (files.length ? "partial" : "missing") : "ready" };
+  }
   const preflight = contract.analysisPreflight;
   // A read-only phase delivers its host-validated proposal, never a file.
   if (task.input.analysisPhase === "plan" || task.input.analysisPhase === "review-plan") return undefined;

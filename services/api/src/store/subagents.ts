@@ -109,6 +109,7 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
     ...(inputSources?.length ? { inputSources } : {}),
     prompt,
     ...(specialistId ? { specialistId } : {}),
+    ...(specialistId && rawInput?.specialistDelegation === true ? { specialistDelegation: true } : {}),
     subagentType: typeof rawInput?.subagentType === "string" ? rawInput.subagentType : "general-purpose",
     ...(Array.isArray(rawInput?.tools)
       ? { tools: rawInput.tools.filter((tool): tool is string => typeof tool === "string") }

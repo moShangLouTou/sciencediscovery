@@ -587,3 +587,15 @@ test("a specialist delegation names no phase: the host selects the stage and bin
   assert.equal(implement.input.prompt, "Implement the approved grouping plan");
   assert.deepEqual(implement.input.brief?.outputRequirements, ["State the delivered paths"]);
 });
+
+test("coordinated retrieval preserves mandatory parent inputs when replacing lead instructions", async context => {
+  const retrieval = selectedWorkflowContract([{ id: "team", metadata: { execution_contract: { ...declaration,
+    required_specialist_ids: [searcher, ...declaration.required_specialist_ids], after: { ...declaration.after, [extractor]: [searcher] } } } }]);
+  assert.ok(retrieval);
+  const h = await harness(context, retrieval);
+  const input = h.controller.admit({ specialistId: searcher, specialistDelegation: true, description: "Search", prompt: "Find papers",
+    inputPaths: ["scope.csv"], brief: { goal: "Search", constraints: [], collaborationRules: [],
+      inputRequirements: ["scope.csv"], outputRequirements: ["papers.json"] } });
+  assert.deepEqual(input.brief?.inputRequirements, ["scope.csv"]);
+  assert.notEqual(input.prompt, "Find papers");
+});

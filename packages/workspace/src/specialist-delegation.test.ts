@@ -53,10 +53,13 @@ function harness(options: Options = {}) {
   return { calls, tool, properties, answer, names: tools.map((candidate) => candidate.name) };
 }
 
-test("a run without a listed specialist keeps task as the only entry and its specialist argument", () => {
+test("a run without an enabled specialist cannot select one through task", async () => {
   const run = harness();
   assert.deepEqual(run.names, ["task"]);
-  assert.ok(run.properties(run.tool("task")).includes("specialistId"), "without a specialist entry, task still reaches a specialist");
+  assert.ok(!run.properties(run.tool("task")).includes("specialistId"));
+  const result = await run.tool("task").execute("disabled", { description: "Find", prompt: "Find papers", specialistId: searcher.id });
+  assert.equal(result.isError, true);
+  assert.equal(run.calls.length, 0);
   assert.ok(!run.properties(run.tool("task")).includes("objective"));
 });
 
@@ -91,6 +94,9 @@ test("a tool policy that withholds delegate_specialist keeps the compatibility p
     const run = harness({ specialists: [searcher], toolPolicy });
     assert.deepEqual(run.names, ["task"], JSON.stringify(toolPolicy));
     assert.ok(run.properties(run.tool("task")).includes("specialistId"), "the only way to reach a specialist is not removed");
+    const denied = await run.tool("task").execute("disabled", { description: "Find", prompt: "Find papers", specialistId: engineer.id });
+    assert.equal(denied.isError, true);
+    assert.equal(run.calls.length, 0);
     const accepted = await run.tool("task").execute("compat", { description: "Search", prompt: "Find sources", specialistId: searcher.id } as never);
     assert.equal(accepted.isError, undefined);
     assert.equal(run.calls[0]?.specialistId, searcher.id);
@@ -110,6 +116,7 @@ test("an objective and deliverables become the delegation every later stage read
   const input = run.calls[0];
   assert.ok(input);
   assert.equal(input.specialistId, searcher.id);
+  assert.equal(input.specialistDelegation, true);
   assert.equal(input.prompt, "Retrieve studies of BRCA1 variants and breast cancer risk published from 2020 to 2025.\nKeep carrier and non-carrier contrasts separate.");
   // The label is for the interface; the whole objective, with its line breaks, is the instruction.
   assert.equal(input.description, "literature-searcher: Retrieve studies of BRCA1 variants and breast cancer risk…");
@@ -209,4 +216,23 @@ test("a delegation is labelled with the specialist and the first line of a long 
   assert.equal(specialistDelegationLabel("code-engineer", "word ".repeat(60).trim()).length, 80);
   assert.ok(specialistDelegationLabel("code-engineer", "word ".repeat(60)).endsWith("…"));
   assert.equal(specialistDelegationLabel("", "Analyse."), "Analyse.");
+});
+
+test("specialist deliverables must be checkable output paths and the lead sees missing files", async () => {
+  const run = harness({ specialists: [engineer] });
+  const args = { specialistId: engineer.id, objective: "Compute results" };
+  for (const value of [" ", "summary", "../result.csv", "/tmp/result.csv", "inputs/data.csv", "handoff.json",
+    "output//result.csv", "subagents/child/result.csv", "result file.csv", "x".repeat(197) + ".csv"]) {
+    const result = await run.tool(SPECIALIST_DELEGATION_TOOL).execute("invalid", { ...args, deliverables: [value] });
+    assert.equal(result.isError, true, value);
+  }
+  assert.equal(run.calls.length, 0);
+  const checked = harness({ specialists: [engineer], runSubagent: async input => ({
+    id: "child", sessionId: "session", parentTurnId: "run", createdAt: "now", input, status: "completed",
+    steps: [], maxTurns: 80, turnCount: 2, timeoutSeconds: 7200,
+    delivery: { assessedAt: "now", artifacts: [], status: "missing", files: [], missing: ["result.csv"] },
+  }) });
+  const result = await checked.tool(SPECIALIST_DELEGATION_TOOL).execute("check", { ...args, deliverables: ["result.csv"] });
+  assert.deepEqual(JSON.parse((result.content[0] as { text: string }).text).delivery,
+    { status: "missing", files: [], missing: ["result.csv"] });
 });

@@ -24,6 +24,40 @@ export function isDelegationToolName(name: string): boolean {
   return name === "task" || name === SPECIALIST_DELEGATION_TOOL;
 }
 
+/**
+ * A deliverable declaration is only trusted when it is an explicit relative
+ * file path. Free-text requirements ("a short summary", "JSON with fields …"),
+ * absolute host paths and URLs are not deliverable identities and are ignored:
+ * the Reviewer then reports completeness as unconfirmed instead of guessing.
+ *
+ * Scientific deliverables span formats no product list can enumerate (`.fasta`,
+ * `.vcf`, `.nc`, `.cif`, `.ipynb` …), so the extension is not whitelisted: a
+ * short alphanumeric suffix is enough, and a missing extension is what makes a
+ * requirement prose rather than a file.
+ */
+const DELIVERABLE_EXTENSION = /\.[A-Za-z0-9]{1,10}$/u;
+const WINDOWS_SEPARATOR = /\\/gu;
+export const MAX_DECLARED_PATH_LENGTH = 200;
+
+export function declaredDeliverablePath(requirement: string): string | undefined {
+  const trimmed = requirement.trim();
+  if (!trimmed || trimmed.length > MAX_DECLARED_PATH_LENGTH) return undefined;
+  // Free-text requirements contain spaces or prose punctuation; a deliverable is one token.
+  if (/[\s,;:()[\]{}*?<>|"'`]/u.test(trimmed)) return undefined;
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)) return undefined;
+  // An absolute host path identifies a machine location, not a task deliverable.
+  if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(trimmed)) return undefined;
+  const path = trimmed.replace(WINDOWS_SEPARATOR, "/").replace(/^\.\//u, "").replace(/^\/+/u, "").replace(/\/+$/u, "");
+  // A relative path may not climb: `outputs/../predictions.npy` is a notation,
+  // not the file the Reviewer will look for, and it never matches a real path.
+  if (!path || path.split("/").some((segment) => segment === "..")) return undefined;
+  if (!DELIVERABLE_EXTENSION.test(path)) return undefined;
+  // A bare name is allowed and matched exactly (see deliverableMatchScore): the
+  // lead Agent's root-level deliverables keep their gate, while `predictions.npy`
+  // can no longer stand in for `output/cl3/predictions.npy`.
+  return path;
+}
+
 export interface SubagentBrief {
   collaborationRules: string[];
   constraints: string[];
@@ -100,6 +134,8 @@ export interface SubagentInput {
   maxTurns?: number;
   prompt: string;
   specialistId?: string;
+  /** Set by the specialist tool, never inferred from a session preset or a legacy task. */
+  specialistDelegation?: true;
   subagentType?: string;
   timeoutSeconds?: number;
   tools?: string[] | null;

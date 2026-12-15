@@ -356,6 +356,10 @@ test("Hyperbot task tool stops repeated admission failures and lets a corrected 
     config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir: root },
     sessionId: "session", workspaceRoot: root, enabledConnectorIds: [], analysisPreflightEnabled: true,
     executePython: unused, executeShell: unused,
+    toolPolicy: { allowed: ["task"] },
+    specialists: ["engineer"].map(id => ({
+      id, name: id, description: id, enabledSkillIds: [], connectorIds: [],
+    })),
     runSubagent: async input => {
       const prepared = dispatch({ input, role: input.specialistId, contract: f.contract, scope: SCOPE,
         getTask: f.get, tasks, publishedPaths: () => [] });

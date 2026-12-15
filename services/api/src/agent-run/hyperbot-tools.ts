@@ -209,7 +209,7 @@ export async function prepareHyperbotTools(
     const hostedSkillTools = new Set(["read_skill", "read_skill_resource"]);
     // Drop SD <available_skills> and built-in specialist prose from
     // protectedInstructions: Hyperbot stages Skills for native read_skill /
-    // search_skills, and task.specialistId is the canonical specialist index.
+    // search_skills, and the specialistId parameter carries the specialist index.
     const catalog = registry.catalogSpecs().filter((tool) => !hostedSkillTools.has(tool.name)).map((tool) => {
       if ((tool.name === "run_shell" || tool.name === "read_file") && typeof tool.description === "string") {
         const description = scrubSkillFilesystemInvites(tool.description);
@@ -267,7 +267,7 @@ export async function prepareHyperbotTools(
     const names = new Set(submittedCatalog.map(({ name }) => name));
     const { systemPrompt: workspacePrompt } = composeSystemPrompt(
       { ...options, projectArtifactReadTool,
-        runContract: undefined, specialists: undefined, disclosedToolNames: eagerNames },
+        runContract: undefined, disclosedToolNames: eagerNames },
       names,
       [],
       promptSections,

@@ -400,7 +400,9 @@ export function composeSystemPrompt(
       : {}),
     ...(options.subagent ? { subagent: options.subagent } : {}),
     ...((toolNames.has("task") || toolNames.has(SPECIALIST_DELEGATION_TOOL)) && !options.subagent
-      ? { subagentOrchestration: true, ...(toolNames.has(SPECIALIST_DELEGATION_TOOL) ? { specialistEntry: true } : {}) }
+      ? { subagentOrchestration: { taskEntry: toolNames.has("task"),
+          hasSpecialists: toolNames.has(SPECIALIST_DELEGATION_TOOL) || !!options.specialists?.length },
+          ...(toolNames.has(SPECIALIST_DELEGATION_TOOL) ? { specialistEntry: true } : {}) }
       : {}),
   };
   const baseSystemPrompt = buildWorkspaceSystemPrompt(promptSkills, Boolean(options.environments), governance);

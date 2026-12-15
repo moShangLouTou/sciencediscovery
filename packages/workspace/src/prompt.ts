@@ -117,7 +117,7 @@ function clampInteger(value: number | undefined, fallback: number, minimum: numb
 function buildSubagentOrchestrationSection(options: {
   maxConcurrent?: number;
   maxTotal?: number;
-  /** Whether the model can call `delegate_specialist`; without it `task` is the only entry and also selects specialists. */
+  hasSpecialists?: boolean;
   specialistEntry?: boolean;
   /** Whether the model can call `task`. */
   taskEntry?: boolean;
@@ -126,6 +126,21 @@ function buildSubagentOrchestrationSection(options: {
   const maxTotal = clampInteger(options.maxTotal, DEFAULT_MAX_TOTAL_SUBAGENTS, 1, 50);
   // The limits count every delegation, whichever tool starts it.
   const call = options.specialistEntry ? "delegation" : "task";
+
+  const guidance: string[] = [];
+  const compatibility = !options.specialistEntry && options.hasSpecialists !== false;
+  if (options.taskEntry !== false) {
+    const task = compatibility ? "A task without specialistId" : "task";
+    guidance.push(`- ${task} runs a general subagent for work you direct. Give it a specific description and a self-contained prompt with the execution steps, relevant input paths, constraints, expected output format, and what evidence to report.`);
+  }
+  if (options.specialistEntry) {
+    guidance.push("- delegate_specialist hands an objective to a registered specialist, who decides how to do the work. Pass the specialistId, the objective (what must be answered or produced, with the user's explicit requirements stated as the user gave them) and the required deliverables. Do not add search tactics, analysis methods, source counts, review duties or deliverables that neither the user nor the selected workflow asks for.");
+  } else if (compatibility) {
+    guidance.push("- A task with specialistId hands work to a specialist who decides how to do it. State the objective (what must be answered or produced), the user's explicit requirements and the required deliverables. Do not add search tactics, analysis methods, source counts, review duties or deliverables that neither the user nor the selected workflow asks for.");
+  }
+  if (options.specialistEntry || compatibility) {
+    guidance.push(`- Use a specialist when the user asked for one, when a selected skill's workflow requires its roles, or when the work matches a specialist's description. Otherwise do the work directly${options.taskEntry === false ? "" : " or use a general subagent"}.`);
+  }
 
   return `<subagent_system>
 SUBAGENT MODE ACTIVE - DECOMPOSE, DELEGATE, SYNTHESIZE
@@ -162,20 +177,7 @@ DO NOT USE SUBAGENTS WHEN:
 - The user is asking about the conversation itself or wants a short direct answer.
 
 SUBAGENT PROMPTS:
-${
-  options.specialistEntry
-    ? [
-      ...(options.taskEntry === false ? [] : [
-        "- task runs a general subagent for work you direct. Give it a specific description and a self-contained prompt with the execution steps, relevant input paths, constraints, expected output format, and what evidence to report.",
-      ]),
-      "- delegate_specialist hands an objective to a registered specialist, who decides how to do the work. Pass the specialistId, the objective (what must be answered or produced, with the user's explicit requirements stated as the user gave them) and the required deliverables. Do not add search tactics, analysis methods, source counts, review duties or deliverables that neither the user nor the selected workflow asks for.",
-    ].join("\n")
-    : [
-      "- A task without specialistId runs a general subagent for work you direct. Give it a specific description and a self-contained prompt with the execution steps, relevant input paths, constraints, expected output format, and what evidence to report.",
-      "- A task with specialistId hands work to a specialist who decides how to do it. State the objective (what must be answered or produced), the user's explicit requirements and the required deliverables. Do not add search tactics, analysis methods, source counts, review duties or deliverables that neither the user nor the selected workflow asks for.",
-    ].join("\n")
-}
-- Use a specialist when the user asked for one, when a selected skill's workflow requires its roles, or when the work matches a specialist's description. Otherwise do the work directly${options.taskEntry === false ? "" : " or use a general subagent"}.
+${guidance.join("\n")}
 - For a long report or source package, ask the subagent to save and declare the deliverable as an Artifact, then return only its artifact ID/version, coverage, key findings, and limitations. Do not ask it to repeat the complete Markdown or source package in its final reply unless the end user explicitly needs that inline; read the Artifact with read_artifact when you need its contents.
 - Ask subagents to state failures, missing data, and uncertainty instead of guessing.
 </subagent_system>`;
@@ -291,6 +293,8 @@ export interface WorkspacePromptGovernance {
   /** Whether the model can call `delegate_specialist`. Absent means `task` is the only delegation entry. */
   specialistEntry?: boolean;
   subagentOrchestration?: boolean | {
+    taskEntry?: boolean;
+    hasSpecialists?: boolean;
     maxConcurrent?: number;
     maxTotal?: number;
   };
@@ -367,7 +371,7 @@ function buildWorkspacePromptValues(
         ...(capabilityVisible(governance, ["task"]) ? {} : { taskEntry: false }),
       }).replace(/\bread_artifact\b/g, projectArtifactReadTool)}${
         governance?.memoryGraphEnabled
-          ? "\n\nDelegation and the citation chain — if you delegate writing a user-facing output (e.g. a report) to a report-writer subagent, that subagent has the same citation-chain tools (declare_evidence, declare_claim, declare_artifact, query_graph) and runs the same flow itself. You do NOT need to declare_claim or declare_artifact on its behalf. Do not pre-declare artifacts the subagent will cite, and do not try to inject [alias] tokens into the subagent's text; the subagent declares its own claims and its own output artifact, and the chips drain onto that artifact automatically. But the report-writer runs that flow only if you make it concrete in the delegation" + (governance.specialistEntry ? " — the task prompt, or the objective when you call delegate_specialist" : "") + " — it does not infer the flow from its system prompt alone. When you delegate a report-writer, name the artifacts and evidence it should cite (by path or id) and instruct it to declare_claim for each one with [artifactN]/[evidenceN]/[sourcefileN]/[dbrecordN] aliases (sourcefileN for uploaded data files the subagent should cite — pass their file_id in cites_source_file_aliases; dbrecordN for db-search records — pass \"<source>:<identifier>\" like \"uniprot:P38398\" in cites_dbrecord_aliases), write those aliases inline in the report body, and call declare_artifact(output) last so the chips drain onto that version. Without this the report ships with plain-text references and no clickable chips."
+          ? "\n\nDelegation and the citation chain — if you delegate writing a user-facing output (e.g. a report) to a report-writer subagent, that subagent has the same citation-chain tools (declare_evidence, declare_claim, declare_artifact, query_graph) and runs the same flow itself. You do NOT need to declare_claim or declare_artifact on its behalf. Do not pre-declare artifacts the subagent will cite, and do not try to inject [alias] tokens into the subagent's text; the subagent declares its own claims and its own output artifact, and the chips drain onto that artifact automatically. But the report-writer runs that flow only if you make it concrete in the delegation" + (governance.specialistEntry ? " — the objective when you call delegate_specialist" : "") + " — it does not infer the flow from its system prompt alone. When you delegate a report-writer, name the artifacts and evidence it should cite (by path or id) and instruct it to declare_claim for each one with [artifactN]/[evidenceN]/[sourcefileN]/[dbrecordN] aliases (sourcefileN for uploaded data files the subagent should cite — pass their file_id in cites_source_file_aliases; dbrecordN for db-search records — pass \"<source>:<identifier>\" like \"uniprot:P38398\" in cites_dbrecord_aliases), write those aliases inline in the report body, and call declare_artifact(output) last so the chips drain onto that version. Without this the report ships with plain-text references and no clickable chips."
           : ""
       }`
       : "",

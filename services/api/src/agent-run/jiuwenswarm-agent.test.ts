@@ -1620,7 +1620,8 @@ test("a specialist beside task gives the model delegate_specialist and the rule 
     assert.match(sent.systemPrompt, /<subagent_system>/);
     assert.match(sent.systemPrompt, /Maximum 10 delegation calls in a single model response/);
     assert.match(sent.systemPrompt, /delegate_specialist hands an objective to a registered specialist/);
-    assert.match(sent.systemPrompt, /To hand an objective to a registered specialist use delegate_specialist instead/);
+    assert.match(sent.systemPrompt, /To hand an objective to a registered specialist use delegate_specialist/);
+    assert.doesNotMatch(sent.systemPrompt, /uses only the platform task tool/);
     assert.equal(sent.toolTimeoutSeconds, subagentCapableParentRunTimeoutMs() / 1000, "a specialist delegation keeps a call open as long as a task");
   } finally {
     await adapter.close();
@@ -3630,3 +3631,21 @@ for (const stream of [false, true]) for (const scenario of ["exact", "descriptio
     } finally { await adapter.close(); }
   });
 }
+
+test("specialist-only delegation remains discoverable without task", async () => {
+  let sent: any;
+  const adapter = await fakeAdapter(async ({ body }, response) => { sent = body; response.writeHead(200); response.end(line({ done: { finalText: "ok" } })); });
+  try {
+    await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url })(withRunSubagent({
+      toolPolicy: { allowed: ["delegate_specialist"] }, unsandboxedExecution: true,
+      specialists: [{ connectorIds: [], description: "Finds papers.", enabledSkillIds: [], id: "search", name: "Search" }],
+    })).execute("go");
+    const names = sent.tools.map((tool: { name: string }) => tool.name);
+    assert.ok(names.includes("delegate_specialist"));
+    assert.ok(!names.includes("task"));
+    assert.match(sent.systemPrompt, /select:delegate_specialist/);
+    assert.doesNotMatch(sent.systemPrompt, /Delegation is unavailable|select:task|task runs a general subagent/);
+  } finally {
+    await adapter.close();
+  }
+});

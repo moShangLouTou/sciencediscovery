@@ -35,6 +35,8 @@ import {
   SKILL_EXTENSIONS_ENVIRONMENT_VARIABLE,
   SKILL_PACKAGES_ENVIRONMENT_VARIABLE,
   SKILL_PACKAGES_PORTABLE_ROOT,
+  declaredDeliverablePath,
+  MAX_DECLARED_PATH_LENGTH,
   SPECIALIST_DELEGATION_TOOL,
   skillRootAliases,
   type ExecutionOutcome,
@@ -2784,8 +2786,8 @@ export const SPECIALIST_DELEGATION_REQUIRED_ARGUMENTS = ["specialistId", "object
 
 /**
  * Whether the model can delegate to a registered specialist through `delegate_specialist` in this run. It takes a
- * specialist to delegate to and a tool policy that keeps the tool. Where it is not available, `task` keeps its
- * `specialistId` argument, so a run never loses its only way to reach a specialist.
+ * specialist to delegate to and a tool policy that keeps the tool. If policy withholds the tool, `task` can still
+ * select a specialist from the enabled roster. An empty roster allows no explicit selection.
  */
 export function specialistDelegationAvailable(options: Pick<WorkspaceToolOptions, "specialists" | "toolPolicy">): boolean {
   return !!options.specialists?.length && filterTools([{ name: SPECIALIST_DELEGATION_TOOL }], options.toolPolicy).length > 0;
@@ -2833,17 +2835,10 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
     const specialistSummary = summarizeSpecialistsForTaskTool(options.specialists);
     const specialistLiterals = specialists.map((specialist) => Type.Literal(specialist.id));
     const available = specialistDelegationAvailable(options);
-    const specialistIdSchema = specialistSummary
-      ? Type.Union(
-        specialistLiterals as [typeof specialistLiterals[number], ...typeof specialistLiterals],
-        {
-          description: `Explicit specialist configuration (instructions, skills, connectors and runtime); omit to inherit the session specialist. Available specialists: ${specialistSummary}`,
-        },
-      )
-      : Type.String({
-        description: "Explicit specialist id; omit to inherit the session specialist.",
-        minLength: 1,
-      });
+    const specialistIdSchema = Type.Union(
+      specialistLiterals as [typeof specialistLiterals[number], ...typeof specialistLiterals],
+      { description: `Explicit specialist configuration (instructions, skills, connectors and runtime); omit to inherit the session specialist. Available specialists: ${specialistSummary}` },
+    );
     const delegationSpecialistIdSchema = Type.Union(
       specialistLiterals as [typeof specialistLiterals[number], ...typeof specialistLiterals],
       { description: `The specialist that does the work. Its instructions, skills, connectors and runtime are applied. Available specialists: ${specialistSummary}` },
@@ -2908,9 +2903,9 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
         description: "Required self-contained task instructions; description never substitutes for prompt. Put execution details here; brief, if supplied, defines acceptance criteria.",
         maxLength: 20_000, minLength: 1,
       }),
-      ...(!available ? { specialistId: Type.Optional(specialistIdSchema) } : {}),
+      ...(!available && specialists.length ? { specialistId: Type.Optional(specialistIdSchema) } : {}),
       subagent_type: Type.Optional(Type.String({
-        description: (available ? "Legacy preset or skill label; it does not select a specialist. " : "Legacy preset or skill label. Use specialistId to select a specialist. ")
+        description: (available || !specialists.length ? "Legacy preset or skill label; it does not select a specialist. " : "Legacy preset or skill label. Use specialistId to select a specialist. ")
           + "Omit this label or use general or general-purpose to apply smaller explicit max_turns and timeout_seconds. "
           + "Other labels retain at least the preset defaults and may match a scoped skill. An unknown label creates no role.",
         maxLength: 80, minLength: 1,
@@ -2932,9 +2927,9 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
         description: "What the specialist must answer or produce, with the user's explicit requirements stated as the user gave them: methods, databases, populations, time ranges, output format and citation rules. The specialist decides how to do the work, so do not prescribe search tactics, analysis steps, source counts or review duties, and do not repeat the deliverables.",
         maxLength: 20_000, minLength: 1,
       }),
-      deliverables: Type.Optional(Type.Array(Type.String({ maxLength: 1_000, minLength: 1 }), {
+      deliverables: Type.Optional(Type.Array(Type.String({ maxLength: MAX_DECLARED_PATH_LENGTH, minLength: 1 }), {
         maxItems: 18, minItems: 1,
-        description: "Files the specialist must deliver, as bare relative paths with directories (for example output/report.md); these are checked for non-empty content. Name only what the user or the selected workflow requires. A workflow with a fixed deliverable list supplies its own.",
+        description: "Files the specialist must deliver, as relative output paths with an extension and no spaces (for example output/report.md); these are checked for non-empty content. Name only what the user or the selected workflow requires. A workflow with a fixed deliverable list supplies its own.",
       })),
       inputPaths: Type.Optional(Type.Array(Type.String({
         description: "Parent workspace file the specialist needs, as a relative or /workspace/... path. Every named file must exist: a missing one rejects the handoff before the specialist starts.",
@@ -2966,6 +2961,9 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
         .map((artifact) => ({ artifact_id: artifact.id, name: artifact.name, version: artifact.currentVersion }));
       const analysisHandoff = options.analysisPreflightEnabled ? analysisTaskHandoff(subagent) : undefined;
       const summary = { ...await summarizeSubagentResult(subagent, options.saveSubagentResult), artifacts,
+        ...(subagent.delivery && subagent.input.specialistDelegation ? { delivery: {
+          status: subagent.delivery.status, files: subagent.delivery.files, missing: subagent.delivery.missing,
+        } } : {}),
         ...(advanced?.workflow !== undefined ? { workflow: advanced.workflow } : {}),
         ...(analysisHandoff ? { analysis_handoff: analysisHandoff } : {}),
         ...(subagent.handoff?.workspaceId ? { workspace_id: subagent.handoff.workspaceId } : {}),
@@ -2993,6 +2991,9 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
         const specialistId = typeof params.specialistId === "string" ? params.specialistId : undefined;
         // With the specialist entry available, `task` no longer selects a specialist: one entry, one responsibility.
         if (available && specialistId !== undefined) return invalidToolArguments(taskSpecialistArgumentMessage);
+        if (specialistId !== undefined && !specialists.some(candidate => candidate.id === specialistId)) {
+          return invalidToolArguments("Invalid task arguments: specialistId must name a specialist available in this Session.");
+        }
         const analysis: Pick<SubagentInput, "analysisPhase" | "planTaskId" | "planReviewTaskId"> = {};
         let workflow: SubagentInput["workflow"];
         if (params.workflow !== undefined) {
@@ -3059,7 +3060,20 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
             workflow = { skillId: value.skillId, profiles: value.profiles };
           }
           const objective = params.objective.trim();
-          const deliverables = (params.deliverables ?? []).map((item) => item.trim()).filter(Boolean);
+          const deliverables: string[] = [];
+          if (params.deliverables !== undefined) {
+            if (!Array.isArray(params.deliverables) || !params.deliverables.length || params.deliverables.length > 18) {
+              return invalidToolArguments("Supply 1 to 18 deliverable paths or omit deliverables.");
+            }
+            for (const item of params.deliverables) {
+              const path = typeof item === "string" ? declaredDeliverablePath(item) : undefined;
+              if (!path || path !== item.trim() || /^(?:inputs|tracks|subagents)\//u.test(path) || path === "handoff.json"
+                || path.split("/").some(segment => !segment || segment === ".")) {
+                return invalidToolArguments(`Each deliverable must be a relative output file path with an extension, no spaces and at most ${MAX_DECLARED_PATH_LENGTH} characters, for example output/report.md.`);
+              }
+              deliverables.push(path);
+            }
+          }
           const inputPaths = params.inputPaths?.map((path) => path.trim()).filter(Boolean);
           return runDelegation({
             ...(workflow ? { workflow } : {}),
@@ -3067,6 +3081,7 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
             ...(inputPaths?.length ? { inputPaths } : {}),
             ...(params.inputSources?.length ? { inputSources: params.inputSources } : {}),
             prompt: objective,
+            specialistDelegation: true,
             specialistId: specialist.id,
             // The host writes the acceptance contract: the objective is the goal, the deliverables are checked, and a named parent file is required.
             brief: {

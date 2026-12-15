@@ -235,3 +235,20 @@ test("publication reuses declarations and preserves sealed work on a missing or 
   assert.deepEqual(result.published, ["code.py", "data.csv"]);
   assert.deepEqual(result.missing, ["unavailable.md", "summary.md"]);
 });
+
+test("ordinary specialist delegations require every named output to be non-empty, independently of artifacts", () => {
+  const child = task("custom-checker", { brief: { goal: "Check", constraints: [], collaborationRules: [],
+    outputRequirements: ["result.csv", "notes.md"] } });
+  const retained = facts(["result.csv"], [{ artifactId: "other", version: 1 }]);
+  retained.files.set("notes.md", 0);
+  assert.equal(assessDelivery(child, retained, undefined), undefined, "legacy task");
+  child.input.specialistDelegation = true;
+  const partial = assessDelivery(child, retained, undefined);
+  assert.equal(partial?.status, "partial");
+  assert.deepEqual(partial?.missing, ["notes.md"]);
+  assert.deepEqual(partial?.files, ["result.csv"]);
+  assert.equal(assessDelivery(child, facts([]), undefined)?.status, "missing");
+  assert.equal(assessDelivery(child, facts(["result.csv", "notes.md"]), undefined)?.status, "ready");
+  delete child.input.brief;
+  assert.equal(assessDelivery(child, facts([]), undefined), undefined);
+});

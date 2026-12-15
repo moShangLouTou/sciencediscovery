@@ -11,13 +11,13 @@ import type { WorkflowContract } from "./workflow-contract.js";
 const REQUEST_LIMIT = 4_000;
 
 /**
- * The user's request as host-owned context for a role the active workflow requires. It is kept apart
+ * The user's request as host-owned context for a specialist delegation or a required workflow role. It is kept apart
  * from the lead's task text: the task is the lead's account of the work, this is what was asked.
  */
-export function originalRequestContext(role: string | undefined, contract: WorkflowContract | undefined, request: string): string | undefined {
-  if (!role || !contract?.required.includes(role) || !request.trim()) return undefined;
+export function originalRequestContext(role: string | undefined, contract: WorkflowContract | undefined, request: string, specialistDelegation = false): string | undefined {
+  if (!role || (!specialistDelegation && !contract?.required.includes(role)) || !request.trim()) return undefined;
   const text = request.trim();
-  const coordinated = contract.required.includes("builtin-literature-searcher") && contract.required.includes("builtin-evidence-extractor")
+  const coordinated = contract?.required.includes("builtin-literature-searcher") && contract.required.includes("builtin-evidence-extractor")
     && (role === "builtin-literature-searcher" || (role === "builtin-evidence-extractor" && contract.outputs?.has(role)));
   // Templated assignments replace a potential 20k lead prompt. Spend that space on the actual request.
   const limit = coordinated ? 20_000 : REQUEST_LIMIT;

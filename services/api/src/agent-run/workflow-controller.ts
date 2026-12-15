@@ -287,6 +287,7 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
         return { kind: "run", initiatedBy: "model", input: { ...assigned, specialistId: stage.role,
           description: search ? "Retrieve requested evidence" : "Extract requested evidence", prompt: JSON.stringify(assignment),
           brief: { goal: assignment.objective,
+            ...(assigned.brief?.inputRequirements ? { inputRequirements: assigned.brief.inputRequirements } : {}),
             outputRequirements: assignment.requiredOutputs.length ? assignment.requiredOutputs : ["Deliver a traceable source package."],
             collaborationRules: ["Report evidence gaps honestly."], constraints: assignment.acceptanceCriteria } } };
       }

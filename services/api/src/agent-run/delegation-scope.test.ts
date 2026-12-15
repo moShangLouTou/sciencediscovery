@@ -117,8 +117,10 @@ test("a research method the user did not ask for is refused; the user's own meth
     "a method the user did not name stays refused even when the user named another one");
 });
 
-test("the user's request reaches only the roles of an active workflow, apart from the lead's task", () => {
-  assert.equal(originalRequestContext(searcher, undefined, REQUEST), undefined, "no workflow is active");
+test("the user's request reaches explicit delegations and required workflow roles, apart from the lead's task", () => {
+  assert.equal(originalRequestContext(searcher, undefined, REQUEST), undefined, "a legacy task retains its own instructions");
+  assert.ok(originalRequestContext("custom-reviewer", undefined, REQUEST, true)?.endsWith(REQUEST));
+  assert.equal(originalRequestContext(undefined, undefined, REQUEST, true), undefined);
   assert.equal(originalRequestContext("custom-reviewer", contract, REQUEST), undefined, "the role is not part of the workflow");
   assert.equal(originalRequestContext(searcher, contract, "  "), undefined, "nothing was asked");
   const context = originalRequestContext(searcher, contract, `  ${REQUEST}  `)!;

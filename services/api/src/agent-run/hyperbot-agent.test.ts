@@ -1836,6 +1836,10 @@ test("Hyperbot terminates a blocked workflow instead of resolving it as an ordin
     enabledConnectorIds: [], sessionId: "session", workspaceRoot, runTimeoutMs: 5000,
     versioning: { agentId: "main", trajectoryId: "trajectory", requestExecutionId: "execution" },
     executePython: unused, executeShell: unused, analysisPreflightEnabled: true,
+    toolPolicy: { allowed: ["task"] },
+    specialists: ["engineer"].map(id => ({
+      id, name: id, description: id, enabledSkillIds: [], connectorIds: [],
+    })),
     runSubagent: async input => {
       dispatch({ input, role: input.specialistId, contract: { required: ["engineer", "reviewer"], after: new Map(),
         analysisPreflight: { engineerId: "engineer", reviewerId: "reviewer" } },

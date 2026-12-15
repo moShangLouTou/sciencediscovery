@@ -1161,6 +1161,7 @@ async function executeAgentRun(
     specialists: delegableSpecialists,
     toolPolicy: sessionSpecialist?.allowedTools === undefined ? undefined : { allowed: [...sessionSpecialist.allowedTools] },
   });
+  const taskEntry = sessionSpecialist?.allowedTools?.includes("task") ?? true;
   const delegationTool: DelegationEntry = specialistEntry ? SPECIALIST_DELEGATION_TOOL : "task";
   const initialPermissionEpoch = store.getSessionPermissionEpoch(sessionId);
   if (!initialPermissionEpoch) {
@@ -1355,7 +1356,9 @@ async function executeAgentRun(
         ? { builtinSpecialists: enabledBuiltinSpecialists.map((specialist) => ({ description: specialist.description, name: specialist.name })) }
         : {}),
       specialistEntry,
-      subagentOrchestration: { maxConcurrent: maxConcurrentSubagents },
+      subagentOrchestration: (taskEntry || specialistEntry) && {
+        maxConcurrent: maxConcurrentSubagents, hasSpecialists: delegableSpecialists.length > 0, taskEntry,
+      },
       workflowInstructions,
     },
   );
@@ -2116,6 +2119,9 @@ async function executeAgentRun(
         host: hostStep, continuationId: continuation?.id, resume: !!resume,
       });
       const specialist = resolveSubagentSpecialist(store, session.specialistId, input);
+      if (!hostStep && !resumed && input.specialistId && (!specialist || specialist.enabled === false)) {
+        throw new Error("The requested specialist is no longer available in this Session.");
+      }
       const subagentConfig = resolveSubagentConfig(input);
       // Both legs restart the turn budget of one execution. The record of a delivery resume keeps a
       // cumulative `maxTurns`; the executor is bound by this leg alone.
@@ -2704,7 +2710,7 @@ async function executeAgentRun(
               workflowDeadline ? `The whole workflow has ${Math.max(0, Math.floor((workflowDeadline - Date.now()) / 1000))} seconds left, including all remaining stages. Save verified outputs early.` : "",
               researchRoleContext(specialist?.id, specialist?.allowedTools, workflowContract),
               analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope),
-              originalRequestContext(specialist?.id, workflowContract, userRequest),
+              originalRequestContext(specialist?.id, workflowContract, userRequest, subagent.input.specialistDelegation),
               roleScopeContext(specialist?.id, workflowContract)].filter(Boolean).join("\n\n");
             const history = resumed?.contextRef
               ? closedModelContext((await versions.readRecord<{ history: AgentHistoryMessage[] }>(resumed.contextRef, "SubagentContext")).value.history) : [];
@@ -2948,14 +2954,15 @@ async function executeAgentRun(
               status: validation.resultValidation?.status === "failed" ? "failed" : "completed",
             };
             // Execution and delivery are separate facts: a task can end normally and have delivered nothing.
-            if (workflowContract?.required.includes(specialist?.id ?? "")) {
+            const requiredByWorkflow = workflowContract?.required.includes(specialist?.id ?? "");
+            if (requiredByWorkflow || (subagent.input.specialistDelegation && requestedPublications(subagent.input).length)) {
               const files = outputFiles ?? await workspaceOutputFiles(versions, subagentWorkspaceRoot, hashes);
               const prefix = `subagents/${subagent.id}/`;
               const publications = () => store.listSessionArtifactOutputs(sessionId).filter(({ artifact, version }) =>
                 artifact.currentVersion === version.version && version.sourcePath?.startsWith(prefix)
                 && hashes.get(version.sourcePath.slice(prefix.length)) === version.content.hash);
-              const publishable = (specialist && workflowContract.outputs?.has(specialist.id)
-                && !["plan", "review-plan"].includes(subagent.input.analysisPhase ?? "")) || subagent.handoff?.analysisBundle || specialist?.id === "builtin-report-writer";
+              const publishable = requiredByWorkflow && ((specialist && workflowContract?.outputs?.has(specialist.id)
+                && !["plan", "review-plan"].includes(subagent.input.analysisPhase ?? "")) || subagent.handoff?.analysisBundle || specialist?.id === "builtin-report-writer");
               const allowed = (!subagentConfig.tools || subagentConfig.tools.includes("declare_artifact"))
                 && !subagentConfig.disallowedTools?.includes("declare_artifact");
               const publication = publishable && subagent.status === "completed" && requestedPublications(subagent.input).length
@@ -3024,7 +3031,7 @@ async function executeAgentRun(
           };
           // A task that was cut off keeps what it wrote: assess it, so a resume can finish the delivery
           // instead of repeating the work. An assessment that cannot be made leaves the role to be dispatched again.
-          if (workflowContract?.required.includes(specialist?.id ?? "")) {
+          if (workflowContract?.required.includes(specialist?.id ?? "") || (subagent.input.specialistDelegation && requestedPublications(subagent.input).length)) {
             try {
               const delivery = assessDelivery(subagent, {
                 files: await workspaceOutputFiles(versions, subagentWorkspaceRoot),
