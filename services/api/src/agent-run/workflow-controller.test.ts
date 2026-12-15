@@ -13,7 +13,7 @@ import { createMcpWorkspaceTools } from "@sciencediscovery/artifact-manager";
 import { createMcpSourceRegistry } from "@sciencediscovery/mcp-sources";
 import { customMcpAdapter } from "../mcp/custom-adapter.js";
 import { normalizeCustomMcpConfig } from "../mcp/custom-servers.js";
-import { assertWorkflowProgress, createWorkflowDispatcher, WorkflowDispatchBlocked } from "./analysis-dispatch.js";
+import { advanceWorkflow, assertWorkflowProgress, createWorkflowDispatcher, WorkflowDispatchBlocked } from "./analysis-dispatch.js";
 import { executeReportCheck, reportForCheck } from "./analysis-delivery.js";
 import { SessionStore } from "../store.js";
 import { normalizePersistedSubagent } from "../store/subagents.js";
@@ -253,19 +253,23 @@ test("a delivery resume that fails is explained and the role can be dispatched a
   assert.match(state?.blockers[0]?.detail ?? "", /ended as failed while completing its delivery[\s\S]*subagent_files/);
 });
 
-test("a failing host stage stops the chain and is reported to the lead", async context => {
+test("the host recovers a failed evaluation with schema guidance before returning to the lead", async context => {
   const h = await harness(context);
   await h.put(evidence());
   for (const record of acceptedPlan()) await h.put(record);
   await h.put(implementation("impl"));
-  h.scripted.push(() => ({ status: "failed", error: "Subagent result validation failed: disposition is required" }));
-  const advanced = await h.controller.tick();
+  h.scripted.push(() => ({ status: "failed", error: "Subagent result validation failed: disposition is required",
+    resultValidation: { ...passed, status: "failed", errors: ["disposition is required"] } }),
+    () => ({ structuredResult: { disposition: "ACCEPT", findings: "" } }));
+  const advanced = await advanceWorkflow(h.controller);
   assert.ok(advanced);
-  assert.equal(advanced.executed.length, 1);
-  assert.equal(advanced.state.nextActions[0]?.kind, "evaluate_implementation");
-  const report = h.controller.report(advanced.state, advanced.executed) as { executed: Array<{ error?: string }>; next: Array<{ action: string }> };
+  assert.equal(advanced.executed.length, 2);
+  assert.match(h.inputs[1]?.prompt ?? "", /schema_validation.*schema-valid JSON.*disposition is required/);
+  assert.deepEqual(h.inputs[0]?.inputSources, h.inputs[1]?.inputSources);
+  const report = h.controller.report(advanced.state, advanced.executed) as { executed: Array<{ error?: string; failure_kind?: string }>; next: Array<{ action: string }> };
   assert.match(report.executed[0]?.error ?? "", /disposition is required/);
-  assert.equal(report.next[0]?.action, "evaluate_implementation");
+  assert.equal(report.executed[0]?.failure_kind, "schema_validation");
+  assert.equal(report.next[0]?.action, "write_report");
 });
 
 test("nothing runs beside a running task", async context => {
@@ -647,4 +651,69 @@ test("a recovered revision still requires its own independent approval before im
   assert.deepEqual(advance?.state.nextActions, [
     { kind: "implement", planTaskId: "run-2", planReviewTaskId: "run-3", automatic: false },
   ]);
+});
+
+test("the host drains bounded ticks through review recovery, structured corrections and independent approval", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  const [plan, review] = acceptedPlan();
+  assert.ok(plan && review);
+  await h.put(plan);
+  const required = ["Recalculate the interval coverage for E011", "Separate E008 and E020"];
+  h.scripted.push(
+    () => ({ status: "failed", failureCode: "MODEL_OUTPUT_LIMIT", error: "execution_failed" }),
+    () => ({ resultValidation: passed, structuredResult: { verdict: "REVISE", checks: { useful_statistics: "FAIL" },
+      required_corrections: required, optional_suggestions: ["FAIL optional"], audit_notes: ["FAIL audit"], reasons: ["legacy"] } }),
+    () => ({ resultValidation: passed, structuredResult: { normalization_rules: ["updated"] } }),
+    () => ({ resultValidation: passed, structuredResult: review.structuredResult }));
+  const controller = h.rebuild(1);
+  const advanced = await advanceWorkflow(controller);
+  assert.equal(advanced?.executed.length, 4);
+  assert.match(h.inputs[1]?.prompt ?? "", /output_limit.*compact/);
+  assert.equal(h.inputs[1]?.planTaskId, plan.id);
+  for (const correction of required) assert.ok(h.inputs[2]?.prompt.includes(correction));
+  assert.doesNotMatch(h.inputs[2]?.prompt ?? "", /optional|audit|legacy/);
+  assert.equal(h.inputs[3]?.planTaskId, "run-3");
+  assert.equal(advanced?.state.stage, "implement");
+});
+
+test("an interrupted JSON repair blocks immediately and survives task projection without a fresh planning call", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  const [plan, review] = acceptedPlan();
+  assert.ok(plan && review);
+  await h.put(plan);
+  await h.put({ ...review, structuredResult: { verdict: "REVISE", required_corrections: ["Check E011"] } });
+  h.scripted.push(() => ({ status: "failed", resultValidation: { ...passed, status: "failed", repairFailure: "timeout",
+    errors: ["field too long"] }, rawStructuredResult: '{"partial":true}', error: "field too long" }));
+  await assert.rejects(advanceWorkflow(h.controller), error => error instanceof WorkflowDispatchBlocked
+    && /repair_timeout.*field too long.*E011/.test(error.message));
+  assert.equal(h.controller.state()?.blockers[0]?.failureKind, "repair_timeout");
+  await assert.rejects(advanceWorkflow(h.rebuild(1)), WorkflowDispatchBlocked);
+  assert.equal(h.inputs.length, 1);
+});
+
+test("implementation repair recovery stays with the sealed version and is independently evaluated", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  for (const record of acceptedPlan()) await h.put(record);
+  await h.put(implementation("impl"));
+  h.scripted.push(() => ({ structuredResult: { disposition: "REPAIR", findings: "Correct the count" } }),
+    () => ({ status: "timed_out", error: "task deadline" }),
+    () => ({ handoff: handoff("repair", { analysisBundle: { checkpointId: CHECKPOINT, digest: REPAIRED, paths: PATHS } }) }),
+    () => ({ structuredResult: { disposition: "ACCEPT", findings: "" } }));
+  const advanced = await advanceWorkflow(h.controller);
+  assert.equal(advanced?.state.stage, "report");
+  assert.equal(h.inputs[2]?.planReviewTaskId, "review-1");
+  assert.match(h.inputs[2]?.prompt ?? "", /Correct the count[\s\S]*task_timeout/);
+  assert.equal(h.inputs[3]?.inputSources?.[0]?.subagentId, "run-3");
+});
+
+test("a host dispatch that cannot start stops the workflow instead of asking the lead to retrigger it", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  await h.put(acceptedPlan()[0]!);
+  h.scripted.push(() => { throw new Error("missing evidence snapshot"); });
+  await assert.rejects(advanceWorkflow(h.controller), error => error instanceof WorkflowDispatchBlocked && /missing evidence snapshot/.test(error.message));
+  assert.equal(h.inputs.length, 1);
 });

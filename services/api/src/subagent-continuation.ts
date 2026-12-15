@@ -40,7 +40,7 @@ export function reopenSubagentForContinuation(previous: Subagent): Subagent {
  * that a leg which fails validation cannot leave an older result looking current.
  */
 export function reopenSubagentForRedelivery(previous: Subagent, maxTurns: number): Subagent {
-  const { resultValidation: _validation, structuredResult: _result, rawStructuredResult: _raw, ...task } = reopenSubagentForContinuation(previous);
+  const { failureCode: _failureCode, resultValidation: _validation, structuredResult: _result, rawStructuredResult: _raw, ...task } = reopenSubagentForContinuation(previous);
   return { ...task, maxTurns: previous.turnCount + maxTurns, redeliveries: (previous.redeliveries ?? 0) + 1 };
 }
 

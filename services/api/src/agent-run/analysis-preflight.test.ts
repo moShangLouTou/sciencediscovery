@@ -464,3 +464,18 @@ test("revision context supplies the validated plan from the pinned evidence task
     assert.throws(() => planRevision(revision, f.contract, f.get, new Set()), /validated plan/);
   }
 });
+
+test("reviews separate mandatory corrections, optional suggestions and audit notes without changing the approval gate", () => {
+  const f = fixture();
+  const { reasons, ...receipt } = f.result;
+  const revised = { ...receipt, verdict: "REVISE", checks: { ...receipt.checks, population: "UNCERTAIN" },
+    required_corrections: ["Separate the affected populations"], optional_suggestions: ["Improve labels"], audit_notes: ["Checked records"] };
+  const validate = (value: unknown) => validateSubagentStructuredResult(f.reviewing.brief, JSON.stringify(value)).resultValidation?.status;
+  assert.equal(validate(revised), "passed");
+  assert.equal(validate({ ...revised, required_corrections: [] }), "failed");
+  assert.equal(validate({ ...receipt, required_corrections: revised.required_corrections }), "failed");
+  assert.equal(validate({ ...receipt, required_corrections: [] }), "passed");
+  assert.equal(validate({ ...receipt, reasons }), "passed");
+  f.review.structuredResult = { ...receipt, required_corrections: revised.required_corrections };
+  assert.throws(() => prepareAnalysisPreflight(f.implement, f.contract, "engineer", f.get, SCOPE), /not passed/);
+});

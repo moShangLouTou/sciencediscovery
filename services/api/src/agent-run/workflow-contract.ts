@@ -138,15 +138,15 @@ export interface WorkflowDelivery {
   evaluationId?: string;
 }
 
-export type WorkflowTask = Pick<Subagent, "id" | "specialistId" | "status" | "turnCount" | "parentTurnId"> & {
+export type WorkflowTask = Pick<Subagent, "id" | "specialistId" | "status" | "turnCount" | "parentTurnId" | "failureCode"> & {
   /** Bounded failure reason. */
   error?: string;
   input: Pick<Subagent["input"], "specialistId" | "analysisPhase" | "planReviewTaskId" | "planTaskId">;
   delivery?: WorkflowDelivery;
   /** Scientific decision of a validated plan review or full evaluation. */
-  decision?: { verdict?: string; checks?: Record<string, string>; reasons?: string[]; findings?: string };
+  decision?: { verdict?: string; checks?: Record<string, string>; reasons?: string[]; requiredCorrections?: string[]; findings?: string };
   redeliveries?: number;
-  resultValidation?: Pick<NonNullable<Subagent["resultValidation"]>, "status">;
+  resultValidation?: Pick<NonNullable<Subagent["resultValidation"]>, "status" | "repairFailure">;
   /** The task's own model context is saved, so a host resume continues it instead of starting over. */
   contextSaved?: boolean;
 };
@@ -166,7 +166,7 @@ const REVIEW_CHECKS = ["measure", "exposure", "population", "time_horizon", "uni
 /** ACCEPT alone is not approval: every independent scientific check must PASS. */
 export function workflowPlanAccepted(review: WorkflowTask): boolean {
   const checks = review.decision?.checks;
-  return review.decision?.verdict === "ACCEPT" && !!checks && REVIEW_CHECKS.every(check => checks[check] === "PASS");
+  return review.decision?.verdict === "ACCEPT" && !review.decision.requiredCorrections?.length && !!checks && REVIEW_CHECKS.every(check => checks[check] === "PASS");
 }
 
 function inScope(task: WorkflowTask, scope: ReadonlySet<string> | undefined): boolean {

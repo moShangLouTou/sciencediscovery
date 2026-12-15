@@ -70,6 +70,8 @@ export interface SubagentBrief {
 }
 
 export interface SubagentResultValidation {
+  /** Terminal outcome of bounded format repair, independent of the original validation error. */
+  repairFailure?: "timeout" | "failed" | "exhausted";
   errors: string[];
   schema?: JsonSchema;
   status: "failed" | "passed" | "skipped";
@@ -213,6 +215,7 @@ export interface Subagent {
   contextRef?: { pool: "agent-state"; digest: `sha256:${string}`; size: number; mediaType: string };
   createdAt: string;
   error?: string;
+  failureCode?: "MODEL_OUTPUT_LIMIT";
   finishedAt?: string;
   handoff?: SubagentHandoff;
   id: string;

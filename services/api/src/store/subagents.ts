@@ -174,10 +174,13 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
     : undefined;
   const rawUsage = isRecord(value.usage) ? value.usage : undefined;
   const rawResultValidation = isRecord(value.resultValidation) ? value.resultValidation : undefined;
-  const resultValidation = rawResultValidation
+  const resultValidation: SubagentResultValidation | undefined = rawResultValidation
     && ["failed", "passed", "skipped"].includes(String(rawResultValidation.status))
     && Array.isArray(rawResultValidation.errors)
     ? {
+        ...(rawResultValidation.status === "failed" && (rawResultValidation.repairFailure === "timeout"
+          || rawResultValidation.repairFailure === "failed" || rawResultValidation.repairFailure === "exhausted")
+          ? { repairFailure: rawResultValidation.repairFailure } : {}),
         errors: rawResultValidation.errors.filter((item): item is string => typeof item === "string"),
         ...(isRecord(rawResultValidation.schema) ? { schema: structuredClone(rawResultValidation.schema) } : {}),
         status: rawResultValidation.status as SubagentResultValidation["status"],
@@ -207,6 +210,7 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
     ...(typeof value.effectiveMaxTurns === "number" && value.effectiveMaxTurns > 0
       ? { effectiveMaxTurns: value.effectiveMaxTurns } : {}),
     ...(error ? { error } : {}),
+    ...(value.failureCode === "MODEL_OUTPUT_LIMIT" && status === "failed" ? { failureCode: value.failureCode } : {}),
     ...(finishedAt ? { finishedAt } : {}),
     ...(handoff ? { handoff } : {}),
     id: typeof value.id === "string" ? value.id : randomUUID(),

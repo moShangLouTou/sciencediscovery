@@ -4,7 +4,8 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
 import type { SessionStore } from "../store.js";
-import type { WorkflowController } from "./workflow-controller.js";
+import { automaticAction } from "./workflow-state.js";
+import type { WorkflowAdvance, WorkflowController } from "./workflow-controller.js";
 import { bindWorkflowOutputs, prepareAnalysisDelivery } from "./analysis-delivery.js";
 import { deliveryManifestRole, withDeliveryManifest } from "./delivery-contract.js";
 import { prepareAnalysisPreflight } from "./analysis-preflight.js";
@@ -134,6 +135,28 @@ export class WorkflowDispatchBlocked extends Error {
 export function assertWorkflowProgress(state: ReturnType<WorkflowController["state"]>): void {
   if (state?.stage === "blocked" && !state.activeTasks.length && !state.nextActions.length && state.blockers.length) {
     throw new WorkflowDispatchBlocked(`Workflow blocked. ${state.blockers.map(item => item.detail).join("\n")}`);
+  }
+}
+
+/** Keep bounded ticks internal while the host still owns the next action. No model turn is a scheduler. */
+export async function advanceWorkflow(controller: WorkflowController): Promise<WorkflowAdvance | undefined> {
+  const executed: Subagent[] = [];
+  const seen = new Set<string>();
+  for (;;) {
+    const current = controller.state();
+    assertWorkflowProgress(current);
+    const next = current && !current.activeTasks.length && current.nextActions.find(automaticAction);
+    if (!next) return executed.length && current ? { executed, state: current } : undefined;
+    const key = JSON.stringify(next);
+    if (seen.has(key)) throw new WorkflowDispatchBlocked(`Workflow blocked: no progress on ${next.kind}`);
+    seen.add(key);
+    try {
+      const batch = await controller.tick();
+      if (batch) executed.push(...batch.executed);
+    } catch (error) {
+      if (error instanceof Error && ("fatal" in error || error.name === "AbortError")) throw error;
+      throw new WorkflowDispatchBlocked(`Workflow blocked at ${next.kind}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 }
 

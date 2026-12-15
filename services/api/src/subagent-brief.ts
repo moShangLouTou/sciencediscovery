@@ -79,11 +79,15 @@ export function assertValidSubagentOutputSchema(value: unknown): asserts value i
   }
 }
 
-export function validateSubagentOutputValue(value: unknown, schema: JsonSchema): string[] {
+export function subagentOutputIssues(value: unknown, schema: JsonSchema): ErrorObject[] {
   assertValidSubagentOutputSchema(schema);
   const validator = ajv.compile(schema);
   if (validator(value)) return [];
-  return (validator.errors ?? []).map((error: ErrorObject) => {
+  return validator.errors ?? [];
+}
+
+export function validateSubagentOutputValue(value: unknown, schema: JsonSchema): string[] {
+  return subagentOutputIssues(value, schema).map(error => {
     const location = error.instancePath ? `$${error.instancePath}` : "$";
     return `${location} ${error.message ?? "failed validation"}`;
   });

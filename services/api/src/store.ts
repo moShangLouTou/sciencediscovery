@@ -5633,7 +5633,9 @@ export class SessionStore {
         return {
           ...(typeof result.verdict === "string" ? { verdict: result.verdict } : {}),
           ...(checks && typeof checks === "object" ? { checks: Object.fromEntries(Object.entries(checks).filter(([, value]) => typeof value === "string")) } : {}),
-          ...(Array.isArray(result.reasons) ? { reasons: result.reasons.filter((reason): reason is string => typeof reason === "string").map(reason => reason.slice(0, 1500)).slice(0, 12) } : {}),
+          ...(Array.isArray(result.required_corrections)
+            ? { requiredCorrections: result.required_corrections.filter((item): item is string => typeof item === "string").slice(0, 12).map(item => item.slice(0, 1500)) }
+            : Array.isArray(result.reasons) ? { reasons: result.reasons.filter((reason): reason is string => typeof reason === "string").map(reason => reason.slice(0, 1500)).slice(0, 12) } : {}),
         };
       }
       return !task.input.analysisPhase && typeof result.findings === "string" ? { findings: result.findings.slice(0, 6000) } : undefined;
@@ -5643,7 +5645,8 @@ export class SessionStore {
         specialistId: task.specialistId, input: { specialistId: task.input.specialistId, analysisPhase: task.input.analysisPhase, planTaskId: task.input.planTaskId, planReviewTaskId: task.input.planReviewTaskId },
         status: task.status, turnCount: task.turnCount,
         ...(task.error ? { error: task.error.slice(0, 300) } : {}),
-        ...(task.resultValidation ? { resultValidation: { status: task.resultValidation.status } } : {}),
+        ...(task.failureCode ? { failureCode: task.failureCode } : {}),
+        ...(task.resultValidation ? { resultValidation: { status: task.resultValidation.status, ...(task.resultValidation.repairFailure ? { repairFailure: task.resultValidation.repairFailure } : {}) } } : {}),
         ...(task.redeliveries !== undefined ? { redeliveries: task.redeliveries } : {}),
         ...(task.contextRef && !task.interruptedByRestart ? { contextSaved: true } : {}),
         ...(decision(task) ? { decision: decision(task) } : {}),

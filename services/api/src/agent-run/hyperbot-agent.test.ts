@@ -1484,6 +1484,7 @@ test("Hyperbot reports the final model output limit even when the worker only re
   }).execute("Report the sample.");
   try {
     await assert.rejects(run("cut"), {
+      code: "MODEL_OUTPUT_LIMIT",
       message: "The model reached its output limit before completing the response (finish_reason=length, output_tokens=16384).",
     });
     recover = true;

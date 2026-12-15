@@ -207,6 +207,7 @@ test("exhausted plan revisions and repair rounds become blockers instead of anot
     plan("plan-3"), review("review-3", "plan-3", "REVISE", ["singleton groups only"])]);
   assert.deepEqual(exhaustedPlans?.nextActions, []);
   assert.equal(exhaustedPlans?.blockers[0]?.kind, "plan_attempts_exhausted");
+  assert.equal(exhaustedPlans?.blockers[0]?.failureKind, "scientific_revision");
   const rounds = [ready("search", searcher), ready("extract", extractor), plan("plan-1"), review("review-1", "plan-1", "ACCEPT")];
   const first = implementation("impl-1", "plan-1", "review-1");
   const second = implementation("impl-2", "plan-1", "review-1");
@@ -272,6 +273,10 @@ test("a dedicated checker must verify this writer's version and gets one targete
   const unverified = task("transport", checker, { status: "failed", error: "deliverable_check reported missing sections (Results)" });
   assert.equal(next([report, unverified])?.stage, "signoff");
   assert.equal(next([report, failed])?.stage, "report_correction");
+  const interrupted = task("interrupted", writer, { status: "timed_out", error: "writer deadline" });
+  const blocker = next([report, failed, interrupted])?.blockers[0];
+  assert.equal(blocker?.taskId, interrupted.id);
+  assert.equal(blocker?.failureKind, "task_timeout");
   assert.equal(next([report, failed, revision])?.stage, "signoff");
   assert.equal(next([report, failed, revision, { ...failed, id: "second", delivery: { audit: { ...audit, writerId: revision.id, missing: ["Results"] } } }])?.stage, "blocked");
 });

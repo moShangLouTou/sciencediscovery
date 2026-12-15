@@ -19,7 +19,11 @@ export const WORKFLOW_REDELIVERY_MAX_TURNS = 20;
 export type WorkflowBlockerKind = "plan_attempts_exhausted" | "repair_rounds_exhausted" | "evaluation_blocked"
   | "evidence_insufficient" | "delivery_incomplete" | "task_failed";
 
+export type WorkflowFailureKind = "scientific_revision" | "output_limit" | "schema_validation" | "repair_timeout"
+  | "repair_failed" | "task_timeout" | "cancelled" | "execution_failure";
+
 export interface WorkflowBlocker {
+  failureKind?: WorkflowFailureKind;
   kind: WorkflowBlockerKind;
   detail: string;
   role?: string;
@@ -27,7 +31,7 @@ export interface WorkflowBlocker {
 }
 
 /** `automatic` stages need no model-authored objective; the host can run them as soon as they are the next step. */
-export type WorkflowAction =
+export type WorkflowAction = { recovery?: { taskId: string; kind: WorkflowFailureKind; detail: string } } & (
   | { kind: "dispatch"; role: string }
   | { kind: "verify_report"; role: string; writerId: string }
   | { kind: "correct_report"; role: string; writerId: string; reason: string }
@@ -35,10 +39,10 @@ export type WorkflowAction =
   | { kind: "implement"; planTaskId: string; planReviewTaskId: string; automatic: boolean }
   | { kind: "write_report"; role: string; implementationId: string; digest: string; evaluationId: string }
   | { kind: "review_plan"; planTaskId: string }
-  | { kind: "revise_plan"; planTaskId: string; reasons: string[]; previousFailure?: string; reviewTaskId?: string; evaluationId?: string }
+  | { kind: "revise_plan"; planTaskId: string; reasons: string[]; reviewTaskId?: string; evaluationId?: string }
   | { kind: "evaluate_implementation"; implementationId: string; digest: string; files: number }
   | { kind: "repair_implementation"; implementationId: string; evaluationId: string; planTaskId: string; planReviewTaskId: string; findings: string }
-  | { kind: "redeliver"; taskId: string; role: string; missing: string[]; interrupted?: string };
+  | { kind: "redeliver"; taskId: string; role: string; missing: string[]; interrupted?: string });
 
 export interface WorkflowState {
   /** Compact label such as `implementation_sealed`, or `complete` once every required role has delivered. */
@@ -73,9 +77,33 @@ export function automaticAction(action: WorkflowAction): boolean {
 type Phase = Subagent["input"]["analysisPhase"];
 interface StageResult { actions: WorkflowAction[]; blockers: WorkflowBlocker[] }
 
+/** Decode older gateway records at this boundary. Validation and repair outcomes have their own fields. */
+export function workflowFailure(task: Pick<WorkflowTask, "status" | "error" | "failureCode" | "resultValidation">): WorkflowFailureKind {
+  if (task.status === "cancelled") return "cancelled";
+  if (task.resultValidation?.repairFailure === "timeout") return "repair_timeout";
+  if (task.resultValidation?.repairFailure) return "repair_failed";
+  if (task.resultValidation?.status === "failed") return "schema_validation";
+  if (task.status === "timed_out") return "task_timeout";
+  if (task.failureCode === "MODEL_OUTPUT_LIMIT" || /finish_reason=length|reached its output limit/i.test(task.error ?? "")) return "output_limit";
+  return "execution_failure";
+}
+
 function taskFailed(role: string, task: WorkflowTask, label: string): WorkflowBlocker {
-  return { kind: "task_failed", role, taskId: task.id,
-    detail: `${label} task ${task.id} ended as ${task.status}${task.error ? `: ${task.error.slice(0, 300)}` : "."} Inspect its retained files before trying again.` };
+  const failureKind = workflowFailure(task);
+  return { kind: "task_failed", failureKind, role, taskId: task.id,
+    detail: `${label} task ${task.id} stopped (${failureKind}): ${task.error?.slice(0, 300) || task.status}. Retained outputs remain available.` };
+}
+
+/** A failed format repair already spent the local recovery budget. Never replay its evidence work. */
+function schedule(stage: StageResult, action: WorkflowAction, failures: WorkflowTask[], role: string, label: string, limit = MAX_AUTOMATIC_FAILURES) {
+  const last = failures.at(-1);
+  if (!last) { stage.actions.push(action); return; }
+  const kind = workflowFailure(last);
+  if (failures.length >= limit || kind === "cancelled" || kind === "repair_timeout" || kind === "repair_failed") {
+    stage.blockers.push(taskFailed(role, last, label));
+    return;
+  }
+  stage.actions.push({ ...action, recovery: { taskId: last.id, kind, detail: last.error?.slice(0, 300) || last.status } });
 }
 
 /** Prefer explicit corrections, retaining unlabelled feedback from older reviewers when no checks are labelled. */
@@ -83,7 +111,7 @@ function reviewCorrections(reasons: string[]): string[] {
   const relevant = reasons.filter(reason => reason.trim() && !/^(?:\[audit\]|(?:further )?non[- ]blocking\b|optional\b)/i.test(reason.trim()));
   const explicit = (reason: string) => /\b(?:FAIL|UNCERTAIN|required correction|must fix)\b/i.test(reason);
   const corrections = relevant.filter(explicit);
-  return corrections.length ? corrections : relevant.length ? relevant : reasons;
+  return corrections.length ? corrections : relevant;
 }
 
 /** Grouping plan, independent review, implementation, full evaluation and its repair loop form one lineage. */
@@ -98,34 +126,38 @@ function analysisStage(contract: WorkflowContract, tasks: readonly WorkflowTask[
   const plans = of(config.engineerId, "plan").filter(validated);
   const plan = plans.at(-1);
   if (!plan) {
-    if (attempts.failed >= 3) blockers.push(taskFailed(config.engineerId, of(config.engineerId, "plan").findLast(ended)!, "grouping plan"));
-    else actions.push({ kind: "plan" });
+    schedule({ actions, blockers }, { kind: "plan" }, of(config.engineerId, "plan").filter(ended), config.engineerId, "grouping plan", 3);
     return { actions, blockers };
   }
   const planReviews = of(config.reviewerId, "review-plan").filter(task => ended(task) && task.input.planTaskId === plan.id);
   const review = planReviews.filter(validated).at(-1);
   if (!review) {
     const failed = planReviews.filter(task => !validated(task));
-    if (failed.length >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.reviewerId, failed.at(-1)!, "plan review"));
-    else actions.push({ kind: "review_plan", planTaskId: plan.id });
+    schedule({ actions, blockers }, { kind: "review_plan", planTaskId: plan.id }, failed, config.reviewerId, "plan review");
     return { actions, blockers };
   }
   function revise(previous: WorkflowTask, reviewed: WorkflowTask, reasons: string[], evaluationId?: string): StageResult {
-    const corrections = reviewCorrections(reasons);
-    const detail = corrections.length ? ` Latest findings: ${corrections.join(" ").slice(0, 1500)}` : "";
+    const required = reviewed.decision?.requiredCorrections;
+    const corrections = evaluationId ? [...reasons] : required?.length ? [...required] : reviewCorrections(reasons);
+    if (!corrections.length) {
+      for (const [name, status] of Object.entries(reviewed.decision?.checks ?? {})) {
+        if (status !== "PASS") corrections.push(`${name}: ${status}`);
+      }
+    }
+    const perItem = Math.floor(1500 / Math.max(1, corrections.length));
+    const details = corrections.map(item => item.length > perItem ? item.slice(0, perItem - 1) + "…" : item);
     const failures = tasks.slice(tasks.indexOf(previous) + 1).filter(task => workflowRole(task) === config.engineerId
       && task.input.analysisPhase === "plan" && ended(task) && !validated(task));
-    const last = failures.at(-1);
-    if (last && (failures.length >= MAX_AUTOMATIC_FAILURES || attempts.failed >= 3)) {
-      blockers.push({ kind: "task_failed", role: config.engineerId, taskId: last.id,
-        detail: `Grouping plan generation failed (${attempts.failed} failed attempts, ${plans.length} validated plans). Latest failure: ${last.error?.slice(0, 300) || last.status}.${detail}` });
-    } else if (plans.length >= 3 || attempts.failed >= 3) {
-      blockers.push({ kind: "plan_attempts_exhausted", role: config.engineerId,
-        detail: `Grouping plan limit reached (${plans.length} validated plans, ${attempts.failed} failed attempts).${detail}` });
+    if (plans.length >= 3) {
+      blockers.push({ kind: "plan_attempts_exhausted", failureKind: "scientific_revision", role: config.engineerId,
+        detail: `Grouping plan limit reached (${plans.length} validated plans, ${attempts.failed} failed attempts).` });
     } else {
-      actions.push({ kind: "revise_plan", planTaskId: previous.id, reviewTaskId: reviewed.id, reasons: corrections,
-        ...(evaluationId ? { evaluationId } : {}), ...(last ? { previousFailure: last.error?.slice(0, 300) || last.status } : {}) });
+      schedule({ actions, blockers }, { kind: "revise_plan", planTaskId: previous.id, reviewTaskId: reviewed.id,
+        reasons: corrections, ...(evaluationId ? { evaluationId } : {}) }, failures, config.engineerId, "Grouping plan generation",
+        attempts.failed >= 3 ? 1 : MAX_AUTOMATIC_FAILURES);
     }
+    const blocker = blockers.at(-1);
+    if (blocker && details.length) blocker.detail += ` Latest findings: ${details.join(" ")}`;
     return { actions, blockers };
   }
   if (!workflowPlanAccepted(review)) return revise(plan, review, review.decision?.reasons ?? []);
@@ -135,9 +167,9 @@ function analysisStage(contract: WorkflowContract, tasks: readonly WorkflowTask[
   if (!sealed || !digest) {
     // A first implementation gets its objective from the model. After REPLAN the earlier objective still applies.
     const automatic = of(config.engineerId, "implement").some(delivered);
-    const failed = lineage.filter(task => !delivered(task)).length;
-    if (automatic && failed >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.engineerId, lineage.at(-1)!, "implementation"));
-    else actions.push({ kind: "implement", planTaskId: plan.id, planReviewTaskId: review.id, automatic });
+    const failed = lineage.filter(task => !delivered(task));
+    schedule({ actions, blockers }, { kind: "implement", planTaskId: plan.id, planReviewTaskId: review.id, automatic },
+      failed, config.engineerId, "implementation");
     return { actions, blockers };
   }
   const evaluations = of(config.reviewerId, undefined).filter(task => ended(task)
@@ -147,22 +179,20 @@ function analysisStage(contract: WorkflowContract, tasks: readonly WorkflowTask[
   if (!decision || !disposition) {
     // An evaluation that ended without a readable disposition decided nothing; it is a failed attempt.
     const failed = evaluations.filter(task => !delivered(task) || !task.delivery?.disposition);
-    if (failed.length >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.reviewerId, failed.at(-1)!, "full result evaluation"));
-    else actions.push({ kind: "evaluate_implementation", implementationId: sealed.id, digest,
-      files: sealed.delivery?.fileCount ?? sealed.delivery?.files?.length ?? 0 });
+    schedule({ actions, blockers }, { kind: "evaluate_implementation", implementationId: sealed.id, digest,
+      files: sealed.delivery?.fileCount ?? sealed.delivery?.files?.length ?? 0 }, failed, config.reviewerId, "full result evaluation");
     return { actions, blockers };
   }
   const findings = decision.decision?.findings ?? "";
   switch (disposition) {
     case "REPAIR": {
       const rounds = of(config.reviewerId, undefined).filter(task => delivered(task) && task.delivery?.disposition === "REPAIR").length;
-      const failedRepairs = lineage.filter(task => !delivered(task)).length;
+      const failedRepairs = lineage.slice(lineage.indexOf(sealed) + 1).filter(task => !delivered(task));
       if (rounds >= WORKFLOW_MAX_REPAIR_ROUNDS) {
         blockers.push({ kind: "repair_rounds_exhausted", role: config.reviewerId, taskId: decision.id,
           detail: `${rounds} repair rounds did not produce an accepted analysis. Latest findings: ${findings.slice(0, 1500)}` });
-      } else if (failedRepairs >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(config.engineerId, lineage.at(-1)!, "implementation repair"));
-      else actions.push({ kind: "repair_implementation", implementationId: sealed.id, evaluationId: decision.id,
-        planTaskId: plan.id, planReviewTaskId: review.id, findings });
+      } else schedule({ actions, blockers }, { kind: "repair_implementation", implementationId: sealed.id, evaluationId: decision.id,
+        planTaskId: plan.id, planReviewTaskId: review.id, findings }, failedRepairs, config.engineerId, "implementation repair");
       return { actions, blockers };
     }
     case "REPLAN":
@@ -227,11 +257,11 @@ export function deriveWorkflowState(contract: WorkflowContract | undefined, task
       const missing = last?.delivery?.audit?.missing;
       if (last && missing?.length && last.delivery?.audit?.writerId === writer.id) {
         const revisions = tasks.filter(task => workflowRole(task) === "builtin-report-writer" && delivered(task));
-        const attempted = tasks.slice(tasks.indexOf(writer) + 1).some(task => workflowRole(task) === "builtin-report-writer");
-        if (revisions.length >= 2 || attempted) blockers.push(taskFailed(role, last, "report correction"));
+        const attempted = tasks.slice(tasks.indexOf(writer) + 1).findLast(task => workflowRole(task) === "builtin-report-writer");
+        if (attempted) blockers.push(taskFailed("builtin-report-writer", attempted, "report correction"));
+        else if (revisions.length >= 2) blockers.push(taskFailed(role, last, "report signoff"));
         else actions.push({ kind: "correct_report", role: "builtin-report-writer", writerId: writer.id, reason: JSON.stringify({ missingSections: missing }) });
-      } else if (last && failures.length >= MAX_AUTOMATIC_FAILURES) blockers.push(taskFailed(role, last, "report signoff"));
-      else actions.push({ kind: "verify_report", role, writerId: writer.id });
+      } else schedule({ actions, blockers }, { kind: "verify_report", role, writerId: writer.id }, failures, role, "report signoff");
       continue;
     }
     const stopped = (task: WorkflowTask) => task.status !== "completed" && task.status !== "running";

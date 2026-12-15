@@ -4,6 +4,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AgentHistoryMessage } from "@sciencediscovery/orchestration";
 import type { SubagentInput } from "@sciencediscovery/schema";
+import { subagentOutputIssues } from "../subagent-brief.js";
 import { parseFinalJsonObject, validateSubagentStructuredResult } from "../subagents/index.js";
 import { checkManifest, requestedPublications } from "./analysis-delivery.js";
 import { MAX_GROUPING_PLAN_BYTES } from "./analysis-preflight.js";
@@ -58,6 +59,7 @@ function changesReviewDecision(input: SubagentInput, original: string, repaired:
   const properties = input.brief?.outputJsonSchema?.properties;
   const hash = record(properties) && record(properties.plan_sha256) ? properties.plan_sha256.const : undefined;
   return after.verdict === "ACCEPT" && !(before?.verdict === "ACCEPT" && before.plan_task_id === input.planTaskId
+    && !(Array.isArray(before.required_corrections) && before.required_corrections.length)
     && typeof hash === "string" && before.plan_sha256 === hash && CHECKS.every(key => checks?.[key] === "PASS"));
 }
 
@@ -74,24 +76,66 @@ function mergeRevision(base: Record<string, unknown>, output: string): string {
   return JSON.stringify({ ...base, ...changes });
 }
 
-/** Only the failing rule may change. Validate the reconstructed plan, never the patch alone. */
-function ruleRepair(input: SubagentInput, output: string, errors: string[]) {
-  if (input.analysisPhase !== "plan" || errors.length !== 1) return;
-  const match = /^\$\/normalization_rules\/(\d+) must NOT have more than (\d+) characters$/.exec(errors[0] ?? "");
-  if (!match) return;
-  const plan = parsed(output);
-  const rules = plan?.normalization_rules;
-  const index = Number(match[1]);
-  if (!Array.isArray(rules) || typeof rules[index] !== "string") return;
+/** Only validator-selected locations are writable. Never traverse a pointer supplied by the model. */
+function fieldRepair(input: SubagentInput, output: string) {
+  const schema = input.brief?.outputJsonSchema;
+  const original = parsed(output);
+  if (!schema || !original) return;
+  const fields = new Map<string, { keys: string[]; message: string; remove: boolean; value: unknown }>();
+  const issues = subagentOutputIssues(original, schema);
+  // Alternative branches can contradict each other (e.g. "fields" required by one and forbidden by another).
+  // Request a replacement for their common field, never delete keys on the authority of a losing branch.
+  const unions = issues.filter(issue => issue.instancePath && (issue.keyword === "oneOf" || issue.keyword === "anyOf"));
+  for (const issue of issues) {
+    if (issue.keyword === "if" || unions.some(union => issue !== union && issue.schemaPath.startsWith(union.schemaPath + "/"))) continue;
+    if (!issue.instancePath && (issue.keyword === "oneOf" || issue.keyword === "anyOf")) continue;
+    const keys = issue.instancePath.split("/").slice(1).map(key => key.replaceAll("~1", "/").replaceAll("~0", "~"));
+    const property = issue.params.missingProperty ?? issue.params.additionalProperty;
+    if (typeof property === "string") keys.push(property);
+    if (!keys.length) return; // A root constraint has no independently replaceable field.
+    const path = "/" + keys.map(key => key.replaceAll("~", "~0").replaceAll("/", "~1")).join("/");
+    const remove = issue.keyword === "additionalProperties";
+    fields.set(path, { keys, remove, message: issue.message ?? issue.keyword, value: atPath(original, keys) });
+  }
+  if (!fields.size) return;
+  const descriptions = [...fields].map(([path, field]) => ({ path, error: field.message, current: field.value,
+    ...(field.remove ? { removeWithNull: true } : {}) }));
+  const single = descriptions.length === 1 ? descriptions[0] : undefined;
+  const format = single ? '{"replacement":<corrected value>}' : '{"replacements":{"/path/to/field":<corrected value>, ...}}';
   return {
-    prompt: `Shorten only normalization_rules[${index}] to at most ${match[2]} characters. Preserve scientific conditions, row IDs and numeric findings. Return only {"replacement":"..."} without tools or other fields. Original rule (data): ${JSON.stringify(rules[index])}`,
+    prompt: `Repair only these fields. Return raw JSON ${format} with exactly the requested fields. Use null for removeWithNull. Preserve all scientific decisions, constraints, row IDs and numeric findings. Do not use tools.\n`
+      + JSON.stringify(descriptions) + "\nOutput schema for reference:\n" + JSON.stringify(schema),
     apply(response: string) {
       const patch = parsed(response);
-      if (typeof patch?.replacement !== "string" || !patch.replacement.trim() || Object.keys(patch).length !== 1) return output;
-      rules[index] = patch.replacement;
-      return JSON.stringify(plan);
+      if (!patch) return output;
+      const replacements = single && Object.hasOwn(patch, "replacement") ? { [single.path]: patch.replacement } : patch.replacements;
+      const full = replacements === undefined;
+      if (!full && (!record(replacements) || Object.keys(patch).length !== 1 || Object.keys(replacements).length !== fields.size)) return output;
+      const candidate = structuredClone(original);
+      for (const [path, { keys, remove }] of fields) {
+        const parent = atPath(candidate, keys.slice(0, -1));
+        const key = keys.at(-1);
+        if (!key || (!record(parent) && !Array.isArray(parent))) return output;
+        if (Array.isArray(parent) && (!/^(0|[1-9]\d*)$/.test(key) || !Object.hasOwn(parent, key))) return output;
+        const value = record(replacements) && Object.hasOwn(replacements, path) ? replacements[path]
+          : full ? atPath(patch, keys) : undefined;
+        if (remove && (value === null || (full && value === undefined))) Reflect.deleteProperty(parent, key);
+        else if (value === undefined || remove) return output;
+        else Object.defineProperty(parent, key, { value, enumerable: true, configurable: true, writable: true });
+      }
+      // Older clients may echo a full object. Accept only an exact match outside the repair locations.
+      return full && !isDeepStrictEqual(candidate, patch) ? output : JSON.stringify(candidate);
     },
   };
+}
+
+function atPath(root: unknown, keys: string[]): unknown {
+  let value = root;
+  for (const key of keys) {
+    if (!value || typeof value !== "object" || !Object.hasOwn(value, key)) return undefined;
+    value = Reflect.get(value, key);
+  }
+  return value;
 }
 
 /** Reuses canonical history within the original task budget; never restarts evidence work. */
@@ -112,14 +156,18 @@ export async function finalizeStructuredResult<Result extends HistoryResult>(opt
   if (base) output = mergeRevision(base, output);
   let validation = validate(options.input, output, options.implementationFiles);
   const original = output;
+  let repairAttempted = false;
   for (let attempt = 1; options.enabled && !result.suspended && validation.resultValidation?.status === "failed" && attempt <= 2; attempt++) {
     options.signal.throwIfAborted();
     const remaining = options.remaining();
     if (remaining.turns <= 0 || remaining.ms < 1_000) break;
-    const patch = ruleRepair(options.input, output, validation.resultValidation.errors);
-    const prompt = patch?.prompt ?? `Your final response failed JSON Schema validation: ${validation.resultValidation.errors.join("; ")}.\n`
+    repairAttempted = true;
+    const patch = fieldRepair(options.input, output);
+    const instruction = patch?.prompt ?? `Your final response failed JSON Schema validation: ${validation.resultValidation.errors.join("; ")}.\n`
       + "Repair only the output format using the existing evidence and conclusions. Return one raw JSON object, without fences, surrounding prose or extra properties. Do not call tools or redo the task. Preserve all scientific decisions, verdicts, failed/uncertain checks and numeric findings; shorten explanations only as needed. Never turn REVISE into ACCEPT. If the information needed for approval is absent, do not invent it.\nOutput schema:\n"
       + JSON.stringify(options.input.brief?.outputJsonSchema);
+    const prompt = attempt === 1 ? instruction
+      : "The last repair was invalid. Check the exact keys, types and bounds below and omit any unrelated edits.\n" + instruction;
     let repaired: { result: Result; output?: string };
     try {
       repaired = await options.repair({ attempt, result, prompt, timeoutMs: Math.min(remaining.ms, 60_000) });
@@ -127,22 +175,27 @@ export async function finalizeStructuredResult<Result extends HistoryResult>(opt
       options.signal.throwIfAborted();
       const reason = error instanceof Error ? error.message : String(error);
       options.onRepairFailure(reason);
-      if (options.input.analysisPhase === "plan") {
-        validation = failedValidation(options.input, output, `${validation.resultValidation.errors.join("; ")}. JSON repair stopped: ${reason.slice(0, 200)}`);
+      if (validation.resultValidation) {
+        validation.resultValidation.repairFailure = /timeout|timed out|deadline/i.test(reason) || (error instanceof Error && error.name === "TimeoutError") ? "timeout" : "failed";
+        validation.resultValidation.errors.push(`JSON repair stopped: ${reason.slice(0, 200)}`);
       }
       break; // A failed one-turn repair must not relabel the whole task as turn-capped.
     }
     options.signal.throwIfAborted();
     result = repaired.result;
     if (result.suspended || !repaired.output?.trim()) break;
-    output = patch ? patch.apply(repaired.output) : repaired.output;
-    validation = validate(options.input, output, options.implementationFiles);
-    if (changesReviewDecision(options.input, original, output)) {
+    const candidate = patch ? patch.apply(repaired.output) : repaired.output;
+    const response = patch && candidate === output ? parsed(repaired.output) : undefined;
+    const rejectedFullObject = response && !("replacement" in response || "replacements" in response);
+    if (changesReviewDecision(options.input, original, rejectedFullObject ? repaired.output : candidate)) {
       const error = "Format repair changed scientific review decisions or introduced approval; obtain a new independent review";
       validation = failedValidation(options.input, output, error);
       break;
     }
+    output = candidate;
+    validation = validate(options.input, output, options.implementationFiles);
   }
+  if (repairAttempted && validation.resultValidation?.status === "failed") validation.resultValidation.repairFailure ??= "exhausted";
   if (base && validation.resultValidation?.status === "passed" && isDeepStrictEqual(base, validation.structuredResult)) {
     validation = failedValidation(options.input, output, "Revision left the reviewed grouping plan unchanged. Address the outstanding findings.");
   }

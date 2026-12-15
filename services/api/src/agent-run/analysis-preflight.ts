@@ -45,7 +45,7 @@ const PLAN_SCHEMA: JsonSchema = {
 };
 
 const PLAN_INSTRUCTIONS = "Read representative rows from the delivered evidence. Return a compact grouping proposal, not analysis code. Map the five dimensions to source or explicitly proposed normalized columns (or justify not_applicable). Document derivations in normalization_rules and show projected representative values with actual source-row locators. State minimum group size, singleton handling and correlated-study handling. Check whether the proposed keys over-split the evidence so that no useful descriptive groups remain. A legitimate evidence gap is preferable to combining unlike exposures or horizons. Target 12000 UTF-8 bytes; the hard limit is 16000 bytes. Do not remove scientific conditions merely to shorten the proposal.";
-const REVIEW_INSTRUCTIONS = "Independently inspect the proposed grouping against the delivered evidence before full coding. Spot-check actual exposure/contrast, horizons, populations, metric units, observation dependence, and whether over-specific keys leave only singletons. ACCEPT requires every check to PASS. Useful statistics may explicitly be unavailable when evidence cannot support comparable groups; never force pooling. Return REVISE with only minimal concrete corrections for failed or uncertain checks. Start each reason with the failed check name and FAIL or UNCERTAIN. Omit passed checks, audit narration and optional suggestions. Do not re-extract all studies or review implementation code.";
+const REVIEW_INSTRUCTIONS = "Independently inspect the proposed grouping against the delivered evidence before full coding. Spot-check actual exposure/contrast, horizons, populations, metric units, observation dependence, and whether over-specific keys leave only singletons. ACCEPT requires every check to PASS. Useful statistics may explicitly be unavailable when evidence cannot support comparable groups; never force pooling. Return required_corrections with only the minimum concrete changes for failed or uncertain checks, including check names and affected rows. Use an empty array on ACCEPT. Keep optional suggestions and audit notes separate in optional_suggestions and audit_notes. Omit them unless essential. The reasons field is for older clients only. Do not re-extract all studies or review implementation code.";
 
 function record(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -187,7 +187,7 @@ export function prepareAnalysisPreflight(input: SubagentInput, contract: Workflo
   if (review) {
     const result = review.structuredResult;
     const checks = record(result) && record(result.checks) ? result.checks : undefined;
-    if (!record(result) || result.verdict !== "ACCEPT" || result.plan_task_id !== plan.id || result.plan_sha256 !== digest
+    if (!record(result) || result.verdict !== "ACCEPT" || (Array.isArray(result.required_corrections) && result.required_corrections.length) || result.plan_task_id !== plan.id || result.plan_sha256 !== digest
       || CHECKS.some(check => checks?.[check] !== "PASS")) {
       throw new Error("Grouping plan has not passed independent scientific review; repair the plan and obtain a new review before implementation");
     }
@@ -211,12 +211,18 @@ export function prepareAnalysisPreflight(input: SubagentInput, contract: Workflo
         || receipts.some(receipt => !receivedEvidence(existing, receipt))) continue;
       throw new Error(`This exact plan and evidence already have a validated review: planReviewTaskId="${existing.id}", planTaskId="${plan.id}", verdict=${existing.structuredResult.verdict}. Reuse that result; ACCEPT permits implementation, REVISE requires a corrected plan. Do not re-review unchanged inputs. After full evaluation, repair the implementation's reported defects without returning to plan review unless the scientific plan changes.`);
     }
+    const notes = { type: "array", maxItems: 12, items: reasonText };
     const schema: JsonSchema = { type: "object", additionalProperties: false,
-      required: ["plan_task_id", "plan_sha256", "verdict", "checks", "reasons"], properties: {
+      required: ["plan_task_id", "plan_sha256", "verdict", "checks"],
+      anyOf: ["required_corrections", "reasons"].map(key => ({ properties: { [key]: true }, required: [key] })),
+      if: { properties: { verdict: { const: "ACCEPT" } } },
+      then: { properties: { required_corrections: { type: "array", maxItems: 0 } } },
+      else: { properties: { required_corrections: { type: "array", minItems: 1 } } },
+      properties: {
         plan_task_id: { const: plan.id }, plan_sha256: { const: digest }, verdict: { enum: ["ACCEPT", "REVISE"] },
         checks: { type: "object", additionalProperties: false, required: CHECKS,
           properties: Object.fromEntries(CHECKS.map(name => [name, { enum: ["PASS", "FAIL", "UNCERTAIN"] }])) },
-        reasons: { type: "array", maxItems: 12, items: reasonText },
+        required_corrections: notes, optional_suggestions: notes, audit_notes: notes, reasons: notes,
       } };
     return { ...input, analysisPhase: phase, planTaskId: plan.id, inputPaths: pinnedParent?.inputPaths ?? [],
       inputSnapshotFromTaskId: pinnedParent?.inputSnapshotFromTaskId, inputSources: pinned,

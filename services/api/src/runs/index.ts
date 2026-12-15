@@ -226,7 +226,7 @@ import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestra
 import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress, researchTimeShareMs } from "../agent-run/research-progress.js";
 import { executeReportCheck, requestedPublications, sectionChecker, publishRequestedFiles, researchRoleContext, sealAnalysisBundle, workspaceOutputFiles } from "../agent-run/analysis-delivery.js";
 import { assessDelivery, deliveredManifest, deliveryManifestRole } from "../agent-run/delivery-contract.js";
-import { assertWorkflowProgress, createWorkflowDispatcher } from "../agent-run/analysis-dispatch.js";
+import { advanceWorkflow, createWorkflowDispatcher } from "../agent-run/analysis-dispatch.js";
 import { selectedWorkflowContract, workflowRunIds } from "../agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "../agent-run/workflow-state.js";
 import { createWorkflowController, workflowAdvanceFeedback, workflowRefusalGuidance } from "../agent-run/workflow-controller.js";
@@ -3029,6 +3029,8 @@ async function executeAgentRun(
             ...(codexRuntime ? { runtimeDiagnostics: { ...subagent.runtimeDiagnostics, fallbackCount: subagent.runtimeDiagnostics?.fallbackCount ?? 0,
               failureReason: failure.status === "timed_out" ? "timeout" as const : failure.status === "cancelled" ? "cancelled" as const : subagent.runtimeDiagnostics?.failureReason ?? "policy_or_task" as const } } : {}),
             error: failure.error,
+            ...(failureError instanceof Error && "code" in failureError && failureError.code === "MODEL_OUTPUT_LIMIT"
+              ? { failureCode: failureError.code } : {}),
             finishedAt: new Date().toISOString(),
             status: failure.status,
             steps,
@@ -3131,21 +3133,17 @@ async function executeAgentRun(
   agentOptions.afterSubagent = async outcome => {
     if (!workflowContract) return undefined;
     const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-    const attempt = await workflowController.tick().then(value => ({ value }), error => ({ error: message(error) }));
+    if (outcome.error instanceof Error && "fatal" in outcome.error) throw outcome.error;
+    const advanced = await advanceWorkflow(workflowController);
     const current = workflowController.state();
     if (!current) return undefined;
-    assertWorkflowProgress(current);
-    const executed = "value" in attempt ? attempt.value?.executed ?? [] : [];
+    const executed = advanced?.executed ?? [];
     // A refused call is reported as refused unless the host ran the stage that was due instead. The
     // refusal then carries what the workflow still allows, so the lead stops trying stages that are not due.
     if (outcome.error && !executed.length) {
-      if (outcome.error instanceof Error && "fatal" in outcome.error) return undefined;
       throw new Error(workflowRefusalGuidance(current, message(outcome.error), delegationTool, workflowContract.analysisPreflight?.engineerId));
     }
-    const note = [
-      outcome.error ? `The task call was not dispatched: ${message(outcome.error)}` : "",
-      "error" in attempt ? `A due host stage could not start: ${attempt.error}` : "",
-    ].filter(Boolean).join(" ");
+    const note = outcome.error ? `The task call was not dispatched: ${message(outcome.error)}` : undefined;
     const refreshed = executed.findLast(task => task.id === outcome.subagent?.id);
     return { ...(executed.length ? { subagent: refreshed ?? executed.at(-1) } : {}),
       workflow: workflowController.report(current, executed, note || undefined) };
@@ -3303,8 +3301,7 @@ async function executeAgentRun(
         }
         if (!workflowContract) return undefined;
         // A stage that needs no decision is run here rather than requested from the lead again.
-        const advanced = await workflowController.tick();
-        assertWorkflowProgress(workflowController.state());
+        const advanced = await advanceWorkflow(workflowController);
         return advanced ? workflowAdvanceFeedback(advanced, workflowController)
           : workflowCompletionFeedback(workflowContract, store.listSubagentStates(sessionId, workflowScope), workflowScope);
       },
