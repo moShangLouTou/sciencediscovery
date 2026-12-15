@@ -161,11 +161,13 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
   // The brief has the resolved round number. A preflight never delivers implementation files.
   const pendingPublications = new Set(planning ? [] : publications.length ? publications
     : Object.keys(contract.outputs?.get(role) ?? {}).filter(path => !path.includes("{round}")));
-  const answerOnly = planning || (!pendingPublications.size && !search && !extract && !engineer && !writer);
+  // Unclassified custom specialists retain their own response contract and get only late reminders.
+  const firstReminder = input.analysisPhase === "review-plan" ? 85
+    : input.analysisPhase === "plan" || engineer ? 70
+    : search || extract || writer ? 50 : 85;
   let changed = false;
   /** Turns spent when the latest tool result arrived. */
   let spent = 0;
-  let finalTurn: number | undefined;
   let checkedPhase = 0;
   let saved: ReadonlyMap<string, number> | undefined;
   function suggest(key: string, message: string) {
@@ -179,17 +181,19 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
     const turns = deliveryPhase(used / total);
     const time = deliveryPhase(shareMs && elapsedMs ? elapsedMs / shareMs : 0);
     const phase = Math.max(turns, time);
-    if (!phase) return suggestion;
+    if (phase < firstReminder) return suggestion;
     // A slow connector can use up the stage allowance with many turns still on the clock.
     const notice = time > turns ? "The time allowance for this stage is running down. Reserve time for downstream work. "
       : `Turn budget: ${used} of ${total} model turns used. `;
-    if (answerOnly) {
-      const task = input.analysisPhase === "plan" ? "grouping proposal based on the supplied evidence"
-        : input.analysisPhase === "review-plan" ? "independent plan review with concrete corrections for failed or uncertain checks"
-        : evaluator ? "evaluation verdict based on checks actually performed" : "assigned result";
-      if (phase >= 95) return notice + `Return the ${task} now in the required format. Do not call any more tools. Never claim an unverified check passed.`;
-      const action = phase >= 85 ? "Stop exploration and finalize" : phase >= 70 ? "Complete only mandatory checks and finalize" : "Focus remaining work on";
-      return notice + action + ` the ${task}. Stay within the assigned scope and response format.`;
+    if (input.analysisPhase === "plan") {
+      if (phase === 70) return notice + "Check the grouping proposal against the required dimensions and representative evidence.";
+      if (phase === 85) return notice + "Stop optional refinements to the grouping proposal. Verify the required checks and source locators.";
+      return notice + "Finish the necessary checks and return the grouping proposal in the required format. Record evidence gaps honestly.";
+    }
+    if (input.analysisPhase === "review-plan") {
+      return notice + (phase === 85
+        ? "Reserve time for the remaining independent plan review checks."
+        : "Return the independent plan review now. ACCEPT only if every check passed. Use REVISE with concrete corrections for failed or uncertain checks.");
     }
     if (phase === 50) {
       const save = "Check what is already saved. Save verified results incrementally in the requested files.";
@@ -206,28 +210,32 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
     const status = !missing ? "" : missing.length
       ? ` Missing or empty required files: ${JSON.stringify(missing)}.`
       : " Required files are present.";
-    const stop = search || extract
-      ? "Start no new searches or fetches. This includes MCP, web, sandbox network requests and scripts run through shell or Python."
-      : engineer ? "Start no new analysis steps."
-      : evaluator ? "Finish the evaluation using actual checks. Never approve unverified results."
-      : writer ? "Finalize the report from verified sources. Start no new research or analysis."
-      : "Finish the assigned deliverables without expanding scope.";
-    if (phase === 70) {
-      if (missing?.length === 0) return notice + stop + status + " Report gaps and finish unless a concrete defect needs repair.";
-      if (evaluator || writer) return notice + stop + " Save the requested files now and identify unresolved gaps." + status;
-      return notice + "Write the requested output files now from verified results. Your next action must save the deliverables. Document gaps instead of expanding scope." + status;
+    if (engineer) {
+      if (phase === 70) return notice + "Check implementation progress, execution results and outstanding validation." + status;
+      if (phase === 85) return notice + "Stop optional optimization. Run necessary checks and repair concrete failures." + status;
+      return notice + "Complete essential validation and submit the required result. Report failed or unfinished checks. File presence alone does not prove successful execution." + status;
     }
+    if (evaluator) {
+      if (phase === 85) return notice + "Reserve time for the remaining independent evaluation checks." + status;
+      const properties = input.brief?.outputJsonSchema?.properties;
+      const disposition = record(properties) ? properties.disposition : undefined;
+      const blocked = record(disposition) && Array.isArray(disposition.enum) && disposition.enum.includes("BLOCKED")
+        ? " Use BLOCKED for unresolved prerequisites." : "";
+      return notice + "Return the evaluation in the required format based on actual checks. Never approve unverified results." + blocked + status;
+    }
+    if (!search && !extract && !writer) {
+      return notice + (phase === 85 ? "Reserve time for mandatory checks."
+        : "Return the assigned result in the required format. Report any unresolved checks honestly.") + status;
+    }
+    if (phase === 95) {
+      return notice + "Finish with your final result now. Do not call any more tools. Use the required response format and report any missing outputs honestly." + status;
+    }
+    const stop = writer ? "Finalize the report from verified sources. Start no new research or analysis."
+      : "Start no new searches or fetches. This includes MCP, web, sandbox network requests and scripts run through shell or Python.";
     if (phase === 85) return notice + stop + " Only save existing results or repair a specific delivery defect." + status;
-
-    finalTurn ??= used;
-    const repairs = Math.min(total - used, 2 - (used - finalTurn));
-    if (repairs > 0 && missing?.length !== 0) {
-      return notice + "Finish with your final result. " + stop + status
-        + ` Only if needed to save existing results, use at most ${repairs} more tool turns. Otherwise return the final result now.`;
-    }
-    return notice + "Finish with your final result now. Do not call any more tools. "
-      + (evaluator ? "Return the required verdict based on actual checks. Never approve unverified results."
-        : "Use the required response format and report any missing outputs honestly.") + status;
+    if (missing?.length === 0) return notice + stop + status + " Report gaps and finish unless a concrete defect needs repair.";
+    if (writer) return notice + "Save a complete report draft from verified sources now and identify unresolved gaps." + status;
+    return notice + "Write the requested output files now from verified results. Your next action must save the deliverables. Document gaps instead of expanding scope." + status;
   }
   return {
     observe(step: SubagentStep) {
@@ -260,11 +268,11 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
         suggest("capture", "Record verified observations incrementally now, keyed by delivered source IDs. Reuse the source identifiers verbatim. Batch remaining checks and pursue only missing evidence.");
       }
       if (engineer && successful && files.some(path => typeof path === "string" && /\.(csv|tsv|json|xlsx|parquet|rds)$/i.test(path))) {
-        suggest("outputs", "Execution produced data files. Verify required checks and save a checkpoint before further edits. Publish verified deliverables now. Only reopen code for a concrete defect, not optional polish.");
+        suggest("outputs", "Execution produced data files. Verify the results and save a checkpoint before further edits.");
       }
       if (engineer && name === "subagent_files" && step.args?.operation === "checkpoint") {
         messages.delete("outputs");
-        suggest("checkpoint", "Checkpoint saved. Confirm the required files, summary and validation agree. Publish remaining requested artifacts and finish unless a specific check fails.");
+        suggest("checkpoint", "Checkpoint saved. Confirm the required files, summary and validation agree. Publish remaining requested artifacts after successful validation.");
       }
       const modified = successful && Array.isArray(detail.modifiedFiles) ? detail.modifiedFiles : [];
       const writes = name === "write_file" || name === "edit_file" ? [step.args?.path] : [...files, ...modified];

@@ -74,8 +74,8 @@ test("a delivery resume gets the same steps on its own 20-turn budget", async ()
 
 test("a leg that crosses several bands between two tool results is told the latest step only", async () => {
   const run = leg(60, engineer);
-  assert.match(await run.after(54) ?? "", /55 of 60.*Start no new analysis steps/, "an engineer is not told to stop searching");
-  assert.match(await run.after(59) ?? "", /60 of 60 model turns used\. Finish with your final result/);
+  assert.match(await run.after(54) ?? "", /55 of 60.*Stop optional optimization/, "an engineer is not told to stop searching");
+  assert.match(await run.after(59) ?? "", /60 of 60 model turns used\. Complete essential validation/);
 });
 
 test("publication ends persistent hints and the initial saving reminder preserves queued suggestions", async () => {
@@ -203,8 +203,8 @@ test("a slow stage starts delivery before its turn limit and keeps going after t
   const progress = researchProgress({ ...contract, outputs }, engineer, input, undefined, undefined, () => clock);
   assert.ok(progress);
   progress.observe(tool("declare_artifact", {}, { path: "code.py" }));
-  assert.match(await progress.take() ?? "", /time allowance.*Write the requested output files/);
-  assert.match(await progress.take() ?? "", /time allowance.*Write the requested output files/);
+  assert.match(await progress.take() ?? "", /time allowance.*Check implementation progress/);
+  assert.match(await progress.take() ?? "", /time allowance.*Check implementation progress/);
   clock.elapsedMs = 900;
   progress.observe(tool("declare_artifact", {}, { path: "results.json" }));
   assert.equal(await progress.take(), undefined);
@@ -220,12 +220,12 @@ test("a slow search stays in closeout after a failed tool and cannot spend a fre
   clock.used = 47;
   progress.observe(tool("execution_logs"));
   const first = await progress.take();
-  assert.match(first ?? "", /time allowance.*Finish with your final result.*at most 2/);
+  assert.match(first ?? "", /time allowance.*Finish with your final result.*Do not call any more tools/);
   assert.doesNotMatch(first ?? "", /32 remaining|of 80/);
-  assert.equal(await progress.take(), first, "a gateway retry costs no extra repair turn");
+  assert.equal(await progress.take(), first, "a gateway retry preserves the final instruction");
   clock.used++;
   progress.observe({ ...tool("execution_logs"), status: "failed" });
-  assert.match(await progress.take() ?? "", /at most 1/);
+  assert.match(await progress.take() ?? "", /Do not call any more tools/);
   for (const used of [49, 55, 67, 75]) {
     clock.used = used;
     progress.observe(tool("request_sandbox_network"));
@@ -285,10 +285,15 @@ test("preflight plans and reviews stay read-only throughout delivery, even with 
     for (const used of [9, 13, 16, 18]) {
       clock.used = used;
       progress.observe(tool("run_shell", { exitCode: 0, createdFiles: ["data.csv"] }));
-      const message = await progress.take() ?? "";
+      const hint = await progress.take();
+      if (used < (phase === "plan" ? 13 : 16)) {
+        assert.equal(hint, undefined);
+        continue;
+      }
+      const message = hint ?? "";
       assert.match(message, phase === "plan" ? /grouping proposal/ : /independent plan review/);
       assert.doesNotMatch(message, /files|checkpoint|publish|implementation.json/i);
-      if (used === 18) assert.match(message, /Do not call any more tools/);
+      if (used === 18) assert.match(message, phase === "plan" ? /necessary checks/ : /REVISE.*uncertain/);
     }
     assert.equal(scans, 0);
   }
@@ -306,13 +311,21 @@ test("result evaluation and report writing finish their own current-round delive
       undefined, undefined, () => clock, async () => new Map([["evaluation-1.json", 50]]), [path]);
     assert.ok(progress);
     progress.observe(tool("read_file"));
-    const message = await progress.take() ?? "";
-    assert.match(message, role === reviewer ? /Never approve unverified results/ : /Finalize the report/);
-    assert.ok(message.includes(path));
-    assert.doesNotMatch(message, /\{round\}|evaluation-1/);
+    const early = await progress.take();
+    if (role === reviewer) assert.equal(early, undefined);
+    else assert.match(early ?? "", /Save a complete report draft.*evidence_brief.md/);
     clock.used = 16;
     progress.observe(tool("read_file"));
-    assert.ok((await progress.take())?.includes(path));
+    const message = await progress.take() ?? "";
+    assert.match(message, role === reviewer ? /remaining independent evaluation checks/ : /Finalize the report/);
+    assert.ok(message.includes(path));
+    assert.doesNotMatch(message, /\{round\}|evaluation-1/);
+    clock.used = 18;
+    progress.observe(tool("read_file"));
+    const final = await progress.take() ?? "";
+    assert.ok(final.includes(path));
+    assert.match(final, role === reviewer ? /Never approve unverified results/ : /Do not call any more tools/);
+    if (role === reviewer) assert.doesNotMatch(final, /BLOCKED/);
     progress.observe(tool("declare_artifact", {}, { path }));
     assert.equal(await progress.take(), undefined);
   }
@@ -325,6 +338,44 @@ test("a workflow-defined specialist without file outputs keeps its response cont
   assert.ok(progress);
   progress.observe(tool("read_file"));
   const message = await progress.take() ?? "";
-  assert.match(message, /assigned result.*required format.*Do not call any more tools/);
+  assert.match(message, /assigned result.*required format.*unresolved checks/);
   assert.doesNotMatch(message, /files|checkpoint|publish/i);
+});
+
+test("existing code files never replace execution and validation at any budget threshold", async () => {
+  const clock = { used: 0, total: 20 };
+  const progress = researchProgress(contract, engineer, input, undefined, undefined, () => clock,
+    async () => new Map([["analysis.py", 256]]), ["analysis.py"]);
+  assert.ok(progress);
+  for (const used of [9, 13, 16, 18]) {
+    clock.used = used;
+    progress.observe(tool("run_shell", { exitCode: 1 }));
+    const message = await progress.take();
+    if (used === 9) {
+      assert.equal(message, undefined);
+      continue;
+    }
+    assert.match(message ?? "", /Required files are present/);
+    assert.match(message ?? "", used === 13 ? /Check implementation progress/ : used === 16 ? /repair concrete failures/ : /Complete essential validation/);
+    assert.doesNotMatch(message ?? "", /Do not call any more tools|finish unless/);
+  }
+});
+
+test("a slow comparative evaluation preserves the independent verdict and may be blocked", async () => {
+  const reviewerId = "configured-evaluator";
+  const workflow = { ...contract, required: [engineer, reviewerId], analysisPreflight: { engineerId: engineer, reviewerId } };
+  const clock = { used: 3, total: 80, elapsedMs: 840, shareMs: 1000 };
+  const brief = { goal: "Evaluate results", constraints: [], collaborationRules: [], outputRequirements: [],
+    outputJsonSchema: { properties: { disposition: { enum: ["ACCEPT", "REPAIR", "REPLAN", "BLOCKED"] } } } };
+  const progress = researchProgress(workflow, reviewerId, { ...input, brief }, undefined, undefined, () => clock);
+  assert.ok(progress);
+  progress.observe(tool("read_file"));
+  assert.equal(await progress.take(), undefined);
+  clock.elapsedMs = 850;
+  assert.match(await progress.take() ?? "", /time allowance.*remaining independent evaluation checks/);
+  clock.elapsedMs = 950;
+  assert.match(await progress.take() ?? "", /Never approve unverified results.*BLOCKED/);
+  const plain = researchProgress(workflow, reviewerId, input, undefined, undefined, () => clock);
+  assert.ok(plain);
+  assert.doesNotMatch(await plain.take() ?? "", /BLOCKED/);
 });
