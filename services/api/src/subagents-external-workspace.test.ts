@@ -35,6 +35,7 @@ import { type WorkflowContract } from "./agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "./agent-run/workflow-state.js";
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
 import { prepareHyperbotTools } from "./agent-run/hyperbot-tools.js";
+import { createSubagentTools } from "@sciencediscovery/workspace";
 
 async function fixture(context: TestContext): Promise<{ store: SessionStore; outside: string }> {
   const dataDir = await mkdtemp(join(tmpdir(), "subagent-external-"));
@@ -249,6 +250,43 @@ test("a required parent file cannot be silently skipped after a delivery failure
     brief: { goal: "Report", constraints: ["Use the source"], collaborationRules: ["Return gaps"],
       outputRequirements: ["report.md"], inputRequirements: ["required.csv"] },
   }), /Required subagent input could not be delivered: required.csv/);
+});
+
+test("a parent file named for a specialist is required: a missing one rejects the handoff before the specialist starts", async context => {
+  const { store, session } = await retainedSource(context);
+  const root = store.workspacePath(session.id);
+  await writeFile(join(root, "scope.md"), "population: carriers\n");
+  // The delegation is taken from the model-facing tool, so the brief is the one the host writes for it.
+  const delegation = async (): Promise<SubagentInput> => {
+    let dispatched: SubagentInput | undefined;
+    const tool = createSubagentTools({
+      specialists: [{ connectorIds: [], description: "Writes and runs analysis code.", enabledSkillIds: ["code-engineer"],
+        id: "builtin-code-engineer", name: "code-engineer" }],
+      runSubagent: async input => { dispatched = input; return { id: "child", sessionId: "session", parentTurnId: "run", createdAt: new Date().toISOString(),
+        input, status: "completed", steps: [], maxTurns: 80, turnCount: 1, timeoutSeconds: 7_200 }; },
+    }).find(candidate => candidate.name === "delegate_specialist");
+    assert.ok(tool);
+    const result = await tool.execute("delegate", { specialistId: "builtin-code-engineer",
+      objective: "Group the estimates in estimates.csv within the population stated in scope.md.",
+      deliverables: ["groups.csv"], inputPaths: ["scope.md", "estimates.csv"] });
+    assert.equal(result.isError, undefined);
+    assert.ok(dispatched);
+    return dispatched;
+  };
+  const input = await delegation();
+  // estimates.csv does not exist in the parent workspace: the call was right, the file is not there yet.
+  await assert.rejects(prepareSubagentHandoff(store, session.id, "specialist-missing-input", input),
+    /Required subagent input was requested but is missing from the parent workspace: estimates\.csv/);
+  // With the file present, the same delegation delivers both files under both aliases.
+  await writeFile(join(root, "estimates.csv"), "metric,value\n");
+  const handoff = await prepareSubagentHandoff(store, session.id, "specialist-delivered-input", input);
+  assert.deepEqual([...handoff.inputPaths].toSorted(), ["inputs/estimates.csv", "inputs/scope.md"]);
+  assert.deepEqual(handoff.parentSnapshot?.paths.toSorted(), ["estimates.csv", "scope.md"]);
+  // A deliverable that shares its name with an old parent file is an output, not a demanded input.
+  await writeFile(join(root, "groups.csv"), "stale\n");
+  const revised = await delegation();
+  const output = await prepareSubagentHandoff(store, session.id, "specialist-new-output", revised);
+  assert.equal(output.inputPaths.includes("inputs/groups.csv"), false);
 });
 
 test("explicit source handoffs reject missing, conflicting, foreign and unsettled inputs", async (context) => {
@@ -825,6 +863,6 @@ test("planning rejects missing parent evidence before creating a child workspace
   const { store, session } = await retainedSource(context);
   await assert.rejects(prepareSubagentHandoff(store, session.id, "missing-parent-evidence", {
     description: "Plan", prompt: "Inspect absent.csv", analysisPhase: "plan", inputPaths: ["absent.csv"],
-  }), /not selected for delivery: absent.csv/);
+  }), /requested but is missing from the parent workspace: absent\.csv/);
   await assert.rejects(access(store.agentWorkspacePath(session.id, "missing-parent-evidence")), { code: "ENOENT" });
 });

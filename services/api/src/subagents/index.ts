@@ -399,7 +399,12 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
     }
   }
   for (const path of requiredInputs) {
-    if (!plannedInputs.has(path)) throw new Error(`Required subagent input was not selected for delivery: ${path}. Add it to inputPaths or inputSources.`);
+    if (plannedInputs.has(path)) continue;
+    // A requested file the parent workspace does not hold is a wrong path or a file not yet written, not a selection to repair.
+    if (selected.skippedInputPaths.some(skipped => skipped.path === path)) {
+      throw new Error(`Required subagent input was requested but is missing from the parent workspace: ${path}. Check the path, or create the file before delegating.`);
+    }
+    throw new Error(`Required subagent input was not selected for delivery: ${path}. Add it to inputPaths or inputSources.`);
   }
   if (input?.analysisPhase === "plan" && files.length > 50) {
     throw new Error("Analysis preflight evidence must fit 50 file paths; provide compact evidence tables rather than whole workspaces");
