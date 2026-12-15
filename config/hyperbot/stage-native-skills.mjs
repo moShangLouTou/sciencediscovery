@@ -12,6 +12,11 @@ export const NATIVE_SKILL_MAX_BYTES = 7168;
 /** Per-resource budget used by @hyperbot/skills. */
 export const NATIVE_SKILL_RESOURCE_MAX_BYTES = 4096;
 export const NATIVE_SKILL_RESOURCE_LIMIT = 12;
+/**
+ * @hyperbot/skills looks for the end of the header only in the first bytes of
+ * SKILL.md, and silently drops a Skill whose header runs longer.
+ */
+export const NATIVE_SKILL_HEADER_MAX_BYTES = 2048;
 const MAX_NATIVE_DOCUMENT_BYTES = 32_768;
 const MAX_NATIVE_RESOURCE_BYTES = 16_384;
 const MAX_NATIVE_BUNDLE_BYTES = 65_536;
@@ -62,6 +67,15 @@ function decodeText(bytes) {
   if (text.includes("\0")) throw new Error("Skill resource contains a NUL byte");
   return text;
 }
+
+/** True when @hyperbot/skills finds the end of the header in the bytes of SKILL.md it reads. */
+export function nativeSkillHeaderReadable(bytes) {
+  const preamble = Buffer.from(bytes).subarray(0, NATIVE_SKILL_HEADER_MAX_BYTES).toString("utf8").replace(/\r\n/g, "\n");
+  return preamble.startsWith("---\n") && preamble.indexOf("\n---\n", 4) >= 0;
+}
+
+const unreadableHeader = name => `${name}: SKILL.md header ends beyond the ${NATIVE_SKILL_HEADER_MAX_BYTES} bytes @hyperbot/skills reads,`
+  + " so Hyperbot would drop this Skill; shorten its header";
 
 /** Split UTF-8 text into chunks that each stay within maxBytes. */
 function splitUtf8(text, maxBytes, maxParts, firstBytes = maxBytes) {
@@ -151,6 +165,8 @@ export function planNativeSkill(name, files, readLimits) {
   if (main.byteLength < 1) throw new Error(`${name}: SKILL.md is empty`);
   const text = decodeText(main);
   const split = main.byteLength > documentBytes;
+  // An unsplit Skill is served as it is, so its header must be one Hyperbot can find.
+  if (!split && !nativeSkillHeaderReadable(main)) throw new Error(unreadableHeader(name));
   const staged = [];
   const attached = [];
   const omitted = [];
@@ -235,6 +251,7 @@ export function planNativeSkill(name, files, readLimits) {
     if (Buffer.byteLength(guide, "utf8") > NATIVE_SKILL_MAX_BYTES) {
       throw new Error(`Staged guide for ${name} still exceeds the native Skill budget`);
     }
+    if (!nativeSkillHeaderReadable(Buffer.from(guide, "utf8"))) throw new Error(unreadableHeader(name));
     staged.unshift({ path: "SKILL.md", content: guide, source: null });
     staged.push(...bodyParts.map(part => ({ ...part, source: null })));
   }

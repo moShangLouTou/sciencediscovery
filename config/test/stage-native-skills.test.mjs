@@ -10,9 +10,9 @@ import { fileURLToPath } from "node:url";
 
 import { createTest } from "../../test/support/tagged/compat.mjs";
 import {
-  NATIVE_SKILL_LIMIT, NATIVE_SKILL_MAX_BYTES, NATIVE_SKILL_OMIT, NATIVE_SKILL_RESOURCE_LIMIT,
+  NATIVE_SKILL_HEADER_MAX_BYTES, NATIVE_SKILL_LIMIT, NATIVE_SKILL_MAX_BYTES, NATIVE_SKILL_OMIT, NATIVE_SKILL_RESOURCE_LIMIT,
   NATIVE_SKILL_RESOURCE_MAX_BYTES, NATIVE_SKILL_RESOURCE_PATH, NATIVE_SKILL_RESOURCE_PATH_MAX,
-  nativeSkillReadLimits, planNativeSkill, stageNativeSkills,
+  nativeSkillHeaderReadable, nativeSkillReadLimits, planNativeSkill, stageNativeSkills,
 } from "../hyperbot/stage-native-skills.mjs";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "os:macos", "arch:amd64", "arch:arm64"] });
@@ -30,13 +30,35 @@ test("native read capacity is enabled only for a compatible server capability", 
     { documentBytes: 32_768, resourceBytes: 16_384 }, "a server cannot make SD stage unlimited documents");
 });
 
+test("a Skill header longer than the bytes @hyperbot/skills reads is refused instead of being dropped silently", () => {
+  const prefix = "---\nname: header-limit\ndescription: ";
+  const terminator = "\n---\n";
+  const document = padding => Buffer.from(`${prefix}${"x".repeat(padding)}${terminator}# Body\nFollow these instructions.\n`);
+  const paddingAtLimit = NATIVE_SKILL_HEADER_MAX_BYTES - prefix.length - terminator.length;
+  const plan = bytes => planNativeSkill("header-limit", new Map([["SKILL.md", bytes]]));
+  const refused = bytes => assert.throws(() => plan(bytes),
+    /header-limit: SKILL\.md header ends beyond the 2048 bytes @hyperbot\/skills reads/);
+  assert.equal(nativeSkillHeaderReadable(document(paddingAtLimit)), true, "a header that ends inside the read bytes is found");
+  assert.equal(plan(document(paddingAtLimit)).split, false);
+  refused(document(paddingAtLimit + 1));
+  assert.equal(nativeSkillHeaderReadable(Buffer.from("---\nname: crlf\ndescription: text\r\n---\r\n# Body\r\n")), true,
+    "a CRLF header is found the way Hyperbot reads it");
+  assert.equal(nativeSkillHeaderReadable(Buffer.from("# No header\n")), false);
+  // A split Skill is served through a generated header, so a long source header does not matter there …
+  const longSourceHeader = `---\nname: header-limit\ndescription: short\n---\n${"x".repeat(NATIVE_SKILL_HEADER_MAX_BYTES)}\n---\n`;
+  assert.equal(plan(Buffer.from(`${longSourceHeader}${"Body\n".repeat(2000)}`)).split, true);
+  // … but the generated header repeats the description, which then has to fit.
+  refused(Buffer.from(`---\nname: header-limit\ndescription: ${"x".repeat(NATIVE_SKILL_HEADER_MAX_BYTES)}\n---\n${"Body\n".repeat(2000)}`));
+});
+
 test("capable servers receive full research Skills while old servers split only oversized documents", async t => {
   const cacheDir = await mkdtemp(join(tmpdir(), "sd-skill-capacity-"));
   t.after(() => rm(cacheDir, { recursive: true, force: true }));
   const readLimits = nativeSkillReadLimits(capability);
   const documents = await stageNativeSkills({ skillsRoot: join(root, "skills"), cacheDir,
     grants: [{ botId: "bot", userId: "user" }], readLimits });
-  for (const name of ["evidence-extractor", "literature-searcher", "code-engineer", "result-evaluator", "report-writer"]) {
+  for (const name of ["evidence-extractor", "literature-searcher", "code-engineer", "result-evaluator", "report-writer",
+    "science-research-team"]) {
     const document = documents.find(document => document.name === name);
     assert.ok(document);
     const original = await readFile(join(root, "skills", name, "SKILL.md"));
@@ -49,6 +71,8 @@ test("capable servers receive full research Skills while old servers split only 
   for (const document of documents) {
     let bytes = (await readFile(document.file)).byteLength;
     assert.ok(bytes <= readLimits.documentBytes);
+    // @hyperbot/skills drops a Skill whose header ends beyond the bytes of SKILL.md it reads.
+    assert.ok(nativeSkillHeaderReadable(await readFile(document.file)), `${document.name} keeps its header within the bytes Hyperbot reads`);
     for (const resource of document.resources) {
       const body = await readFile(resource.file);
       assert.ok(body.byteLength <= readLimits.resourceBytes);
