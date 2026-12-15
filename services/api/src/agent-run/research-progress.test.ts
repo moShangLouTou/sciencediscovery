@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { committedWorkspaceSnapshot, VersionStore } from "@sciencediscovery/cas";
 import type { SubagentStep } from "@sciencediscovery/schema";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
-import { assertPlanningEvidence, deliveredReferences, evidenceConflict, evidenceIndex, researchProgress } from "./research-progress.js";
+import { assertPlanningEvidence, deliveredReferences, evidenceConflict, evidenceIndex, researchProgress, researchTimeShareMs } from "./research-progress.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 const engineer = "builtin-code-engineer";
@@ -19,6 +19,28 @@ const input = { description: "Analyze", prompt: "Review sources" };
 function tool(toolName: string, details: unknown = {}, args: Record<string, unknown> = {}): SubagentStep {
   return { kind: "tool", toolName, details, args, id: "step", content: "", status: "completed", createdAt: new Date().toISOString() };
 }
+
+test("network-dependent roles share the remaining time by weight and release it on completion", () => {
+  const downstream = [engineer, "builtin-result-evaluator", "builtin-report-writer", "custom-reviewer"];
+  const pending = [searcher, extractor, ...downstream];
+  assert.deepEqual(pending.map(role => researchTimeShareMs(7500, role, pending)), [2000, 1500, 1000, 1000, 1000, 1000]);
+  assert.equal(researchTimeShareMs(6600, extractor, [extractor, ...downstream]), 1800);
+  assert.equal(researchTimeShareMs(4000, engineer, downstream), 1000);
+  assert.equal(researchTimeShareMs(6000, searcher, downstream), 2000, "a repair shares time with pending roles");
+  assert.equal(researchTimeShareMs(500, extractor, []), 500);
+});
+
+test("the larger search allowance delays time-based closeout without extending the turn limit", async () => {
+  const clock = { used: 47, total: 80, elapsedMs: 1000, shareMs: researchTimeShareMs(4500, searcher, contract.required) };
+  const progress = researchProgress(contract, searcher, input, undefined, undefined, () => clock);
+  assert.ok(progress);
+  progress.observe(tool("read_file"));
+  assert.match(await progress.take() ?? "", /Check what is already saved/);
+  clock.used = 75;
+  progress.observe(tool("read_file"));
+  assert.match(await progress.take() ?? "", /76 of 80.*Finish with your final result/);
+});
+
 /** A run whose latest tool result, one no milestone watches, arrived after `spent` of the leg's turns. */
 function leg(total: number, role: string) {
   const state = { used: 0 };

@@ -223,7 +223,7 @@ import { hyperbotConfigFromEnv, hyperbotWebSearchAvailable } from "../agent-run/
 import { resolveHyperbotConnection } from "../agent-run/hyperbot-connection.js";
 import { createConfigurationAgentTools } from "../configuration/agent-tools.js";
 import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestrators.js";
-import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress } from "../agent-run/research-progress.js";
+import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress, researchTimeShareMs } from "../agent-run/research-progress.js";
 import { executeReportCheck, requestedPublications, sectionChecker, publishRequestedFiles, researchRoleContext, sealAnalysisBundle, workspaceOutputFiles } from "../agent-run/analysis-delivery.js";
 import { assessDelivery, deliveredManifest, deliveryManifestRole } from "../agent-run/delivery-contract.js";
 import { assertWorkflowProgress, createWorkflowDispatcher } from "../agent-run/analysis-dispatch.js";
@@ -2372,8 +2372,9 @@ async function executeAgentRun(
           }
           const references = specialist?.id === "builtin-evidence-extractor" && workflowContract?.required.includes(specialist.id)
             ? await deliveredReferences(versions, handoff) : undefined;
-          const remainingRoles = workflowDeadline ? workflowController.state()?.pendingRoles.length ?? 1 : 1;
-          const shareMs = workflowDeadline ? Math.max(1, workflowDeadline - deadlineStarted) / Math.max(1, remainingRoles) : undefined;
+          const shareMs = workflowDeadline && specialist
+            ? researchTimeShareMs(workflowDeadline - deadlineStarted, specialist.id, workflowController.state()?.pendingRoles ?? [])
+            : undefined;
           const progress = researchProgress(workflowContract, specialist?.id, subagent.input, references,
             () => evidenceConflict(versions, subagentWorkspaceRoot, references),
             // Turns of this leg, which is the budget the turn check below enforces.

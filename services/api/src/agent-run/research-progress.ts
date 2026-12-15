@@ -116,6 +116,21 @@ export async function assertPlanningEvidence(versions: VersionStore, handoff: Su
   }
 }
 
+function timeWeight(role: string) {
+  if (role === "builtin-literature-searcher") return 2;
+  if (role === "builtin-evidence-extractor") return 1.5;
+  return 1;
+}
+
+/** Soft allowance at dispatch. Include the current role once, even on a repair of a completed stage. */
+export function researchTimeShareMs(remainingMs: number, role: string, pendingRoles: readonly string[]) {
+  const roles = new Set(pendingRoles);
+  roles.add(role);
+  let totalWeight = 0;
+  for (const pending of roles) totalWeight += timeWeight(pending);
+  return Math.max(1, remainingMs) * timeWeight(role) / totalWeight;
+}
+
 // Gateway hints live for one request. Recompute both budgets on every eligible request.
 function deliveryPhase(ratio: number) {
   return ratio >= 0.95 ? 95 : ratio >= 0.85 ? 85 : ratio >= 0.70 ? 70 : ratio >= 0.50 ? 50 : 0;
