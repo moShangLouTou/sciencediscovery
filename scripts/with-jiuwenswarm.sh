@@ -17,10 +17,14 @@
 #
 #   scripts/with-jiuwenswarm.sh pnpm --filter @sciencediscovery/api test
 #
-# It installs the pinned JiuwenSwarm when missing (scripts/jiuwenswarm.sh), starts
-# an instance of its own (JIUWENSWARM_INSTANCE, default sd-test) and one adapter,
+# It installs the pinned JiuwenSwarm when missing, starts an instance of its own
+# (JIUWENSWARM_INSTANCE, default sd-test) and one adapter,
 # exports SCIENCE_AGENT_EXECUTOR=jiuwenswarm and SCIENCE_AGENT_ADAPTER_URL for the
 # command, and stops what it started afterwards. The command's exit code is kept.
+#
+# Linux drives the instance through scripts/jiuwenswarm.sh, which needs python3
+# on PATH. Windows (Git Bash) and macOS drive the Node twin instead, the one
+# their packaged launchers and installer jobs use, so neither host needs it.
 #
 # One instance and one adapter serve every process the command starts. JiuwenSwarm
 # has one tool server per instance, so two adapters on one instance would take it
@@ -48,11 +52,13 @@ export JIUWENSWARM_HOME="${JIUWENSWARM_HOME:-$state_dir/home}"
 log="$state_dir/jiuwenswarm-test.log"
 : > "$log"
 
+jw=("$repository_root/scripts/jiuwenswarm.sh")
+[[ "$(uname -s)" == Linux* ]] || jw=(node "$repository_root/scripts/jiuwenswarm.mjs")
 adapter_pid=""
 jiuwenswarm_started=0
 cleanup() {
   if [[ -n "$adapter_pid" ]]; then kill "$adapter_pid" 2>/dev/null; wait "$adapter_pid" 2>/dev/null; fi
-  if [[ "$jiuwenswarm_started" -eq 1 ]]; then "$repository_root/scripts/jiuwenswarm.sh" stop >> "$log" 2>&1; fi
+  if [[ "$jiuwenswarm_started" -eq 1 ]]; then "${jw[@]}" stop >> "$log" 2>&1; fi
   return 0
 }
 trap cleanup EXIT
@@ -66,33 +72,39 @@ blocked() {
 
 load_endpoints() {
   local exports
-  exports="$("$repository_root/scripts/jiuwenswarm.sh" env 2>>"$log")" || return 1
+  exports="$("${jw[@]}" env 2>>"$log")" || return 1
   unset JIUWENSWARM_GATEWAY_URL JIUWENSWARM_MGMT_URL
   eval "$exports" || return 1
   [[ -n "${JIUWENSWARM_GATEWAY_URL:-}" && -n "${JIUWENSWARM_MGMT_URL:-}" ]]
 }
 
-"$repository_root/scripts/jiuwenswarm.sh" setup >> "$log" 2>&1 || blocked "JiuwenSwarm could not be installed"
+"${jw[@]}" setup >> "$log" 2>&1 || blocked "JiuwenSwarm could not be installed"
 load_endpoints || blocked "the JiuwenSwarm instance $JIUWENSWARM_INSTANCE has no configured endpoints"
-if ! "$repository_root/scripts/jiuwenswarm.sh" status >/dev/null 2>&1; then
+if ! "${jw[@]}" status >/dev/null 2>&1; then
   jiuwenswarm_started=1
-  "$repository_root/scripts/jiuwenswarm.sh" start >> "$log" 2>&1 || blocked "JiuwenSwarm did not start"
+  "${jw[@]}" start >> "$log" 2>&1 || blocked "JiuwenSwarm did not start"
 fi
 load_endpoints || blocked "the started instance has no endpoints"
 
 # The adapter's own environment, next to the state directory, so a test run never touches the one a stack uses.
 adapter_env="$state_dir/adapter-env"
-if [[ ! -x "$adapter_env/bin/python" ]]; then
+# A Windows venv keeps its interpreter in Scripts/python.exe, a POSIX one in bin/python.
+adapter_python() {
+  if [[ -f "$adapter_env/Scripts/python.exe" ]]; then echo "$adapter_env/Scripts/python.exe"
+  else echo "$adapter_env/bin/python"; fi
+}
+if [[ ! -x "$(adapter_python)" ]]; then
   (cd "$repository_root/services/adapter" && UV_PROJECT_ENVIRONMENT="$adapter_env" uv sync --quiet) >> "$log" 2>&1 \
     || blocked "the adapter environment could not be provisioned"
 fi
+[[ -x "$(adapter_python)" ]] || blocked "the adapter environment has no interpreter"
 
-free_port() { "$adapter_env/bin/python" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'; }
+free_port() { "$(adapter_python)" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'; }
 adapter_port="${SCIENCE_AGENT_TEST_ADAPTER_PORT:-$(free_port)}"
 # The adapter proxies what it does not serve to a legacy API; nothing listens there, and nothing here needs it.
 SCIENCE_AGENT_PORT="$adapter_port" SCIENCE_AGENT_LEGACY_PORT="$(free_port)" SCIENCE_AGENT_EXECUTOR=jiuwenswarm \
 SCIENCE_AGENT_ADAPTER_TOKEN="" JIUWENSWARM_GATEWAY_URL="$JIUWENSWARM_GATEWAY_URL" JIUWENSWARM_MGMT_URL="$JIUWENSWARM_MGMT_URL" \
-  "$adapter_env/bin/python" -m sciencediscovery_adapter.server >> "$log" 2>&1 &
+  "$(adapter_python)" -m sciencediscovery_adapter.server >> "$log" 2>&1 &
 adapter_pid=$!
 for _ in $(seq 1 60); do
   curl --noproxy 127.0.0.1 --silent --fail "http://127.0.0.1:$adapter_port/agent/info" >/dev/null 2>&1 && break
