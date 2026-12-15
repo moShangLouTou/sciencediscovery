@@ -128,19 +128,25 @@ function deliveryPhase(ratio: number) {
 export function researchProgress(contract: WorkflowContract | undefined, role: string | undefined,
   input: SubagentInput, check?: ReturnType<typeof evidenceIndex>, recheck?: () => Promise<string | undefined>,
   budget?: () => { used: number; total: number; elapsedMs?: number; shareMs?: number },
-  outputFiles?: () => Promise<ReadonlyMap<string, number>>) {
-  if (!role || !contract?.required.includes(role) || input.analysisPhase === "plan" || input.analysisPhase === "review-plan") return;
+  outputFiles?: () => Promise<ReadonlyMap<string, number>>,
+  publications: readonly string[] = []) {
+  if (!role || !contract?.required.includes(role)) return;
+  const planning = input.analysisPhase === "plan" || input.analysisPhase === "review-plan";
   const search = role === "builtin-literature-searcher";
   const extract = role === "builtin-evidence-extractor";
-  const engineer = role === (contract.analysisPreflight?.engineerId ?? "builtin-code-engineer");
-  if (!search && !extract && !engineer) return;
+  const engineer = !planning && role === (contract.analysisPreflight?.engineerId ?? "builtin-code-engineer");
+  const evaluator = role === (contract.analysisPreflight?.reviewerId ?? "builtin-result-evaluator");
+  const writer = role === "builtin-report-writer";
   const seen = new Set<string>();
   const sent = new Set<string>();
   const messages = new Map<string, string>();
   let repeated = 0;
   let reads = 0;
   let published = false;
-  const pendingPublications = new Set(contract.outputs ? Object.keys(contract.outputs.get(role) ?? {}) : []);
+  // The brief has the resolved round number. A preflight never delivers implementation files.
+  const pendingPublications = new Set(planning ? [] : publications.length ? publications
+    : Object.keys(contract.outputs?.get(role) ?? {}).filter(path => !path.includes("{round}")));
+  const answerOnly = planning || (!pendingPublications.size && !search && !extract && !engineer && !writer);
   let changed = false;
   /** Turns spent when the latest tool result arrived. */
   let spent = 0;
@@ -162,6 +168,14 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
     // A slow connector can use up the stage allowance with many turns still on the clock.
     const notice = time > turns ? "The time allowance for this stage is running down. Reserve time for downstream work. "
       : `Turn budget: ${used} of ${total} model turns used. `;
+    if (answerOnly) {
+      const task = input.analysisPhase === "plan" ? "grouping proposal based on the supplied evidence"
+        : input.analysisPhase === "review-plan" ? "independent plan review with concrete corrections for failed or uncertain checks"
+        : evaluator ? "evaluation verdict based on checks actually performed" : "assigned result";
+      if (phase >= 95) return notice + `Return the ${task} now in the required format. Do not call any more tools. Never claim an unverified check passed.`;
+      const action = phase >= 85 ? "Stop exploration and finalize" : phase >= 70 ? "Complete only mandatory checks and finalize" : "Focus remaining work on";
+      return notice + action + ` the ${task}. Stay within the assigned scope and response format.`;
+    }
     if (phase === 50) {
       const save = "Check what is already saved. Save verified results incrementally in the requested files.";
       return notice + save + (suggestion ? ` ${suggestion}` : "");
@@ -179,9 +193,13 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
       : " Required files are present.";
     const stop = search || extract
       ? "Start no new searches or fetches. This includes MCP, web, sandbox network requests and scripts run through shell or Python."
-      : "Start no new analysis steps.";
+      : engineer ? "Start no new analysis steps."
+      : evaluator ? "Finish the evaluation using actual checks. Never approve unverified results."
+      : writer ? "Finalize the report from verified sources. Start no new research or analysis."
+      : "Finish the assigned deliverables without expanding scope.";
     if (phase === 70) {
       if (missing?.length === 0) return notice + stop + status + " Report gaps and finish unless a concrete defect needs repair.";
+      if (evaluator || writer) return notice + stop + " Save the requested files now and identify unresolved gaps." + status;
       return notice + "Write the requested output files now from verified results. Your next action must save the deliverables. Document gaps instead of expanding scope." + status;
     }
     if (phase === 85) return notice + stop + " Only save existing results or repair a specific delivery defect." + status;
@@ -192,7 +210,9 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
       return notice + "Finish with your final result. " + stop + status
         + ` Only if needed to save existing results, use at most ${repairs} more tool turns. Otherwise return the final result now.`;
     }
-    return notice + "Finish with your final result now. Do not call any more tools. List delivered files and honestly report missing outputs and gaps." + status;
+    return notice + "Finish with your final result now. Do not call any more tools. "
+      + (evaluator ? "Return the required verdict based on actual checks. Never approve unverified results."
+        : "Use the required response format and report any missing outputs honestly.") + status;
   }
   return {
     observe(step: SubagentStep) {

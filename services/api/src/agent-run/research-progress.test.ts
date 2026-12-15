@@ -100,7 +100,7 @@ test("search notices distinguish fresh identifiers from overlap and never claim 
 
 test("only active engineering milestones prompt checkpoint and publication without changing task scope", async () => {
   assert.equal(researchProgress(undefined, engineer, input), undefined);
-  assert.equal(researchProgress(contract, engineer, { ...input, analysisPhase: "plan" }), undefined);
+  assert.equal(researchProgress(contract, "outside-workflow", input), undefined);
   const progress = researchProgress(contract, engineer, input);
   assert.ok(progress);
   const success = tool("run_shell", { exitCode: 0, outcome: "succeeded", createdFiles: ["data.csv"] });
@@ -248,4 +248,61 @@ test("a nonempty search file prompts immediate handoff when time runs out, even 
   clock.used = 55;
   progress.observe(tool("request_sandbox_network"));
   assert.match(await progress.take() ?? "", /Do not call any more tools/);
+});
+
+test("preflight plans and reviews stay read-only throughout delivery, even with configured files", async () => {
+  const reviewer = "builtin-result-evaluator";
+  for (const phase of ["plan", "review-plan"] as const) {
+    const role = phase === "plan" ? engineer : reviewer;
+    const outputs = new Map([[role, { "implementation.json": "results" }]]);
+    const clock = { used: 0, total: 20 };
+    let scans = 0;
+    const progress = researchProgress({ ...contract, required: [role], outputs }, role, { ...input, analysisPhase: phase },
+      undefined, undefined, () => clock, async () => { scans++; return new Map(); });
+    assert.ok(progress);
+    for (const used of [9, 13, 16, 18]) {
+      clock.used = used;
+      progress.observe(tool("run_shell", { exitCode: 0, createdFiles: ["data.csv"] }));
+      const message = await progress.take() ?? "";
+      assert.match(message, phase === "plan" ? /grouping proposal/ : /independent plan review/);
+      assert.doesNotMatch(message, /files|checkpoint|publish|implementation.json/i);
+      if (used === 18) assert.match(message, /Do not call any more tools/);
+    }
+    assert.equal(scans, 0);
+  }
+});
+
+test("result evaluation and report writing finish their own current-round deliverables", async () => {
+  const reviewer = "builtin-result-evaluator";
+  const writer = "builtin-report-writer";
+  for (const role of [reviewer, writer]) {
+    const template = role === reviewer ? "evaluation-{round}.json" : "evidence_brief.md";
+    const path = template.replace("{round}", "2");
+    const outputs = new Map([[role, { [template]: "required" }]]);
+    const clock = { used: 13, total: 20 };
+    const progress = researchProgress({ ...contract, required: [role], outputs }, role, input,
+      undefined, undefined, () => clock, async () => new Map([["evaluation-1.json", 50]]), [path]);
+    assert.ok(progress);
+    progress.observe(tool("read_file"));
+    const message = await progress.take() ?? "";
+    assert.match(message, role === reviewer ? /Never approve unverified results/ : /Finalize the report/);
+    assert.ok(message.includes(path));
+    assert.doesNotMatch(message, /\{round\}|evaluation-1/);
+    clock.used = 16;
+    progress.observe(tool("read_file"));
+    assert.ok((await progress.take())?.includes(path));
+    progress.observe(tool("declare_artifact", {}, { path }));
+    assert.equal(await progress.take(), undefined);
+  }
+});
+
+test("a workflow-defined specialist without file outputs keeps its response contract", async () => {
+  const role = "custom-reviewer";
+  const clock = { used: 0, total: 80, elapsedMs: 960, shareMs: 1000 };
+  const progress = researchProgress({ ...contract, required: [role] }, role, input, undefined, undefined, () => clock);
+  assert.ok(progress);
+  progress.observe(tool("read_file"));
+  const message = await progress.take() ?? "";
+  assert.match(message, /assigned result.*required format.*Do not call any more tools/);
+  assert.doesNotMatch(message, /files|checkpoint|publish/i);
 });
