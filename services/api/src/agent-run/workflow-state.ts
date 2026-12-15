@@ -35,7 +35,7 @@ export type WorkflowAction =
   | { kind: "implement"; planTaskId: string; planReviewTaskId: string; automatic: boolean }
   | { kind: "write_report"; role: string; implementationId: string; digest: string; evaluationId: string }
   | { kind: "review_plan"; planTaskId: string }
-  | { kind: "revise_plan"; planTaskId: string; reasons: string[]; reviewTaskId?: string; evaluationId?: string }
+  | { kind: "revise_plan"; planTaskId: string; reasons: string[]; previousFailure?: string; reviewTaskId?: string; evaluationId?: string }
   | { kind: "evaluate_implementation"; implementationId: string; digest: string; files: number }
   | { kind: "repair_implementation"; implementationId: string; evaluationId: string; planTaskId: string; planReviewTaskId: string; findings: string }
   | { kind: "redeliver"; taskId: string; role: string; missing: string[]; interrupted?: string };
@@ -78,9 +78,12 @@ function taskFailed(role: string, task: WorkflowTask, label: string): WorkflowBl
     detail: `${label} task ${task.id} ended as ${task.status}${task.error ? `: ${task.error.slice(0, 300)}` : "."} Inspect its retained files before trying again.` };
 }
 
-function exhaustedPlans(config: NonNullable<WorkflowContract["analysisPreflight"]>, reasons: string[]): WorkflowBlocker {
-  return { kind: "plan_attempts_exhausted", role: config.engineerId,
-    detail: `Three grouping plans were reviewed without approval. Report the unresolved grouping problem instead of planning again.${reasons.length ? ` Latest review reasons: ${reasons.join(" ").slice(0, 1500)}` : ""}` };
+/** Prefer explicit corrections, retaining unlabelled feedback from older reviewers when no checks are labelled. */
+function reviewCorrections(reasons: string[]): string[] {
+  const relevant = reasons.filter(reason => reason.trim() && !/^(?:\[audit\]|(?:further )?non[- ]blocking\b|optional\b)/i.test(reason.trim()));
+  const explicit = (reason: string) => /\b(?:FAIL|UNCERTAIN|required correction|must fix)\b/i.test(reason);
+  const corrections = relevant.filter(explicit);
+  return corrections.length ? corrections : relevant.length ? relevant : reasons;
 }
 
 /** Grouping plan, independent review, implementation, full evaluation and its repair loop form one lineage. */
@@ -107,12 +110,25 @@ function analysisStage(contract: WorkflowContract, tasks: readonly WorkflowTask[
     else actions.push({ kind: "review_plan", planTaskId: plan.id });
     return { actions, blockers };
   }
-  if (!workflowPlanAccepted(review)) {
-    const reasons = review.decision?.reasons ?? [];
-    if (plans.length >= 3 || attempts.failed >= 3) blockers.push(exhaustedPlans(config, reasons));
-    else actions.push({ kind: "revise_plan", planTaskId: plan.id, reviewTaskId: review.id, reasons });
+  function revise(previous: WorkflowTask, reviewed: WorkflowTask, reasons: string[], evaluationId?: string): StageResult {
+    const corrections = reviewCorrections(reasons);
+    const detail = corrections.length ? ` Latest findings: ${corrections.join(" ").slice(0, 1500)}` : "";
+    const failures = tasks.slice(tasks.indexOf(previous) + 1).filter(task => workflowRole(task) === config.engineerId
+      && task.input.analysisPhase === "plan" && ended(task) && !validated(task));
+    const last = failures.at(-1);
+    if (last && (failures.length >= MAX_AUTOMATIC_FAILURES || attempts.failed >= 3)) {
+      blockers.push({ kind: "task_failed", role: config.engineerId, taskId: last.id,
+        detail: `Grouping plan generation failed (${attempts.failed} failed attempts, ${plans.length} validated plans). Latest failure: ${last.error?.slice(0, 300) || last.status}.${detail}` });
+    } else if (plans.length >= 3 || attempts.failed >= 3) {
+      blockers.push({ kind: "plan_attempts_exhausted", role: config.engineerId,
+        detail: `Grouping plan limit reached (${plans.length} validated plans, ${attempts.failed} failed attempts).${detail}` });
+    } else {
+      actions.push({ kind: "revise_plan", planTaskId: previous.id, reviewTaskId: reviewed.id, reasons: corrections,
+        ...(evaluationId ? { evaluationId } : {}), ...(last ? { previousFailure: last.error?.slice(0, 300) || last.status } : {}) });
+    }
     return { actions, blockers };
   }
+  if (!workflowPlanAccepted(review)) return revise(plan, review, review.decision?.reasons ?? []);
   const lineage = of(config.engineerId, "implement").filter(task => ended(task) && task.input.planReviewTaskId === review.id);
   const sealed = lineage.filter(task => delivered(task) && task.delivery?.digest).at(-1);
   const digest = sealed?.delivery?.digest;
@@ -150,9 +166,7 @@ function analysisStage(contract: WorkflowContract, tasks: readonly WorkflowTask[
       return { actions, blockers };
     }
     case "REPLAN":
-      if (plans.length >= 3 || attempts.failed >= 3) blockers.push(exhaustedPlans(config, [findings]));
-      else actions.push({ kind: "revise_plan", planTaskId: plan.id, reviewTaskId: review.id, evaluationId: decision.id, reasons: [findings].filter(Boolean) });
-      return { actions, blockers };
+      return revise(plan, review, [findings], decision.id);
     case "ACCEPT":
       // The accepted evaluation is itself the reviewer's contribution; later roles follow from it.
       return { actions, blockers };

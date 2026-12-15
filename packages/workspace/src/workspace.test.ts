@@ -3348,8 +3348,8 @@ test("task returns the host's workflow report, and a refused call yields to a st
     assert.ok(task);
     return task;
   };
-  const tools = createWorkspaceTools(process.cwd(), { ...base,
-    runSubagent: async input => child("lead-call", input),
+  const tools = createWorkspaceTools(process.cwd(), { ...base, analysisPreflightEnabled: true,
+    runSubagent: async input => child("lead-call", { ...input, analysisPhase: "plan" }),
     afterSubagent: async outcome => {
       assert.equal(outcome.subagent?.id, "lead-call");
       return { workflow: { stage: "implementation_sealed", next: [] } };
@@ -3357,6 +3357,7 @@ test("task returns the host's workflow report, and a refused call yields to a st
   const result = await taskOf(tools).execute("call", { description: "Evaluate", prompt: "Evaluate the package" });
   const summary = JSON.parse((result.content[0] as { text: string }).text);
   assert.equal(summary.id, "lead-call");
+  assert.match(summary.analysis_handoff.next_step, /workflow.next/);
   assert.deepEqual(summary.workflow, { stage: "implementation_sealed", next: [] });
 
   const resumed = createWorkspaceTools(process.cwd(), { ...base,

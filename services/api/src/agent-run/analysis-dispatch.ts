@@ -130,6 +130,13 @@ export class WorkflowDispatchBlocked extends Error {
   readonly fatal = true;
 }
 
+/** A blocked workflow with no live or admissible work must stop before the lead can substitute its own tools. */
+export function assertWorkflowProgress(state: ReturnType<WorkflowController["state"]>): void {
+  if (state?.stage === "blocked" && !state.activeTasks.length && !state.nextActions.length && state.blockers.length) {
+    throw new WorkflowDispatchBlocked(`Workflow blocked. ${state.blockers.map(item => item.detail).join("\n")}`);
+  }
+}
+
 /** Production entry. Only the controller chooses a stage. Preflight verifies its references and frozen inputs. */
 export function createWorkflowDispatcher(store: SessionStore, sessionId: string, scope: ReadonlySet<string>) {
   const reject = createDispatchFailureGuard();

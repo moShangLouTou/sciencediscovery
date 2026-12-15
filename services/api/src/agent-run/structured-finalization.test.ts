@@ -140,3 +140,39 @@ test("format repair cannot upgrade an implementation evaluation to acceptance", 
     assert.equal(final.validation.resultValidation?.status, "failed");
   }
 });
+
+test("an oversized normalization rule is repaired in isolation and the whole plan is validated", async () => {
+  const planning: SubagentInput = { ...input, analysisPhase: "plan", brief: { ...brief, outputJsonSchema: {
+    type: "object", properties: { normalization_rules: { type: "array", items: { type: "string", maxLength: 800 } } },
+  } } };
+  const plan = { group_by: ["measure"], normalization_rules: ["Keep", "E011 " + "x".repeat(800)] };
+  const final = await finalizeStructuredResult({ ...defaults, input: planning, output: JSON.stringify(plan), async repair(attempt) {
+    assert.match(attempt.prompt, /normalization_rules\[1\].*800.*E011/);
+    assert.doesNotMatch(attempt.prompt, /Keep/);
+    return { result, output: attempt.attempt === 1 ? '{"replacement":"short","group_by":[]}' : '{"replacement":"E011 lacks a CI"}' };
+  } });
+  assert.equal(final.validation.resultValidation?.status, "passed");
+  assert.deepEqual(final.validation.structuredResult, { ...plan, normalization_rules: ["Keep", "E011 lacks a CI"] });
+  const interrupted = await finalizeStructuredResult({ ...defaults, input: planning, output: JSON.stringify(plan),
+    async repair() { throw new Error("repair timed out"); } });
+  assert.match(interrupted.validation.resultValidation?.errors.join(" ") ?? "", /normalization_rules.*800.*repair timed out/);
+});
+
+test("a revision merges only supplied fields, rejects unchanged and invalid plans, and preserves the previous proposal", async () => {
+  const previousPlan = { group_by: ["measure"], normalization_rules: ["Old rule"] };
+  const planning: SubagentInput = { ...input, analysisPhase: "plan", brief: { ...brief, outputJsonSchema: {
+    type: "object", additionalProperties: false, required: ["group_by", "normalization_rules"],
+    properties: { group_by: { type: "array" }, normalization_rules: { type: "array", items: { type: "string" } } },
+  } } };
+  const revise = (output: string) => finalizeStructuredResult({ ...defaults, input: planning, previousPlan, output, enabled: false,
+    async repair() { assert.fail("no repair"); } });
+  const final = await revise('{"normalization_rules":["E011 lacks a CI"]}');
+  assert.deepEqual(final.validation.structuredResult, { group_by: ["measure"], normalization_rules: ["E011 lacks a CI"] });
+  assert.deepEqual(JSON.parse(final.output), final.validation.structuredResult);
+  const indexed = await revise('{"normalization_rules":{"0":"E011 lacks a CI"}}');
+  assert.deepEqual(indexed.validation.structuredResult, final.validation.structuredResult);
+  for (const invalid of ['{"normalization_rules":{"1":"out of range"}}', '{"normalization_rules":{"0":null}}', '{}', '{"group_by":["measure"]}', '{"extra":true}', '{"normalization_rules":null}']) {
+    assert.equal((await revise(invalid)).validation.resultValidation?.status, "failed");
+  }
+  assert.deepEqual(previousPlan.normalization_rules, ["Old rule"]);
+});

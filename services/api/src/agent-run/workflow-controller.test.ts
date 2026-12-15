@@ -13,7 +13,7 @@ import { createMcpWorkspaceTools } from "@sciencediscovery/artifact-manager";
 import { createMcpSourceRegistry } from "@sciencediscovery/mcp-sources";
 import { customMcpAdapter } from "../mcp/custom-adapter.js";
 import { normalizeCustomMcpConfig } from "../mcp/custom-servers.js";
-import { createWorkflowDispatcher } from "./analysis-dispatch.js";
+import { assertWorkflowProgress, createWorkflowDispatcher, WorkflowDispatchBlocked } from "./analysis-dispatch.js";
 import { executeReportCheck, reportForCheck } from "./analysis-delivery.js";
 import { SessionStore } from "../store.js";
 import { normalizePersistedSubagent } from "../store/subagents.js";
@@ -598,4 +598,53 @@ test("coordinated retrieval preserves mandatory parent inputs when replacing lea
       inputRequirements: ["scope.csv"], outputRequirements: ["papers.json"] } });
   assert.deepEqual(input.brief?.inputRequirements, ["scope.csv"]);
   assert.notEqual(input.prompt, "Find papers");
+});
+
+test("a failed revision gets one host recovery with feedback, then blocks without another lead turn", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  const [proposal, review] = acceptedPlan();
+  assert.ok(proposal && review);
+  await h.put({ ...proposal, handoff: handoff("plan", { parentSnapshot: {
+    workspaceId: "parent", snapshot: snapshot(DIGEST), paths: ["data/evidence.csv"],
+  } }) });
+  await h.put({ ...review, structuredResult: { verdict: "REVISE", checks: { useful_statistics: "FAIL" },
+    reasons: ["[audit] " + "x".repeat(1400), "Non-blocking notes: optional figure", "useful_statistics FAIL: E011 lacks a CI"] } });
+  h.scripted.push(() => ({ status: "failed", error: "finish_reason=length" }),
+    () => ({ status: "failed", error: "normalization_rules/3 exceeds 800 characters" }));
+  const advance = await h.controller.tick();
+  assert.ok(advance);
+  assert.equal(advance.executed.length, 2);
+  const [initial, retry] = h.inputs;
+  assert.ok(initial && retry);
+  assert.equal(initial.inputSnapshotFromTaskId, proposal.id);
+  assert.match(initial.prompt, /E011/);
+  assert.doesNotMatch(initial.prompt, /audit|optional figure|finish_reason/);
+  assert.match(retry.prompt, /finish_reason=length/);
+  assert.equal(advance.state.stage, "blocked");
+  assert.equal(advance.state.blockers[0]?.kind, "task_failed");
+  assert.throws(() => assertWorkflowProgress(advance.state), error => error instanceof WorkflowDispatchBlocked
+    && error.fatal && /normalization_rules.*E011/.test(error.message) && !/Three grouping plans/.test(error.message));
+  assert.doesNotThrow(() => assertWorkflowProgress({ ...advance.state, activeTasks: ["running"] }));
+  assert.equal(await h.controller.tick(), undefined);
+});
+
+test("a recovered revision still requires its own independent approval before implementation", async context => {
+  const h = await harness(context);
+  await h.put(evidence());
+  const [proposal, review] = acceptedPlan();
+  assert.ok(proposal && review);
+  await h.put(proposal);
+  await h.put({ ...review, structuredResult: { verdict: "REVISE", reasons: ["Correct the CI count"] } });
+  h.scripted.push(() => ({ status: "failed", error: "finish_reason=length" }),
+    () => ({ resultValidation: passed, structuredResult: { normalization_rules: ["Corrected"] } }),
+    input => {
+      assert.equal(input.analysisPhase, "review-plan");
+      assert.equal(input.planTaskId, "run-2");
+      return { resultValidation: passed, structuredResult: review.structuredResult };
+    });
+  const advance = await h.controller.tick();
+  assert.deepEqual(advance?.state.nextActions, [
+    { kind: "implement", planTaskId: "run-2", planReviewTaskId: "run-3", automatic: false },
+  ]);
 });

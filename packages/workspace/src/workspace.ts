@@ -2960,6 +2960,10 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
         .filter((artifact) => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)
         .map((artifact) => ({ artifact_id: artifact.id, name: artifact.name, version: artifact.currentVersion }));
       const analysisHandoff = options.analysisPreflightEnabled ? analysisTaskHandoff(subagent) : undefined;
+      // The host may have advanced through several stages since this child finished.
+      if (analysisHandoff && advanced?.workflow !== undefined) {
+        analysisHandoff.next_step = "Follow workflow.next for the current stage. Do not repeat stages already run by the host.";
+      }
       const summary = { ...await summarizeSubagentResult(subagent, options.saveSubagentResult), artifacts,
         ...(subagent.delivery && subagent.input.specialistDelegation ? { delivery: {
           status: subagent.delivery.status, files: subagent.delivery.files, missing: subagent.delivery.missing,

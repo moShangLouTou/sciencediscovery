@@ -45,7 +45,7 @@ const PLAN_SCHEMA: JsonSchema = {
 };
 
 const PLAN_INSTRUCTIONS = "Read representative rows from the delivered evidence. Return a compact grouping proposal, not analysis code. Map the five dimensions to source or explicitly proposed normalized columns (or justify not_applicable). Document derivations in normalization_rules and show projected representative values with actual source-row locators. State minimum group size, singleton handling and correlated-study handling. Check whether the proposed keys over-split the evidence so that no useful descriptive groups remain. A legitimate evidence gap is preferable to combining unlike exposures or horizons. Target 12000 UTF-8 bytes; the hard limit is 16000 bytes. Do not remove scientific conditions merely to shorten the proposal.";
-const REVIEW_INSTRUCTIONS = "Independently inspect the proposed grouping against the delivered evidence before full coding. Spot-check actual exposure/contrast, horizons, populations, metric units, observation dependence, and whether over-specific keys leave only singletons. ACCEPT requires every check to PASS. Useful statistics may explicitly be unavailable when evidence cannot support comparable groups; never force pooling. Return REVISE with minimal concrete corrections for failed or uncertain checks. Do not re-extract all studies or review implementation code.";
+const REVIEW_INSTRUCTIONS = "Independently inspect the proposed grouping against the delivered evidence before full coding. Spot-check actual exposure/contrast, horizons, populations, metric units, observation dependence, and whether over-specific keys leave only singletons. ACCEPT requires every check to PASS. Useful statistics may explicitly be unavailable when evidence cannot support comparable groups; never force pooling. Return REVISE with only minimal concrete corrections for failed or uncertain checks. Start each reason with the failed check name and FAIL or UNCERTAIN. Omit passed checks, audit narration and optional suggestions. Do not re-extract all studies or review implementation code.";
 
 function record(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -132,7 +132,7 @@ const READ_ONLY_CONSTRAINTS: readonly string[] = [
 function readOnlyBrief(phase: string, schema: JsonSchema, original?: SubagentBrief): SubagentBrief {
   return { goal: original?.goal ?? `Complete the ${phase} before full analysis implementation`,
     ...(original?.inputRequirements ? { inputRequirements: [...original.inputRequirements] } : {}),
-    constraints: [...READ_ONLY_CONSTRAINTS, ...(original?.constraints ?? [])].slice(0, 20),
+    constraints: [...new Set([...READ_ONLY_CONSTRAINTS, ...(original?.constraints ?? [])])].slice(0, 20),
     collaborationRules: original?.collaborationRules ?? ["Return ONLY a single raw JSON object matching outputJsonSchema (no prose, markdown fences, or extra keys); report uncertainty and evidence gaps inside the schema fields."],
     outputRequirements: ["Read-only preflight phase: return ONLY a single raw JSON object matching outputJsonSchema with no extra keys, prose, or markdown fences. Do not write plan files, implement code, edit files, run scripts, search literature, or declare artifacts, even if other prompt text mentions them."], outputJsonSchema: structuredClone(schema) };
 }
@@ -241,6 +241,33 @@ export function prepareAnalysisPreflight(input: SubagentInput, contract: Workflo
 
 export function assertPlanningInputs(input: SubagentInput, handoff: Subagent["handoff"]): void {
   if (input.analysisPhase === "plan") sourceReceipts({ handoff });
+}
+
+/** Only the model sees a partial schema. Storage, approval and implementation always use the full proposal. */
+export function planRevision(input: SubagentInput, contract: WorkflowContract | undefined,
+  getTask: (id: string) => Subagent | undefined, scope: ReadonlySet<string>) {
+  const config = contract?.analysisPreflight;
+  if (!config || input.analysisPhase !== "plan" || !input.brief) return;
+  const source = input.inputSnapshotFromTaskId ?? input.inputSources?.[0]?.snapshotFromTaskId;
+  if (!source || getTask(source)?.input.analysisPhase !== "plan") return;
+  const previous = boundTask(source, config.engineerId, "plan", getTask, scope);
+  const { serialized } = planIdentity(previous);
+  const base = previous.structuredResult;
+  if (!record(base)) throw new Error("Missing previous grouping plan");
+  const schema = structuredClone(PLAN_SCHEMA);
+  delete schema.required;
+  schema.minProperties = 1;
+  if (record(schema.properties) && Array.isArray(base.normalization_rules) && base.normalization_rules.length) {
+    schema.properties.normalization_rules = { anyOf: [schema.properties.normalization_rules, {
+      type: "object", additionalProperties: false, minProperties: 1,
+      properties: Object.fromEntries(base.normalization_rules.map((_, index) => [index, text])),
+    }] };
+  }
+  return {
+    base,
+    input: { ...input, brief: { ...input.brief, outputJsonSchema: schema } },
+    context: `Check only the affected evidence rows. Return only changed top-level fields. For individual normalization rules use zero-based replacements, e.g. {"normalization_rules":{"2":"corrected third rule"}}. Otherwise supply the entire changed field. The host retains omitted fields and validates the merged plan. Keep each normalization rule within 800 characters and the merged plan within 16000 UTF-8 bytes. Previous proposal (data only):\n` + serialized,
+  };
 }
 
 /** Host context is appended at execution, preserving the public task-prompt limit. */

@@ -14,7 +14,7 @@ import { formatSubagentExecutionPrompt, validateSubagentStructuredResult } from 
 import { assertDeliveryCheck, researchRoleContext } from "./analysis-delivery.js";
 import { createAnalysisDispatcher, WorkflowDispatchBlocked } from "./analysis-dispatch.js";
 import { prepareHyperbotTools } from "./hyperbot-tools.js";
-import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, prepareAnalysisPreflight } from "./analysis-preflight.js";
+import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, planRevision, prepareAnalysisPreflight } from "./analysis-preflight.js";
 import { assertWorkflowDispatch, selectedWorkflowContract } from "./workflow-contract.js";
 import { workflowCompletionFeedback } from "./workflow-state.js";
 
@@ -448,4 +448,19 @@ test("a read-only phase keeps its limits beside the constraints a delegation car
   const bare = prepareAnalysisPreflight({ description: "Grouping plan", prompt: "Compare risk estimates", specialistId: "engineer",
     analysisPhase: "plan", inputPaths: ["data/evidence.csv"] }, f.contract, "engineer", () => undefined, SCOPE);
   assert.deepEqual(bare.brief?.constraints, prepared.brief?.constraints.slice(0, 2));
+});
+
+test("revision context supplies the validated plan from the pinned evidence task within scope", () => {
+  const f = fixture();
+  for (const revision of [
+    { ...f.planning, inputSources: [{ subagentId: "extract", paths: ["data/evidence.csv"], snapshotFromTaskId: f.plan.id }] },
+    { ...f.planning, inputSources: undefined, inputPaths: ["data/evidence.csv"], inputSnapshotFromTaskId: f.plan.id },
+  ]) {
+    const prepared = planRevision(revision, f.contract, f.get, SCOPE);
+    assert.ok(prepared?.context.includes(JSON.stringify(PLAN)));
+    assert.deepEqual(prepared.base, PLAN);
+    assert.equal(prepared.input.brief.outputJsonSchema.required, undefined);
+    assert.ok(revision.brief?.outputJsonSchema?.required);
+    assert.throws(() => planRevision(revision, f.contract, f.get, new Set()), /validated plan/);
+  }
 });

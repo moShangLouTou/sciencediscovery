@@ -226,13 +226,13 @@ import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestra
 import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress } from "../agent-run/research-progress.js";
 import { executeReportCheck, requestedPublications, sectionChecker, publishRequestedFiles, researchRoleContext, sealAnalysisBundle, workspaceOutputFiles } from "../agent-run/analysis-delivery.js";
 import { assessDelivery, deliveredManifest, deliveryManifestRole } from "../agent-run/delivery-contract.js";
-import { createWorkflowDispatcher } from "../agent-run/analysis-dispatch.js";
+import { assertWorkflowProgress, createWorkflowDispatcher } from "../agent-run/analysis-dispatch.js";
 import { selectedWorkflowContract, workflowRunIds } from "../agent-run/workflow-contract.js";
 import { workflowCompletionFeedback } from "../agent-run/workflow-state.js";
 import { createWorkflowController, workflowAdvanceFeedback, workflowRefusalGuidance } from "../agent-run/workflow-controller.js";
 import { originalRequestContext, roleScopeContext } from "../agent-run/delegation-scope.js";
 import { finalizeStructuredResult } from "../agent-run/structured-finalization.js";
-import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs } from "../agent-run/analysis-preflight.js";
+import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, planRevision } from "../agent-run/analysis-preflight.js";
 import { availableWorkflowProfiles, createWorkflowActivation, type WorkflowProfiles } from "../agent-run/workflow-profiles.js";
 import { createAgentPermissionRuntime } from "@sciencediscovery/governance";
 import type { EvolveRunProposal } from "@sciencediscovery/schema";
@@ -2704,12 +2704,13 @@ async function executeAgentRun(
               });
             }
           };
-            const subagentExecutionPrompt = [formatSubagentExecutionPrompt(subagent.input, handoff),
+            const revision = planRevision(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope);
+            const subagentExecutionPrompt = [formatSubagentExecutionPrompt(revision?.input ?? subagent.input, handoff),
               specialist && workflowContract?.outputs?.has(specialist.id) && !["plan", "review-plan"].includes(subagent.input.analysisPhase ?? "")
                 ? `Required publications and formats from the selected workflow. Use the exact filenames in the brief for this round. ${JSON.stringify(workflowContract.outputs.get(specialist.id))}` : "",
               workflowDeadline ? `The whole workflow has ${Math.max(0, Math.floor((workflowDeadline - Date.now()) / 1000))} seconds left, including all remaining stages. Save verified outputs early.` : "",
               researchRoleContext(specialist?.id, specialist?.allowedTools, workflowContract),
-              analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope),
+              revision?.context ?? analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope),
               originalRequestContext(specialist?.id, workflowContract, userRequest, subagent.input.specialistDelegation),
               roleScopeContext(specialist?.id, workflowContract)].filter(Boolean).join("\n\n");
             const history = resumed?.contextRef
@@ -2883,6 +2884,7 @@ async function executeAgentRun(
             const hashes = new Map<string, string>();
             const outputFiles = verifyManifest && !result.suspended ? await workspaceOutputFiles(versions, subagentWorkspaceRoot, hashes) : undefined;
             const finalized = await finalizeStructuredResult({
+              previousPlan: revision?.base,
               implementationFiles: outputFiles && new Set([...outputFiles].filter(([, size]) => size > 0).map(([path]) => path)),
               input: subagent.input, result, output: assistantOutput, signal: childSignal,
               enabled: !effectiveCodexRuntime,
@@ -3130,6 +3132,7 @@ async function executeAgentRun(
     const attempt = await workflowController.tick().then(value => ({ value }), error => ({ error: message(error) }));
     const current = workflowController.state();
     if (!current) return undefined;
+    assertWorkflowProgress(current);
     const executed = "value" in attempt ? attempt.value?.executed ?? [] : [];
     // A refused call is reported as refused unless the host ran the stage that was due instead. The
     // refusal then carries what the workflow still allows, so the lead stops trying stages that are not due.
@@ -3299,6 +3302,7 @@ async function executeAgentRun(
         if (!workflowContract) return undefined;
         // A stage that needs no decision is run here rather than requested from the lead again.
         const advanced = await workflowController.tick();
+        assertWorkflowProgress(workflowController.state());
         return advanced ? workflowAdvanceFeedback(advanced, workflowController)
           : workflowCompletionFeedback(workflowContract, store.listSubagentStates(sessionId, workflowScope), workflowScope);
       },
