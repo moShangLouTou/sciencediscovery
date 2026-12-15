@@ -116,32 +116,139 @@ export async function assertPlanningEvidence(versions: VersionStore, handoff: Su
   }
 }
 
-/** One execution-local state machine. Milestones are suggestions, never tool restrictions or proof of correctness. */
+function timeWeight(role: string) {
+  if (role === "builtin-literature-searcher") return 2;
+  if (role === "builtin-evidence-extractor") return 1.5;
+  return 1;
+}
+
+/** Soft allowance at dispatch. Include the current role once, even on a repair of a completed stage. */
+export function researchTimeShareMs(remainingMs: number, role: string, pendingRoles: readonly string[]) {
+  const roles = new Set(pendingRoles);
+  roles.add(role);
+  let totalWeight = 0;
+  for (const pending of roles) totalWeight += timeWeight(pending);
+  return Math.max(1, remainingMs) * timeWeight(role) / totalWeight;
+}
+
+// Gateway hints live for one request. Recompute both budgets on every eligible request.
+function deliveryPhase(ratio: number) {
+  return ratio >= 0.95 ? 95 : ratio >= 0.85 ? 85 : ratio >= 0.70 ? 70 : ratio >= 0.50 ? 50 : 0;
+}
+
+/**
+ * One execution-local state machine. Milestones are suggestions, never tool restrictions or proof of correctness.
+ * `budget` reports the model turns of the running leg, spent and allowed, for the delivery hints.
+ */
 export function researchProgress(contract: WorkflowContract | undefined, role: string | undefined,
-  input: SubagentInput, check?: ReturnType<typeof evidenceIndex>, recheck?: () => Promise<string | undefined>) {
-  if (!role || !contract?.required.includes(role) || input.analysisPhase === "plan" || input.analysisPhase === "review-plan") return;
+  input: SubagentInput, check?: ReturnType<typeof evidenceIndex>, recheck?: () => Promise<string | undefined>,
+  budget?: () => { used: number; total: number; elapsedMs?: number; shareMs?: number },
+  outputFiles?: () => Promise<ReadonlyMap<string, number>>,
+  publications: readonly string[] = []) {
+  if (!role || !contract?.required.includes(role)) return;
+  const planning = input.analysisPhase === "plan" || input.analysisPhase === "review-plan";
   const search = role === "builtin-literature-searcher";
   const extract = role === "builtin-evidence-extractor";
-  const engineer = role === (contract.analysisPreflight?.engineerId ?? "builtin-code-engineer");
-  if (!search && !extract && !engineer) return;
+  const engineer = !planning && role === (contract.analysisPreflight?.engineerId ?? "builtin-code-engineer");
+  const evaluator = role === (contract.analysisPreflight?.reviewerId ?? "builtin-result-evaluator");
+  const writer = role === "builtin-report-writer";
   const seen = new Set<string>();
   const sent = new Set<string>();
   const messages = new Map<string, string>();
   let repeated = 0;
   let reads = 0;
   let published = false;
+  // The brief has the resolved round number. A preflight never delivers implementation files.
+  const pendingPublications = new Set(planning ? [] : publications.length ? publications
+    : Object.keys(contract.outputs?.get(role) ?? {}).filter(path => !path.includes("{round}")));
+  // Unclassified custom specialists retain their own response contract and get only late reminders.
+  const firstReminder = input.analysisPhase === "review-plan" ? 85
+    : input.analysisPhase === "plan" || engineer ? 70
+    : search || extract || writer ? 50 : 85;
   let changed = false;
+  /** Turns spent when the latest tool result arrived. */
+  let spent = 0;
+  let checkedPhase = 0;
+  let saved: ReadonlyMap<string, number> | undefined;
   function suggest(key: string, message: string) {
     if (!sent.has(key) && !published) messages.set(key, message);
   }
+  async function deliveryBand(suggestion?: string) {
+    if (!budget || published) return suggestion;
+    const { total, elapsedMs, shareMs } = budget();
+    if (!(total > 0)) return suggestion;
+    const used = spent + 1;
+    const turns = deliveryPhase(used / total);
+    const time = deliveryPhase(shareMs && elapsedMs ? elapsedMs / shareMs : 0);
+    const phase = Math.max(turns, time);
+    if (phase < firstReminder) return suggestion;
+    // A slow connector can use up the stage allowance with many turns still on the clock.
+    const notice = time > turns ? "The time allowance for this stage is running down. Reserve time for downstream work. "
+      : `Turn budget: ${used} of ${total} model turns used. `;
+    if (input.analysisPhase === "plan") {
+      if (phase === 70) return notice + "Check the grouping proposal against the required dimensions and representative evidence.";
+      if (phase === 85) return notice + "Stop optional refinements to the grouping proposal. Verify the required checks and source locators.";
+      return notice + "Finish the necessary checks and return the grouping proposal in the required format. Record evidence gaps honestly.";
+    }
+    if (input.analysisPhase === "review-plan") {
+      return notice + (phase === 85
+        ? "Reserve time for the remaining independent plan review checks."
+        : "Return the independent plan review now. ACCEPT only if every check passed. Use REVISE with concrete corrections for failed or uncertain checks.");
+    }
+    if (phase === 50) {
+      const save = "Check what is already saved. Save verified results incrementally in the requested files.";
+      return notice + save + (suggestion ? ` ${suggestion}` : "");
+    }
+
+    // Snapshot once per phase and after relevant writes, never on every read or model retry.
+    if (outputFiles && pendingPublications.size && checkedPhase !== phase) {
+      saved = await outputFiles().catch(() => undefined);
+      checkedPhase = phase;
+    }
+    const snapshot = saved;
+    const missing = snapshot && [...pendingPublications].filter(path => !snapshot.get(path));
+    const status = !missing ? "" : missing.length
+      ? ` Missing or empty required files: ${JSON.stringify(missing)}.`
+      : " Required files are present.";
+    if (engineer) {
+      if (phase === 70) return notice + "Check implementation progress, execution results and outstanding validation." + status;
+      if (phase === 85) return notice + "Stop optional optimization. Run necessary checks and repair concrete failures." + status;
+      return notice + "Complete essential validation and submit the required result. Report failed or unfinished checks. File presence alone does not prove successful execution." + status;
+    }
+    if (evaluator) {
+      if (phase === 85) return notice + "Reserve time for the remaining independent evaluation checks." + status;
+      const properties = input.brief?.outputJsonSchema?.properties;
+      const disposition = record(properties) ? properties.disposition : undefined;
+      const blocked = record(disposition) && Array.isArray(disposition.enum) && disposition.enum.includes("BLOCKED")
+        ? " Use BLOCKED for unresolved prerequisites." : "";
+      return notice + "Return the evaluation in the required format based on actual checks. Never approve unverified results." + blocked + status;
+    }
+    if (!search && !extract && !writer) {
+      return notice + (phase === 85 ? "Reserve time for mandatory checks."
+        : "Return the assigned result in the required format. Report any unresolved checks honestly.") + status;
+    }
+    if (phase === 95) {
+      return notice + "Finish with your final result now. Do not call any more tools. Use the required response format and report any missing outputs honestly." + status;
+    }
+    const stop = writer ? "Finalize the report from verified sources. Start no new research or analysis."
+      : "Start no new searches or fetches. This includes MCP, web, sandbox network requests and scripts run through shell or Python.";
+    if (phase === 85) return notice + stop + " Only save existing results or repair a specific delivery defect." + status;
+    if (missing?.length === 0) return notice + stop + status + " Report gaps and finish unless a concrete defect needs repair.";
+    if (writer) return notice + "Save a complete report draft from verified sources now and identify unresolved gaps." + status;
+    return notice + "Write the requested output files now from verified results. Your next action must save the deliverables. Document gaps instead of expanding scope." + status;
+  }
   return {
     observe(step: SubagentStep) {
+      // A turn start and its model request are reported in either order, but every runtime has counted
+      // the turn of a tool result by the time that result ends.
+      if (budget && step.kind === "tool") spent = Math.max(spent, budget().used);
       if (step.kind !== "tool" || step.status !== "completed") return;
       const name = step.toolName;
       const detail = record(step.details) ? step.details : {};
       if (name === "declare_artifact") {
-        published = true;
-        messages.clear();
+        if (typeof step.args?.path === "string") pendingPublications.delete(step.args.path.replace(/^\.\//, ""));
+        published = pendingPublications.size === 0;
+        if (published) messages.clear();
       }
       if (search && name?.startsWith("mcp__") && Array.isArray(detail.records)) {
         const before = seen.size;
@@ -161,13 +268,15 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
         suggest("capture", "Record verified observations incrementally now, keyed by delivered source IDs. Reuse the source identifiers verbatim. Batch remaining checks and pursue only missing evidence.");
       }
       if (engineer && successful && files.some(path => typeof path === "string" && /\.(csv|tsv|json|xlsx|parquet|rds)$/i.test(path))) {
-        suggest("outputs", "Execution produced data files. Verify required checks and save a checkpoint before further edits. Publish verified deliverables now. Only reopen code for a concrete defect, not optional polish.");
+        suggest("outputs", "Execution produced data files. Verify the results and save a checkpoint before further edits.");
       }
       if (engineer && name === "subagent_files" && step.args?.operation === "checkpoint") {
         messages.delete("outputs");
-        suggest("checkpoint", "Checkpoint saved. Confirm the required files, summary and validation agree. Publish remaining requested artifacts and finish unless a specific check fails.");
+        suggest("checkpoint", "Checkpoint saved. Confirm the required files, summary and validation agree. Publish remaining requested artifacts after successful validation.");
       }
       const modified = successful && Array.isArray(detail.modifiedFiles) ? detail.modifiedFiles : [];
+      const writes = name === "write_file" || name === "edit_file" ? [step.args?.path] : [...files, ...modified];
+      if (writes.some(path => typeof path === "string" && pendingPublications.has(path.replace(/^\.\//, "")))) checkedPhase = 0;
       if (extract && check && (name === "edit_file" && typeof step.args?.path === "string" && /\.json$/i.test(step.args.path)
         || [...files, ...modified].some(path => typeof path === "string" && /\.json$/i.test(path)))) changed = true;
       if ((search || extract) && name === "write_file" && typeof step.args?.path === "string") {
@@ -192,11 +301,14 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
         const conflict = await recheck();
         if (conflict) return conflict;
       }
+      // Keep correctness warnings ahead of delivery. Never invite more exploration during closeout.
       const next = messages.entries().next().value;
-      if (!next) return;
-      messages.delete(next[0]);
-      sent.add(next[0]);
-      return next[1];
+      if (!next) return deliveryBand();
+      const [key, message] = next;
+      messages.delete(key);
+      sent.add(key);
+      if (key === "conflict" || key === "syntax") return message;
+      return deliveryBand(message);
     },
   };
 }

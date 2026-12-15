@@ -27,6 +27,7 @@ import {
   type ConnectorResult,
   type CreateSkillPackageRequest,
   type Subagent,
+  type SubagentInput,
   type Environment,
   type NpuJob,
   type PythonExecutionResult,
@@ -2247,6 +2248,7 @@ test("subagent tools preserve structured governance inputs", async () => {
   const task = tools.find((candidate) => candidate.name === "task");
   assert.ok(task);
   const taskProperties = (task.parameters as unknown as { properties: Record<string, unknown> }).properties;
+  // With a specialist to delegate to, selecting one belongs to delegate_specialist alone.
   assert.deepEqual(Object.keys(taskProperties).toSorted(), [
     "analysisPhase",
     "brief",
@@ -2257,12 +2259,16 @@ test("subagent tools preserve structured governance inputs", async () => {
     "planReviewTaskId",
     "planTaskId",
     "prompt",
-    "specialistId",
     "subagent_type",
     "timeout_seconds",
     "tools",
     "workflow",
   ]);
+  const delegate = tools.find((candidate) => candidate.name === "delegate_specialist");
+  assert.ok(delegate);
+  const delegateProperties = (delegate.parameters as unknown as { properties: Record<string, unknown> }).properties;
+  assert.deepEqual(Object.keys(delegateProperties).toSorted(), ["deliverables", "inputPaths", "inputSources", "objective", "specialistId", "workflow"]);
+  assert.deepEqual((delegate.parameters as unknown as { required?: string[] }).required, ["specialistId", "objective"]);
   const source = { subagentId: "analysis", paths: ["results.csv"] };
   const acceptsSource = (fields: Record<string, string>) => Check(task.parameters, {
     description: "Report", prompt: "Use the analysis results", inputSources: [{ ...source, ...fields }],
@@ -2272,7 +2278,7 @@ test("subagent tools preserve structured governance inputs", async () => {
   assert.ok(acceptsSource({ snapshotFromTaskId: "judge" }));
   assert.equal(acceptsSource({ checkpointId: "saved", snapshotFromTaskId: "judge" }), false);
   assert.deepEqual(taskProperties.subagent_type, {
-    description: "Legacy preset or skill label. Use specialistId to select a specialist. Omit this label or use general or general-purpose to apply smaller explicit max_turns and timeout_seconds. Other labels retain at least the preset defaults and may match a scoped skill. An unknown label creates no role.",
+    description: "Legacy preset or skill label; it does not select a specialist. Omit this label or use general or general-purpose to apply smaller explicit max_turns and timeout_seconds. Other labels retain at least the preset defaults and may match a scoped skill. An unknown label creates no role.",
     maxLength: 80,
     minLength: 1,
     type: "string",
@@ -2291,12 +2297,14 @@ test("subagent tools preserve structured governance inputs", async () => {
     minimum: 1,
     type: "integer",
   });
-  assert.match(JSON.stringify(taskProperties.specialistId), /specialist-evidence/);
-  assert.match(JSON.stringify(taskProperties.specialistId), /specialist-code/);
-  assert.match(JSON.stringify(taskProperties.specialistId), /Reviews biomedical evidence and citation quality/);
-  assert.match(JSON.stringify(taskProperties.specialistId), /tool ceiling: mcp__pubmed__search.*cannot be widened/);
-  assert.equal(JSON.stringify(task.parameters).split("Reviews biomedical evidence and citation quality.").length - 1, 1);
+  assert.match(JSON.stringify(delegateProperties.specialistId), /specialist-evidence/);
+  assert.match(JSON.stringify(delegateProperties.specialistId), /specialist-code/);
+  assert.match(JSON.stringify(delegateProperties.specialistId), /Reviews biomedical evidence and citation quality/);
+  assert.match(JSON.stringify(delegateProperties.specialistId), /tool ceiling: mcp__pubmed__search.*cannot be widened/);
+  // The catalog is listed once, in the entry that selects a specialist.
+  assert.equal(JSON.stringify([task.parameters, delegate.parameters]).split("Reviews biomedical evidence and citation quality.").length - 1, 1);
   assert.doesNotMatch(task.description, /Available specialists|specialist-code|specialist-evidence/);
+  assert.doesNotMatch(delegate.description, /Available specialists|specialist-code|specialist-evidence/);
   assert.match(task.description, /wait for its terminal result/);
   assert.match(task.description, /artifact ID\/version/);
   assert.match(JSON.stringify(taskProperties.prompt), /description never substitutes for prompt/);
@@ -2333,12 +2341,11 @@ test("subagent tools preserve structured governance inputs", async () => {
     tools: [],
     max_turns: 900,
     prompt: "Read the inputs, run method A, and summarize the result.",
-    specialistId: "specialist-evidence",
     subagent_type: "method-a-worker",
     timeout_seconds: 12_000,
   });
   assert.equal(subagentDescription, "Compare method A");
-  assert.equal(subagentSpecialistId, "specialist-evidence");
+  assert.equal(subagentSpecialistId, undefined, "task no longer selects a specialist when delegate_specialist is offered");
   assert.equal(subagentMaxTurns, 900);
   assert.equal(subagentTimeoutSeconds, 12_000);
   assert.equal((result.details as { subagent: Subagent }).subagent.input.analysisPhase, "implement");
@@ -3330,6 +3337,56 @@ test("task forwards retained file sources and reports the child's workspace iden
   assert.deepEqual(summary.input_snapshots, [{ subagent_id: "previous-analysis", snapshot_id: `sha256:${"a".repeat(64)}`,
     paths, snapshot_from_task_id: "evaluator" }]);
   assert.match(task.description, /inputSources/);
+});
+
+test("task returns the host's workflow report, and a refused call yields to a stage the host ran", async () => {
+  const child = (id: string, input: SubagentInput): Subagent => ({ id, sessionId: "session", parentTurnId: "run", createdAt: new Date().toISOString(),
+    input, status: "completed", steps: [], maxTurns: 10, turnCount: 2, timeoutSeconds: 60 });
+  const base = { enabledConnectorIds: [], executePython: async () => { throw new Error("unused"); } };
+  const taskOf = (tools: ReturnType<typeof createWorkspaceTools>) => {
+    const task = tools.find(tool => tool.name === "task");
+    assert.ok(task);
+    return task;
+  };
+  const tools = createWorkspaceTools(process.cwd(), { ...base, analysisPreflightEnabled: true,
+    runSubagent: async input => child("lead-call", { ...input, analysisPhase: "plan" }),
+    afterSubagent: async outcome => {
+      assert.equal(outcome.subagent?.id, "lead-call");
+      return { workflow: { stage: "implementation_sealed", next: [] } };
+    } });
+  const result = await taskOf(tools).execute("call", { description: "Evaluate", prompt: "Evaluate the package" });
+  const summary = JSON.parse((result.content[0] as { text: string }).text);
+  assert.equal(summary.id, "lead-call");
+  assert.match(summary.analysis_handoff.next_step, /workflow.next/);
+  assert.deepEqual(summary.workflow, { stage: "implementation_sealed", next: [] });
+
+  const resumed = createWorkspaceTools(process.cwd(), { ...base,
+    runSubagent: async input => ({ ...child("original", input), status: "failed" as const }),
+    afterSubagent: async ({ subagent }) => {
+      assert.ok(subagent);
+      return { subagent: child(subagent.id, subagent.input), workflow: { stage: "published" } };
+    } });
+  const updated = await taskOf(resumed).execute("retry", { description: "Publish", prompt: "Publish evidence" });
+  assert.equal(JSON.parse((updated.content[0] as { text: string }).text).status, "completed");
+
+  // The lead's call was refused, and the host ran the stage that was due instead.
+  const substituted = createWorkspaceTools(process.cwd(), { ...base,
+    runSubagent: async () => { throw new Error("Workflow stage builtin-code-engineer requires completed experts"); },
+    afterSubagent: async outcome => {
+      assert.equal(outcome.subagent, undefined);
+      assert.match(String((outcome.error as Error).message), /requires completed experts/);
+      return { subagent: child("host-evaluation", { description: "Full evaluation", prompt: "Evaluate" }), workflow: { stage: "evaluated" } };
+    } });
+  const replaced = await taskOf(substituted).execute("call", { description: "Publish", prompt: "Publish the outputs" });
+  const replacement = JSON.parse((replaced.content[0] as { text: string }).text);
+  assert.equal(replacement.id, "host-evaluation");
+  assert.equal(replacement.workflow.stage, "evaluated");
+  assert.equal((replaced.details as { subagent: Subagent }).subagent.id, "host-evaluation");
+
+  // Nothing was due: the refusal itself reaches the model.
+  const refused = createWorkspaceTools(process.cwd(), { ...base,
+    runSubagent: async () => { throw new Error("Workflow stage is not allowed"); }, afterSubagent: async () => undefined });
+  await assert.rejects(taskOf(refused).execute("call", { description: "Anything", prompt: "Do something" }), /Workflow stage is not allowed/);
 });
 
 test("edit_file batches ordered corrections and leaves files unchanged on a failed edit", async () => {

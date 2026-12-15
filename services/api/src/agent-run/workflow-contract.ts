@@ -1,10 +1,15 @@
 // Copyright (C) 2026 Huawei Technologies Co., Ltd
 // SPDX-License-Identifier: Apache-2.0
 
+import { declaredDeliverablePath } from "../reviewer-specialist/required-deliverables.js";
 import type { SessionRun, Subagent } from "@sciencediscovery/schema";
 
 export interface WorkflowContract {
   required: readonly string[];
+  /** Resolved from the selected specialists, never from a model call. */
+  checkers?: ReadonlyMap<string, string>;
+  budgetMs?: number;
+  outputs?: ReadonlyMap<string, Record<string, string>>;
   after: ReadonlyMap<string, readonly string[]>;
   analysisPreflight?: { engineerId: string; reviewerId: string };
 }
@@ -23,13 +28,40 @@ function ids(value: unknown): string[] {
 /** Only explicit metadata on the selected frozen packages activates enforcement. */
 export function selectedWorkflowContract(skills: readonly { id: string; metadata?: Record<string, unknown> }[], explicitSkillIds?: ReadonlySet<string>): WorkflowContract | undefined {
   const after = new Map<string, string[]>();
+  const outputs = new Map<string, Record<string, string>>();
+  let budgetMs: number | undefined;
   let analysisPreflight: WorkflowContract["analysisPreflight"];
   for (const skill of skills) {
     if (explicitSkillIds && !explicitSkillIds.has(skill.id)) continue;
     const raw = skill.metadata?.execution_contract;
     if (raw === undefined) continue;
-    if (!record(raw) || raw.version !== 1 || Object.keys(raw).some(key => !["version", "required_specialist_ids", "after", "analysis_preflight"].includes(key))) {
+    if (!record(raw) || raw.version !== 1 || Object.keys(raw).some(key => !["version", "required_specialist_ids", "after", "analysis_preflight", "budget_ms", "outputs"].includes(key))) {
       throw new Error(`Invalid workflow execution_contract in ${skill.id}`);
+    }
+    if (raw.budget_ms !== undefined) {
+      if (typeof raw.budget_ms !== "number" || !Number.isSafeInteger(raw.budget_ms) || raw.budget_ms < 1000 || raw.budget_ms > 2147483647) {
+        throw new Error("Workflow budget_ms must be a positive duration between 1000 and 2147483647 milliseconds");
+      }
+      budgetMs = Math.min(budgetMs ?? Infinity, raw.budget_ms);
+    }
+    // An extension may name outputs of a profile selected later. Names alone never activate a role.
+    if (raw.outputs !== undefined) {
+      if (!record(raw.outputs)) throw new Error("Invalid workflow output contract");
+      for (const [role, declarations] of Object.entries(raw.outputs)) {
+        if (!role || role.length > 128 || !record(declarations) || !Object.keys(declarations).length) throw new Error("Invalid workflow output role");
+        const files = { ...outputs.get(role) };
+        for (const [path, format] of Object.entries(declarations)) {
+          const resolved = path.replaceAll("{round}", "1");
+          if (declaredDeliverablePath(resolved) !== resolved || path.startsWith("inputs/") || path === "handoff.json"
+            || path.split("/").some(part => !part || part === ".")
+            || typeof format !== "string" || format.length > 1000 || (files[path] !== undefined && files[path] !== format)) {
+            throw new Error(`Invalid or conflicting workflow output for ${role}: ${path}`);
+          }
+          files[path] = format;
+        }
+        outputs.set(role, files);
+        if (outputs.size > 16 || Object.keys(files).length > 18) throw new Error("Too many workflow output declarations");
+      }
     }
     const required = ids(raw.required_specialist_ids);
     if (!required.length) throw new Error(`Workflow execution_contract in ${skill.id} requires at least one Specialist`);
@@ -70,7 +102,7 @@ export function selectedWorkflowContract(skills: readonly { id: string; metadata
     visiting.delete(id); visited.add(id);
   };
   for (const id of after.keys()) visit(id);
-  return { required: [...after.keys()], after, ...(analysisPreflight ? { analysisPreflight } : {}) };
+  return { required: [...after.keys()], after, ...(outputs.size ? { outputs } : {}), ...(budgetMs ? { budgetMs } : {}), ...(analysisPreflight ? { analysisPreflight } : {}) };
 }
 
 /** User follow-ups start a new scope; only host-recorded continuations inherit it. */
@@ -88,18 +120,65 @@ export function workflowRunIds(runs: readonly Pick<SessionRun, "id" | "automatic
   return scope;
 }
 
-export type WorkflowTask = Pick<Subagent, "id" | "specialistId" | "status" | "turnCount" | "parentTurnId"> & {
-  input: Pick<Subagent["input"], "specialistId" | "analysisPhase" | "planReviewTaskId" | "planTaskId">;
-  delivery?: { digest?: string; implementationId?: string; disposition?: string; evaluationId?: string };
-  resultValidation?: Pick<NonNullable<Subagent["resultValidation"]>, "status">;
-};
-
-function completed(tasks: readonly WorkflowTask[], scope: ReadonlySet<string>) {
-  return tasks.filter(task => scope.has(task.parentTurnId) && task.status === "completed" && task.turnCount > 0
-    && task.resultValidation?.status !== "failed");
+export interface WorkflowDelivery {
+  audit?: NonNullable<Subagent["delivery"]>["audit"];
+  publication?: NonNullable<Subagent["delivery"]>["publication"];
+  /** Delivery assessment. Absent on records written before delivery contracts existed; those count as ready. */
+  status?: "ready" | "partial" | "missing";
+  files?: string[];
+  /** Requested outputs the task did not deliver. */
+  missing?: string[];
+  coverage?: "SUFFICIENT" | "PARTIAL" | "INSUFFICIENT";
+  /** Analysis version binding derived from sealed bundles and delivery receipts. */
+  digest?: string;
+  /** Files in the sealed bundle, when the task carries one. */
+  fileCount?: number;
+  implementationId?: string;
+  disposition?: string;
+  evaluationId?: string;
 }
 
-function contributions(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope: ReadonlySet<string>) {
+export type WorkflowTask = Pick<Subagent, "id" | "specialistId" | "status" | "turnCount" | "parentTurnId" | "failureCode"> & {
+  /** Bounded failure reason. */
+  error?: string;
+  input: Pick<Subagent["input"], "specialistId" | "analysisPhase" | "planReviewTaskId" | "planTaskId">;
+  delivery?: WorkflowDelivery;
+  /** Scientific decision of a validated plan review or full evaluation. */
+  decision?: { verdict?: string; checks?: Record<string, string>; reasons?: string[]; requiredCorrections?: string[]; findings?: string };
+  redeliveries?: number;
+  resultValidation?: Pick<NonNullable<Subagent["resultValidation"]>, "status" | "repairFailure">;
+  /** The task's own model context is saved, so a host resume continues it instead of starting over. */
+  contextSaved?: boolean;
+};
+
+export function workflowRole(task: WorkflowTask): string {
+  return task.specialistId ?? task.input.specialistId ?? "";
+}
+
+/** A task is a finished contribution only when it ended normally and met its delivery contract. */
+export function delivered(task: WorkflowTask): boolean {
+  return task.status === "completed" && (task.turnCount > 0 || !!task.delivery?.audit) && !task.delivery?.audit?.missing?.length && task.resultValidation?.status !== "failed"
+    && task.delivery?.status !== "partial" && task.delivery?.status !== "missing";
+}
+
+const REVIEW_CHECKS = ["measure", "exposure", "population", "time_horizon", "units", "useful_statistics", "independence"];
+
+/** ACCEPT alone is not approval: every independent scientific check must PASS. */
+export function workflowPlanAccepted(review: WorkflowTask): boolean {
+  const checks = review.decision?.checks;
+  return review.decision?.verdict === "ACCEPT" && !review.decision.requiredCorrections?.length && !!checks && REVIEW_CHECKS.every(check => checks[check] === "PASS");
+}
+
+function inScope(task: WorkflowTask, scope: ReadonlySet<string> | undefined): boolean {
+  return !scope || scope.has(task.parentTurnId);
+}
+
+function completed(tasks: readonly WorkflowTask[], scope?: ReadonlySet<string>) {
+  return tasks.filter(task => inScope(task, scope) && delivered(task));
+}
+
+/** Finished contributions per role. Preflight planning and review never stand in for an implementation or evaluation. */
+export function contributions(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope?: ReadonlySet<string>) {
   const finished = completed(tasks, scope);
   const config = contract.analysisPreflight;
   const implementation = finished.filter(task => (task.specialistId ?? task.input.specialistId) === config?.engineerId
@@ -117,14 +196,15 @@ function contributions(contract: WorkflowContract, tasks: readonly WorkflowTask[
     if (config && role === "builtin-report-writer" && implementation?.delivery?.digest) {
       return task === writer && !!evaluation && task.delivery?.evaluationId === evaluation.id && task.delivery.digest === implementation.delivery.digest;
     }
+    if (role && contract.checkers?.has(role)) return !!writer && task.delivery?.audit?.writerId === writer.id && index > finished.indexOf(writer);
     if (writer && role && contract.after.get(role)?.includes("builtin-report-writer")) return index > finished.indexOf(writer);
     return true;
   });
 }
 
 /** Formatting/execution failures cannot consume scientific revision slots or retry indefinitely. */
-export function analysisPlanAttempts(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope: ReadonlySet<string>, excludeId?: string) {
-  const plans = tasks.filter(task => task.id !== excludeId && scope.has(task.parentTurnId) && task.turnCount > 0
+export function analysisPlanAttempts(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope?: ReadonlySet<string>, excludeId?: string) {
+  const plans = tasks.filter(task => task.id !== excludeId && inScope(task, scope) && task.turnCount > 0
     && task.status !== "running" && task.input.analysisPhase === "plan"
     && (task.specialistId ?? task.input.specialistId) === contract.analysisPreflight?.engineerId);
   const validated = plans.filter(task => task.status === "completed" && task.resultValidation?.status === "passed").length;
@@ -147,16 +227,4 @@ export function assertWorkflowDispatch(contract: WorkflowContract | undefined, r
   const roles = new Set(finished.map(task => task.specialistId ?? task.input.specialistId));
   const missing = (contract.after.get(role) ?? []).filter(id => !roles.has(id));
   if (missing.length) throw new Error(`Workflow stage ${role} requires completed experts: ${missing.join(", ")}. Complete the prerequisites first and reuse their outputs.`);
-}
-
-export function workflowCompletionFeedback(contract: WorkflowContract, tasks: readonly WorkflowTask[], scope: ReadonlySet<string>): string | undefined {
-  const finished = contributions(contract, tasks, scope);
-  const missing = contract.required.filter(id => !finished.some(task => (task.specialistId ?? task.input.specialistId) === id));
-  if (!missing.length) return undefined;
-  const existing = tasks.filter(task => scope.has(task.parentTurnId) && contract.required.includes(task.specialistId ?? task.input.specialistId ?? "")).slice(-32).map(task => ({
-    task_id: task.id, specialist_id: task.specialistId ?? task.input.specialistId, status: task.status, analysis_phase: task.input.analysisPhase, disposition: task.delivery?.disposition,
-  }));
-  return `Workflow completion is not accepted. Required experts have not completed: ${missing.join(", ")}.\n`
-    + `Recent workflow tasks (at most 32): ${JSON.stringify(existing)}\n`
-    + "Complete only the missing contributions in prerequisite order. Reuse existing artifacts and retained task files; inspect subagent_files for interrupted work. Do not repeat completed research or rebuild working code. Wait for any existing running task instead of creating a duplicate. Delegate to the actual Specialist IDs; doing their work yourself does not satisfy the contract. If a prerequisite cannot be completed, report the blocker honestly instead of claiming success.";
 }

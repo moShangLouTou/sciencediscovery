@@ -19,7 +19,7 @@ import type { AddressInfo } from "node:net";
 
 import type { AgentEvent } from "@sciencediscovery/orchestration";
 import type { WebBackend } from "@sciencediscovery/schema";
-import { isFatalToolError, RUN_FAILURE_CODES, type RunFailureCode } from "@sciencediscovery/schema";
+import { isFatalToolError, RUN_FAILURE_CODES, SPECIALIST_DELEGATION_TOOL, type RunFailureCode } from "@sciencediscovery/schema";
 import { isDeferredToolName, TOOL_SEARCH_NAME, TOOL_SEARCH_SPEC, requiredArgumentsOf, type AgentTool } from "@sciencediscovery/tools";
 
 import { DurableContextStore } from "@sciencediscovery/context";
@@ -149,7 +149,6 @@ export const SUBAGENT_DELEGATION_SECTION = [
 export const UNSANDBOXED_SUBAGENT_SECTION = [
   "## Delegation is restricted in this execution mode",
   "This run executes directly on the host without a sandbox, so JiuwenSwarm's own sub-agent tools (subagent_spawn, subagent_wait and their lifecycle tools) are disabled: those agents would run outside ScienceDiscovery's tools, approvals, workspace handoff and audit.",
-  "Use ScienceDiscovery's own `task` tool for delegation; it runs a fully governed nested run.",
   "Installing the sandbox engine plugin (Provider B) re-enables the native sub-agent delegation.",
 ].join("\n");
 
@@ -508,7 +507,7 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
     // `task` bridge stays available.
     const jiuwenSwarmSubagents = allJiuwenSwarmTools && this.options.unsandboxedExecution !== true
       && (this.config.subagents ?? "task") === "jiuwenswarm" && tools.has("task");
-    if (jiuwenSwarmSubagents) tools.delete("task");
+    if (jiuwenSwarmSubagents) for (const name of ["task", SPECIALIST_DELEGATION_TOOL]) tools.delete(name);
     await this.installSkills(tools, allJiuwenSwarmTools);
     this.loadSkill = (id) => {
       registry.promoteTools(["read_skill", ...(id === "skill-creator" ? ["create_skill"] : [])]);
@@ -920,6 +919,8 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
   ): Promise<string> {
     const { config: model } = this.options;
     const toolNames = new Set(tools.keys());
+    // Either delegation entry keeps a call open while its child executes.
+    const waitsForChildren = toolNames.has("task") || toolNames.has(SPECIALIST_DELEGATION_TOOL);
     // The same system prompt the native loop would send: the model is tuned to it.
     // The run contract changes every turn; it is sent apart and put last, so that what comes before it is the
     // same on every request (and can be cached by the provider).
@@ -938,9 +939,18 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
       ...(jiuwenSwarmPlans ? [TODO_PLANNING_SECTION] : []),
       ...(jiuwenSwarmSubagents ? [SUBAGENT_DELEGATION_SECTION] : []),
     ];
-    const delegationRule = jiuwenSwarmSubagents ? [] : [toolNames.has("task")
-      ? "Delegation for this run uses only the platform task tool. Swarm-native subagent tools are unavailable; ignore any generic instructions recommending them. If task is not visible, discover it with tool_search(query=\"select:task\"); then use task to delegate and collect results."
-      : "Delegation is unavailable for this run. Ignore any generic instructions recommending Swarm-native subagent tools; complete the assigned work with the available tools."];
+    const delegationRule = jiuwenSwarmSubagents ? [] : waitsForChildren ? [
+      "Swarm-native subagent tools are unavailable; ignore any generic instructions recommending them.",
+      ...(toolNames.has("task") ? [
+        toolNames.has(SPECIALIST_DELEGATION_TOOL)
+          ? "Use task for general work whose steps you direct."
+          : "Delegation for this run uses only the platform task tool.",
+        'If task is not visible, discover it with tool_search(query="select:task"); then use task to delegate and collect results.',
+      ] : []),
+      ...(toolNames.has(SPECIALIST_DELEGATION_TOOL) ? [
+        'To hand an objective to a registered specialist use delegate_specialist. If it is not visible, discover it with tool_search(query="select:delegate_specialist").',
+      ] : []),
+    ] : ["Delegation is unavailable for this run. Ignore any generic instructions recommending Swarm-native subagent tools; complete the assigned work with the available tools."];
     const systemPromptSeed = this.options.seedModelContext && this.options.gatewayHistory?.length
       ? seedHistoryText(this.options.gatewayHistory) : "";
     const clarificationRule = "Ask clarification questions in a regular assistant message. Include any choices the user needs and end the turn so they can reply in chat.";
@@ -984,9 +994,9 @@ class JiuwenSwarmAgent implements NativeAgentHandle {
         // A parent `task` call remains open while its child executes. The
         // parent's active-run deadline pauses for that wait, but JiuwenSwarm's
         // MCP deadline does not; it must outlast the largest allowed child.
-        ...((this.options.runTimeoutMs || tools.has("task")) ? { toolTimeoutSeconds: Math.ceil(Math.max(
+        ...((this.options.runTimeoutMs || waitsForChildren) ? { toolTimeoutSeconds: Math.ceil(Math.max(
           this.options.runTimeoutMs ?? 0,
-          tools.has("task") ? subagentCapableParentRunTimeoutMs() : 0,
+          waitsForChildren ? subagentCapableParentRunTimeoutMs() : 0,
         ) / 1000) } : {}),
         ...(tools.has("configuration") ? { configurationWaitTimeoutSeconds: 24 * 60 * 60 + 60 } : {}),
         tools: [...tools.values()].map((tool) => ({

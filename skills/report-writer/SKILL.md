@@ -19,6 +19,12 @@ Trace each finding to its originating domain and source. Where domains overlap, 
 
 Use actual graph identities for required provenance. A PMID alone does not establish a DbRecord alias. For registered Papers use their linked Evidence and Claims. Resolve required aliases and publish claims before declaring the artifact. Report unresolved provenance precisely without guessing identifiers.
 
+## Completion and repair scope
+
+- Complete when the report uses the accepted analysis version and its numbers, denominators, statistic labels, ratio directions and citations have been checked.
+- A necessary repair is a figure or citation that disagrees with the sources, a missing requested section or format rule, or a claim without support. Correct it in the report.
+- A contradiction in the sources or a defect in the analysis is reported to the lead with its location. Do not redo the analysis or resolve it yourself. Stylistic improvements are optional.
+
 ## Verify and publish
 
 Check the written report against the evaluated originals for key numbers, denominators, statistic labels, ratio directions and source support. Record the supporting path and row or field for each key quantitative claim in a compact handoff. Check the exact requested path, required ATX headings outside code fences, and explicit length constraints together. Batch corrections and verify changed passages before publication.

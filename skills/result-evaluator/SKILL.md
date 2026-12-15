@@ -13,6 +13,12 @@ For a host-assigned read-only grouping-plan review, inspect the proposed field d
 
 This skill evaluates analysis results against predefined criteria and decides ACCEPT_AND_PROCEED or REVISE_AND_RETRY. It follows a 4-phase protocol: **criterion alignment → multi-dimensional evaluation with Source Reliability hard gate → statistical methodology audit → overall assessment**. Hallucination detected → immediate REVISE; any checklist dimension FAIL → mandatory REVISE (hard gate, overrides scoring).
 
+## Completion and repair scope
+
+- Complete when the supplied version has been independently checked for method, statistics and reproducibility, and the decision names concrete findings with their locations.
+- A defect that affects the user's requirement, a result or reproducibility requires a correction: name the defect and the version it belongs to.
+- An optional extension, such as a study, test or plot the user did not request, is listed separately as a suggestion or limitation. It does not by itself fail a dimension or require a revision.
+
 ## Input Sources
 
 This skill evaluates analysis results with methodology documentation. Accepted input formats:

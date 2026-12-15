@@ -6,21 +6,21 @@ metadata:
     version: 1
     profiles:
       knowledge:
-        description: Literature retrieval and structured evidence extraction; omit when supplied data suffices.
+        description: Literature retrieval and evidence extraction; omit when supplied data suffices.
         execution_contract:
           version: 1
           required_specialist_ids: [builtin-literature-searcher, builtin-evidence-extractor]
           after:
             builtin-evidence-extractor: [builtin-literature-searcher]
       data:
-        description: Code-based analysis with independent result evaluation; no preliminary scientific grouping review.
+        description: Code-based analysis with independent result evaluation; no grouping review.
         execution_contract:
           version: 1
           required_specialist_ids: [builtin-code-engineer, builtin-result-evaluator]
           after:
             builtin-result-evaluator: [builtin-code-engineer]
       comparative-data:
-        description: Compare or summarize study estimates across exposure, population, metric, units or time horizon; independently review comparable grouping before coding. Choose instead of data.
+        description: Compare study estimates across groups after an independent grouping review; choose instead of data.
         execution_contract:
           version: 1
           required_specialist_ids: [builtin-evidence-extractor, builtin-code-engineer, builtin-result-evaluator]
@@ -30,7 +30,7 @@ metadata:
             engineer_id: builtin-code-engineer
             reviewer_id: builtin-result-evaluator
       report:
-        description: Produce requested final reports from the active upstream stages; omit when no report is requested.
+        description: Final reports from the active upstream stages; omit when no report is requested.
         execution_contract:
           version: 1
           required_specialist_ids: [builtin-report-writer]
@@ -51,7 +51,7 @@ metadata:
 
 Select only the requested domains. A knowledge-only or data-only workflow is valid when explicitly requested.
 
-When supported, set `task.workflow` on the first dispatch with `skillId: "science-research-team"` and a `profiles` array. Repeat the same declaration for every task in an initial parallel batch. The host retains these stages across continuations.
+When supported, set the `workflow` argument on the first delegation with `skillId: "science-research-team"` and a `profiles` array. Repeat the same declaration for every call in an initial parallel batch. The host retains these stages across continuations.
 
 - Select `knowledge` for literature discovery and extraction.
 - Select `data` for ordinary computation or `comparative-data` for study estimates requiring independent grouping review. Never select both. Supplied comparative data needs evidence inspection only before planning, without added retrieval.
@@ -68,7 +68,7 @@ Do not upgrade a lightweight request into a team workflow merely because team to
 
 ## Coordination
 
-Derive each brief from the user's question, required outputs and scientific validity checks. State which decision the work supports and what evidence will finish it. Never invent a minimum number of studies, databases, populations, metrics, branches or report sections. A missing optional detail can remain a documented limitation.
+You own the user's question, the choice of experts and the integration of their results. For each expert, state the objective (the question it must answer or what it must produce), the user's explicit requirements and the exact deliverables, and which decision the work supports. The expert decides the search tactics, the extraction and analysis method, whether the evidence suffices and when its work is complete. Do not add methods, databases, source counts, review duties or deliverables that neither the user nor the selected workflow asks for. Never invent a minimum number of studies, databases, populations, metrics, branches or report sections. A missing optional detail can remain a documented limitation.
 
 Read [references/workflow.md](references/workflow.md) in full before dispatch. For data analysis also read [references/analysis-principles.md](references/analysis-principles.md). Use the runtime Skill loader (Hyperbot `read_skill` with the same name and each continuation path in order). Only use filesystem access when explicitly supported. Never guess paths or reload pages already in context.
 

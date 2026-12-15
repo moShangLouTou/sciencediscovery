@@ -1,14 +1,17 @@
 // Copyright (C) 2026 Huawei Technologies Co., Ltd
 // SPDX-License-Identifier: Apache-2.0
 
+import { randomUUID } from "node:crypto";
 import { committedWorkspaceSnapshot, workspaceSnapshotFiles, type VersionStore } from "@sciencediscovery/cas";
 import type { JsonSchema, Subagent, SubagentInput, SubagentStep } from "@sciencediscovery/schema";
 import type { SessionStore } from "../store.js";
 import { createSubagentFilesTool } from "../subagents/index.js";
 import { normalizeSubagentInputSources } from "../store/subagents.js";
+import { declaredDeliverablePath } from "../reviewer-specialist/required-deliverables.js";
+import { deliveryManifestRole } from "./delivery-contract.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 
-const roles = ["code", "data", "results", "summary"];
+const roles = ["code", "data", "results", "summary", "validation"];
 const manifest: JsonSchema = { type: "object", additionalProperties: false, required: roles,
   properties: {
     ...Object.fromEntries([...roles, "supporting"].map(key => [key, {
@@ -18,20 +21,53 @@ const manifest: JsonSchema = { type: "object", additionalProperties: false, requ
     notes: { type: "array", maxItems: 64, items: { type: "string", maxLength: 2000 } },
   } };
 
-export async function implementationFiles(versions: VersionStore, root: string) {
+/** A task's own files with their sizes. Handoff bookkeeping is not a deliverable. */
+export async function workspaceOutputFiles(versions: VersionStore, root: string, hashes?: Map<string, string>): Promise<Map<string, number>> {
   const files = await workspaceSnapshotFiles(versions, await committedWorkspaceSnapshot(versions, root));
-  return new Set(files.map(file => file.path).filter(path => path !== "handoff.json"
-    && !path.startsWith("subagents/") && !path.startsWith("tracks/")));
+  const sizes = new Map<string, number>();
+  for (const file of files) {
+    if (file.path === "handoff.json" || file.path.startsWith("subagents/") || file.path.startsWith("tracks/")) continue;
+    sizes.set(file.path, file.content.size);
+    hashes?.set(file.path, file.content.digest.slice(7));
+  }
+  return sizes;
 }
+
+export async function implementationFiles(versions: VersionStore, root: string) {
+  return new Set((await workspaceOutputFiles(versions, root)).keys());
+}
+
+const DELIVERY_CONTEXT = "Write the complete package to your workspace before the final response; files that exist only in your answer are not delivered. Save verified records as you go so an interrupted task keeps them. Your final response is the host delivery result: the existing package paths, any requested output you could not produce, and your coverage.";
 
 const evaluation: JsonSchema = { type: "object", additionalProperties: false, required: ["disposition", "findings"],
   properties: { disposition: { type: "string", enum: ["ACCEPT", "REPAIR", "REPLAN", "BLOCKED"] },
     findings: { type: "string", minLength: 1, maxLength: 6000 } } };
 
+/** Apply the frozen file contract after phase selection. A read-only plan never publishes files. */
+export function bindWorkflowOutputs(input: SubagentInput, contract: WorkflowContract | undefined, tasks: readonly WorkflowTask[]): SubagentInput {
+  const role = input.specialistId;
+  if (!role || !contract?.required.includes(role) || input.analysisPhase === "plan" || input.analysisPhase === "review-plan") return input;
+  const outputs = contract.outputs?.get(role);
+  if (!outputs) return input;
+  const round = 1 + tasks.filter(task => task.specialistId === role && task.input.analysisPhase === input.analysisPhase
+    && task.status === "completed" && task.resultValidation?.status !== "failed").length;
+  const paths = Object.keys(outputs).map(path => path.replaceAll("{round}", String(round)));
+  const brief = input.brief ?? { goal: input.description, constraints: ["Use the supplied inputs and workflow output formats."],
+    collaborationRules: ["Report any missing outputs."], outputRequirements: paths };
+  return { ...input, brief: { ...brief, outputRequirements: paths } };
+}
+
+/** Only explicit file requirements authorize publication. Never publish every intermediate in a snapshot. */
+export function requestedPublications(input: SubagentInput): string[] {
+  return [...new Set((input.brief?.outputRequirements ?? []).map(declaredDeliverablePath)
+    .filter((path): path is string => !!path && !path.startsWith("inputs/") && path !== "handoff.json"))];
+}
+
 function structured(input: SubagentInput, schema: JsonSchema, instruction: string): SubagentInput {
+  if (requestedPublications(input).length > 18) throw new Error("The structured analysis brief supports up to 18 explicit output paths");
   return { ...input, brief: { goal: input.description, constraints: ["Use the delivered versions."],
     collaborationRules: ["Report evidence gaps honestly."], ...input.brief,
-    outputRequirements: [instruction, "Return only the host JSON result. This supersedes conflicting response formats."],
+    outputRequirements: [...requestedPublications(input), instruction, "Return only the host JSON result. This supersedes conflicting response formats."],
     outputJsonSchema: structuredClone(schema) } };
 }
 
@@ -39,22 +75,30 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Keep the exact file names. A mixed summary may also carry coordinator-requested narrative. */
-export function checkManifest(result: unknown, files: ReadonlySet<string>) {
-  if (!record(result) || !Array.isArray(result.summary)) throw new Error("Missing analysis summary file list");
-  const notes = Array.isArray(result.notes) ? [...result.notes] : [];
-  const summary = result.summary.filter(item => {
+/** Keep the exact file names. A mixed list may also carry narrative, which becomes a note instead of a missing file. */
+function listedPaths(result: Record<string, unknown>, key: string, files: ReadonlySet<string>, notes: string[]): string[] {
+  return (Array.isArray(result[key]) ? result[key] : []).filter((item): item is string => {
     if (typeof item !== "string" || files.has(item) || item.trim().split(/\s+/).length < 4
       || /\.\w+$/.test(item) || item.startsWith("/") || item.includes("../")) return true;
     notes.push(item);
     return false;
   });
-  const normalized = { ...result, summary, ...(notes.length ? { notes } : {}) };
+}
+
+/** The summary and the validation record must each name an existing file: "the results were checked" is not a record. */
+export function checkManifest(result: unknown, files: ReadonlySet<string>, required: readonly string[] = []) {
+  if (!record(result)) throw new Error("Missing analysis manifest");
+  const notes = Array.isArray(result.notes) ? [...result.notes] : [];
+  const summary = listedPaths(result, "summary", files, notes);
+  const validation = listedPaths(result, "validation", files, notes);
+  const normalized = { ...result, summary, validation, ...(notes.length ? { notes } : {}) };
   const inventory = JSON.stringify([...files].filter(path => !path.startsWith("inputs/")).slice(0, 80)).slice(0, 4000);
-  const hint = `Return existing paths only, including an actual summary file. Put narrative and IDs in notes. Available files: ${inventory}`;
-  if (!summary.length || notes.length > 64) throw new Error(hint);
+  const hint = `Return existing paths only, including an actual summary file and an actual validation record. Put narrative and IDs in notes. Available files: ${inventory}`;
+  if (!summary.length || !validation.length || notes.length > 64) throw new Error(hint);
   const paths = manifestPaths(normalized);
   if (paths.some(path => !files.has(path))) throw new Error(`Manifest includes unavailable files. ${hint}`);
+  const omitted = required.filter(path => !paths.includes(path));
+  if (omitted.length) throw new Error(`Include the requested publications in the sealed file manifest: ${omitted.join(", ")}. ${hint}`);
   return normalized;
 }
 
@@ -148,7 +192,7 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
     }
     return structured({ ...input, inputSources: normalizeSubagentInputSources(sources) }, manifest,
       (prior ? "Resume retained work. Inspect existing code, logs and results first. Repair only failed checks, verify and publish. " : "")
-      + "Checkpoint successful files before edits. Regenerate the summary from the final results. Publish requested artifacts before finalizing. Return ONLY existing relative paths in code, data, results, summary and supporting. Example summary: [\"analysis_summary.md\"]. Include runnable inputs and grouping_plan.json. Put requested findings, artifact IDs or gaps only in notes.");
+      + "Checkpoint successful files before edits. Regenerate the summary from the final results. Publish requested artifacts before finalizing. Return ONLY existing relative paths in code, data, results, summary, validation and supporting. Example summary: [\"analysis_summary.md\"]. validation lists the logs or check outputs that show the results were verified; write one before finalizing. Include runnable inputs and grouping_plan.json. Put requested findings, artifact IDs or gaps only in notes.");
   }
   if (input.analysisPhase) return input;
   const writing = role === "builtin-report-writer";
@@ -200,7 +244,7 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
     }
     return structured({ ...input, inputSources: normalizeSubagentInputSources(inputs),
       ...(parentPaths.length ? { inputPaths: parentPaths, inputSnapshotFromTaskId: latest.id } : {}) }, evaluation,
-      "Publish any requested full evaluation artifact with the original verdict, limitations and revision guidance before returning the host disposition. Check code, comparability, statistical results, summary counts, denominators, units, ratio direction and reproducibility. ACCEPT only consistent outputs. REPAIR local defects. REPLAN only for evidence or grouping changes. BLOCKED for unresolved prerequisites. Give concrete findings.");
+      "Publish any requested full evaluation artifact with the original verdict, limitations and revision guidance before returning the host disposition. Check code, comparability, statistical results, summary counts, denominators, units, ratio direction, the validation record and reproducibility. ACCEPT only consistent outputs. REPAIR local defects. REPLAN only for evidence or grouping changes. BLOCKED for unresolved prerequisites. Give concrete findings.");
   }
   if (!decision || decision.delivery?.disposition !== "ACCEPT" || selected?.snapshotFromTaskId && selected.snapshotFromTaskId !== decision.id) {
     throw new Error("Report writing requires the latest accepted evaluation snapshot");
@@ -211,9 +255,11 @@ export async function prepareAnalysisDelivery(store: SessionStore, sessionId: st
 /** Keep user-configured checker scope separate from scientific and report authoring work. */
 export function researchRoleContext(role: string | undefined, allowed: readonly string[] | undefined, contract?: WorkflowContract) {
   if (!contract || !role || !contract.required.includes(role)) return;
+  const delivery = deliveryManifestRole(role, contract) ? DELIVERY_CONTEXT : "";
   if (role === "builtin-literature-searcher") {
-    return "Cover the assigned evidence gaps. Deduplicate by DOI, PMID or study identity and report gaps and overlap. Stop at sufficient coverage unless the user explicitly requires a minimum.";
+    return ["Cover the assigned evidence gaps. Deduplicate by DOI, PMID or study identity and report gaps and overlap. Stop at sufficient coverage unless the user explicitly requires a minimum.", delivery].filter(Boolean).join(" ");
   }
+  if (delivery) return delivery;
   if (role === "builtin-report-writer" && contract.analysisPreflight) {
     return "Use only the evaluated package for analysis claims. Cross-check each reported number, denominator, unit, ratio direction and citation against it before publication. Leave deterministic section checks to the designated checker.";
   }
@@ -222,10 +268,16 @@ export function researchRoleContext(role: string | undefined, allowed: readonly 
   }
 }
 
-function sectionChecker(role: string | undefined, allowed: readonly string[] | undefined, contract?: WorkflowContract) {
+export function sectionChecker(role: string | undefined, allowed: readonly string[] | undefined, contract?: WorkflowContract) {
   const tool = allowed?.length === 1 ? allowed[0] : undefined;
-  return role && contract?.after.get(role)?.includes("builtin-report-writer") && tool && /(?:^|__)deliverable_check$/.test(tool)
+  return role && contract?.after.get(role)?.includes("builtin-report-writer") && tool && /(?:^|__)deliverable_check(?:_[a-f0-9]{8})?$/.test(tool)
     ? tool : undefined;
+}
+
+class MissingSections extends Error {
+  constructor(readonly sections: string[]) {
+    super("deliverable_check reported missing sections (" + sections.join(", ") + "). Repair the reported defects and check the revised report.");
+  }
 }
 
 /** A coordinator or reviewer assertion alone cannot substitute for the configured checker. */
@@ -241,6 +293,7 @@ export function assertDeliveryCheck(role: string | undefined, allowed: readonly 
   for (const value of [step.details, payload]) {
     if (!record(value)) continue;
     const data = record(value.data) ? value.data : value;
+    if (value.isError === true || data.isError === true) throw new Error("The section checker returned a tool error");
     let result = record(data.structuredContent) ? data.structuredContent : data;
     if (result.ok === undefined && Array.isArray(data.content) && data.content.length === 1) {
       const block: unknown = data.content[0];
@@ -251,11 +304,106 @@ export function assertDeliveryCheck(role: string | undefined, allowed: readonly 
         } catch { /* A prose answer supplies no deterministic verdict. */ }
       }
     }
-    if (result.ok === false) {
-      const missing = Array.isArray(result.missing) ? result.missing.filter(item => typeof item === "string").join(", ").slice(0, 500) : "";
-      throw new Error(`deliverable_check reported missing sections (${missing}). Repair the reported defects and check the revised report.`);
+    if (result.ok === false || (result.ok === true && Array.isArray(result.missing) && result.missing.length)) {
+      const missing = Array.isArray(result.missing) ? result.missing.filter((item): item is string =>
+        typeof item === "string" && !!item.trim()).slice(0, 32).map(item => item.slice(0, 500)) : [];
+      if (!missing.length) throw new Error("The section checker rejected the report without identifying missing sections");
+      throw new MissingSections(missing);
     }
     if (result.ok === true) confirmed = true;
   }
   if (!confirmed) throw new Error("The designated deliverable_check returned no verifiable ok result");
+}
+
+/** Recover missing declarations through the child's own publication binding, without publishing private inputs. */
+export async function publishRequestedFiles(task: Subagent, files: ReadonlyMap<string, number>,
+  publishedPaths: ReadonlySet<string>, declare?: (input: { path: string }) => Promise<unknown>) {
+  const required = requestedPublications(task.input);
+  const published: string[] = [];
+  const missing: string[] = [];
+  for (const path of required) {
+    if (!files.get(path) || (task.handoff?.analysisBundle && !task.handoff.analysisBundle.paths.includes(path))) {
+      missing.push(path);
+    } else if (publishedPaths.has(path)) {
+      published.push(path);
+    } else if (declare) {
+      try {
+        await declare({ path });
+        published.push(path);
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        missing.push(path);
+      }
+    } else missing.push(path);
+  }
+  return { required, published, missing };
+}
+
+/** Select an unambiguous writer publication. Never use parent text or a newer catalog head. */
+export function reportForCheck(store: SessionStore, writer: Subagent) {
+  const requested = requestedPublications(writer.input);
+  const candidates = (writer.delivery?.artifacts ?? []).flatMap(({ artifactId, version }) => {
+    const artifact = store.getArtifact(writer.sessionId, artifactId);
+    if (!artifact || artifact.deletedAt || artifact.currentVersion !== version) return [];
+    const current = store.listArtifactVersions(writer.sessionId, artifactId).find(v => v.version === version);
+    const prefix = `subagents/${writer.id}/`;
+    if (!current?.sourcePath?.startsWith(prefix)) return [];
+    const path = current.sourcePath.slice(prefix.length);
+    if (!["report", "markdown"].includes(artifact.kind) && !/\.(?:md|txt|markdown)$/i.test(path)) return [];
+    return [{ path, version: current }];
+  });
+  const matching = candidates.filter(item => requested.includes(item.path));
+  const reports = matching.length ? matching : candidates;
+  const report = reports[0];
+  if (!report || reports.length !== 1) throw new Error("Signoff requires one current report published by the writer. Specify its exact output path.");
+  const { version } = report;
+  return { writerId: writer.id, artifactId: version.artifactId, versionId: version.id, hash: version.content.hash };
+}
+
+/** Run the registered tool through its scoped broker. No model can select the report or author the verdict. */
+export async function executeReportCheck(options: {
+  store: SessionStore; writer: Subagent; task: Subagent; contract: WorkflowContract;
+  tools: import("@sciencediscovery/workspace").WorkspaceAgentOptions["mcpTools"];
+  allowed: readonly string[] | null; denied: readonly string[]; signal: AbortSignal;
+  read: (hash: string) => Promise<string>; publish: (step: SubagentStep) => void;
+}): Promise<Subagent> {
+  const { task, writer, store, contract, signal, allowed, denied } = options;
+  const role = task.specialistId ?? task.input.specialistId;
+  const name = sectionChecker(role, allowed ?? undefined, contract);
+  const matches = options.tools?.filter(tool => tool.name === name);
+  const tool = matches?.[0];
+  if (!role || !name || contract.checkers?.get(role) !== name || denied.includes(name) || !tool || matches?.length !== 1) {
+    throw new Error("Signoff requires one authorized, available section checker");
+  }
+  signal.throwIfAborted();
+  const report = reportForCheck(store, writer);
+  const text = await options.read(report.hash);
+  if (!text.trim()) throw new Error("Signoff requires a nonempty report");
+  signal.throwIfAborted();
+  const id = randomUUID();
+  const step: SubagentStep = { id, toolCallId: id, toolName: name, kind: "tool", createdAt: new Date().toISOString(),
+    content: "Checking report version " + report.versionId, status: "running" };
+  options.publish(step);
+  let missing: string[] = [];
+  let error: string | undefined;
+  try {
+    const details = await tool.execute(id, { report_text: text }, signal);
+    signal.throwIfAborted();
+    if (reportForCheck(store, writer).versionId !== report.versionId) throw new Error("Report version changed during signoff");
+    const receipt: SubagentStep = { ...step, status: "completed", details };
+    try { assertDeliveryCheck(role, allowed ?? undefined, contract, [receipt]); }
+    catch (failure) {
+      if (!(failure instanceof MissingSections)) throw failure;
+      missing = failure.sections;
+      error = failure.message;
+    }
+    options.publish({ ...receipt, content: JSON.stringify({ ...report, ok: !error, missing }) });
+  } catch (failure) {
+    options.publish({ ...step, status: "failed", content: failure instanceof Error ? failure.message : "Signoff failed" });
+    throw failure;
+  }
+  const finishedAt = new Date().toISOString();
+  return { ...task, finishedAt, status: error ? "failed" : "completed", error,
+    delivery: { status: error ? "missing" : "ready", assessedAt: finishedAt, files: [], missing: [], artifacts: [],
+      audit: { ...report, missing } } };
 }

@@ -28,6 +28,7 @@ import type {
   SubagentUsage,
   ToolTrace,
 } from "@sciencediscovery/schema";
+import { isDelegationToolName } from "@sciencediscovery/schema";
 import React, { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { BrandIcon, CheckIcon, ChevronRightIcon, SpinnerIcon, WarningIcon } from "../icons.js";
@@ -1180,7 +1181,7 @@ export function RunTimeline({
         const outputText = entry.trace.output ?? toolOutputs[entry.trace.id] ?? entry.trace.summary;
 
         const paperCount = entry.trace.paperCount ?? entry.paperCount;
-        const preview = paperCount !== undefined ? t("timeline.papersReturned", { count: paperCount }) : entry.trace.name === "task" ? "" : evidencePreview(entry.trace.preview ?? entry.preview ?? entry.trace.output ?? (failure ? "" : entry.trace.summary) ?? "");
+        const preview = paperCount !== undefined ? t("timeline.papersReturned", { count: paperCount }) : isDelegationToolName(entry.trace.name) ? "" : evidencePreview(entry.trace.preview ?? entry.preview ?? entry.trace.output ?? (failure ? "" : entry.trace.summary) ?? "");
         const command = entry.trace.name === "run_shell" && typeof entry.trace.args?.command === "string"
           ? compactStatus(entry.trace.args.command) : undefined;
         return (

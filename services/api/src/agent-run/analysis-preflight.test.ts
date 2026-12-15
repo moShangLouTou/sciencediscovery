@@ -14,8 +14,9 @@ import { formatSubagentExecutionPrompt, validateSubagentStructuredResult } from 
 import { assertDeliveryCheck, researchRoleContext } from "./analysis-delivery.js";
 import { createAnalysisDispatcher, WorkflowDispatchBlocked } from "./analysis-dispatch.js";
 import { prepareHyperbotTools } from "./hyperbot-tools.js";
-import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, prepareAnalysisPreflight } from "./analysis-preflight.js";
-import { assertWorkflowDispatch, selectedWorkflowContract, workflowCompletionFeedback } from "./workflow-contract.js";
+import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, planRevision, prepareAnalysisPreflight } from "./analysis-preflight.js";
+import { assertWorkflowDispatch, selectedWorkflowContract } from "./workflow-contract.js";
+import { workflowCompletionFeedback } from "./workflow-state.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 const SCOPE = new Set(["request"]);
@@ -355,6 +356,10 @@ test("Hyperbot task tool stops repeated admission failures and lets a corrected 
     config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir: root },
     sessionId: "session", workspaceRoot: root, enabledConnectorIds: [], analysisPreflightEnabled: true,
     executePython: unused, executeShell: unused,
+    toolPolicy: { allowed: ["task"] },
+    specialists: ["engineer"].map(id => ({
+      id, name: id, description: id, enabledSkillIds: [], connectorIds: [],
+    })),
     runSubagent: async input => {
       const prepared = dispatch({ input, role: input.specialistId, contract: f.contract, scope: SCOPE,
         getTask: f.get, tasks, publishedPaths: () => [] });
@@ -399,6 +404,9 @@ test("a dedicated section checker needs its own successful tool call and cannot 
   const role = "reviewer";
   const allowed = ["mcp__signoff__deliverable_check"];
   const contract = { required: [role], after: new Map([[role, ["builtin-report-writer"]]]) };
+  const registered = ["mcp__custom-0d12cf3f920d__deliverable_check_800f0806"];
+  assert.throws(() => assertDeliveryCheck(role, registered, contract, []), /did not complete/);
+  assert.match(researchRoleContext(role, registered, contract) ?? "", /limited to section/);
   assert.match(researchRoleContext(role, allowed, contract) ?? "", /limited to section/);
   assert.equal(researchRoleContext(role, [...allowed, "read_file"], contract), undefined);
   const step = { kind: "tool" as const, toolName: allowed[0], id: "call", status: "completed" as const,
@@ -414,4 +422,60 @@ test("a dedicated section checker needs its own successful tool call and cannot 
   ]));
   assert.throws(() => assertDeliveryCheck(role, allowed, contract, [{ ...step, content: "{}" }]), /no verifiable/);
   assert.doesNotThrow(() => assertDeliveryCheck(role, allowed, undefined, []));
+});
+
+test("a read-only phase keeps its limits beside the constraints a delegation carried", () => {
+  const f = fixture();
+  const prepared = prepareAnalysisPreflight({ description: "Grouping plan", prompt: "Compare risk estimates by metric", specialistId: "engineer",
+    analysisPhase: "plan", inputPaths: ["data/evidence.csv"],
+    // delegate_specialist always writes a brief, so the plan phase receives one on every delegation.
+    brief: { goal: "Deliver the stated objective and the requested deliverables", constraints: ["Choose the method within your role"],
+      collaborationRules: ["Report evidence gaps, missing inputs and uncertainty instead of guessing."], outputRequirements: ["State the delivered paths"],
+    inputRequirements: ["data/evidence.csv"] } },
+  f.contract, "engineer", () => undefined, SCOPE);
+  assert.equal(prepared.brief?.goal, "Deliver the stated objective and the requested deliverables");
+  assert.deepEqual(prepared.brief?.constraints, [
+    "Read only the delivered evidence. Do not implement or execute the analysis, edit files, or search for additional literature.",
+    "Keep different exposures, units, populations and time horizons separate. Do not invent comparability to obtain statistics.",
+    "Choose the method within your role",
+  ]);
+  assert.deepEqual(prepared.brief?.inputRequirements, ["data/evidence.csv"]);
+  assert.match(prepared.brief?.outputRequirements[0] ?? "", /Read-only preflight phase: return ONLY a single raw JSON object/);
+  assert.ok(prepared.brief?.outputJsonSchema);
+  assert.deepEqual(prepared.tools, ["read_file", "list_files", "read_artifact", "read_project_artifact", "read_tool_output",
+    "read_skill", "search_skills", "read_tool_result", "tool_search", "execution_status", "execution_logs", "execution_cancel"]);
+  // Without a brief the limits are exactly what they were.
+  const bare = prepareAnalysisPreflight({ description: "Grouping plan", prompt: "Compare risk estimates", specialistId: "engineer",
+    analysisPhase: "plan", inputPaths: ["data/evidence.csv"] }, f.contract, "engineer", () => undefined, SCOPE);
+  assert.deepEqual(bare.brief?.constraints, prepared.brief?.constraints.slice(0, 2));
+});
+
+test("revision context supplies the validated plan from the pinned evidence task within scope", () => {
+  const f = fixture();
+  for (const revision of [
+    { ...f.planning, inputSources: [{ subagentId: "extract", paths: ["data/evidence.csv"], snapshotFromTaskId: f.plan.id }] },
+    { ...f.planning, inputSources: undefined, inputPaths: ["data/evidence.csv"], inputSnapshotFromTaskId: f.plan.id },
+  ]) {
+    const prepared = planRevision(revision, f.contract, f.get, SCOPE);
+    assert.ok(prepared?.context.includes(JSON.stringify(PLAN)));
+    assert.deepEqual(prepared.base, PLAN);
+    assert.equal(prepared.input.brief.outputJsonSchema.required, undefined);
+    assert.ok(revision.brief?.outputJsonSchema?.required);
+    assert.throws(() => planRevision(revision, f.contract, f.get, new Set()), /validated plan/);
+  }
+});
+
+test("reviews separate mandatory corrections, optional suggestions and audit notes without changing the approval gate", () => {
+  const f = fixture();
+  const { reasons, ...receipt } = f.result;
+  const revised = { ...receipt, verdict: "REVISE", checks: { ...receipt.checks, population: "UNCERTAIN" },
+    required_corrections: ["Separate the affected populations"], optional_suggestions: ["Improve labels"], audit_notes: ["Checked records"] };
+  const validate = (value: unknown) => validateSubagentStructuredResult(f.reviewing.brief, JSON.stringify(value)).resultValidation?.status;
+  assert.equal(validate(revised), "passed");
+  assert.equal(validate({ ...revised, required_corrections: [] }), "failed");
+  assert.equal(validate({ ...receipt, required_corrections: revised.required_corrections }), "failed");
+  assert.equal(validate({ ...receipt, required_corrections: [] }), "passed");
+  assert.equal(validate({ ...receipt, reasons }), "passed");
+  f.review.structuredResult = { ...receipt, required_corrections: revised.required_corrections };
+  assert.throws(() => prepareAnalysisPreflight(f.implement, f.contract, "engineer", f.get, SCOPE), /not passed/);
 });

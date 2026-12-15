@@ -442,7 +442,7 @@ test("Hyperbot host catalog drops SD read_skill so native Skills own the name", 
       }],
     }, new AbortController().signal, () => {});
     try {
-      assert.ok(!tools.catalog.some(tool => tool.name === "task"));
+      assert.ok(!tools.catalog.some(tool => tool.name === "task" || tool.name === "delegate_specialist"));
       assert.equal(tools.catalog.some(tool => tool.name === "read_skill"), false);
       assert.equal(tools.catalog.some(tool => tool.name === "read_skill_resource"), false);
       assert.doesNotMatch(tools.systemPrompt, /load each .* before starting/i);
@@ -754,7 +754,75 @@ test("Hyperbot exposes and executes batched workspace edits through the host cat
   }
 });
 
-test("Hyperbot prompt drops SD skill catalog and specialist prose while keeping task.specialistId", async () => {
+test("Hyperbot offers the specialist entry through its catalog and runs it on the task path", async context => {
+  const dataDir = await mkdtemp(join(tmpdir(), "sd-hb-delegate-"));
+  context.after(() => rm(dataDir, { recursive: true, force: true }));
+  const unused = async () => { throw new Error("execution unused"); };
+  const extractor = { builtIn: true, id: "builtin-evidence-extractor", name: "evidence-extractor",
+    description: "Extracts source-grounded evidence.", enabledSkillIds: ["evidence-extractor"], connectorIds: [] };
+  const dispatched: Array<{ specialistId?: string; prompt: string; brief?: { outputRequirements: string[] }; inputSources?: unknown }> = [];
+  const tools = await prepareHyperbotTools({
+    config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir },
+    enabledConnectorIds: [], sessionId: "delegate", workspaceRoot: dataDir,
+    executeShell: unused, executePython: unused,
+    specialists: [extractor],
+    afterSubagent: async outcome => outcome.subagent ? { workflow: { stage: "role:builtin-evidence-extractor" } } : undefined,
+    runSubagent: async input => {
+      dispatched.push(input);
+      return { id: "extractor", sessionId: "delegate", parentTurnId: "run", createdAt: new Date().toISOString(),
+        input, status: "completed", steps: [], maxTurns: 80, turnCount: 2, timeoutSeconds: 7_200 };
+    },
+  }, new AbortController().signal, () => {});
+  context.after(() => tools.dispose());
+  const call = (id: string, name: string, parameters: Record<string, unknown>) =>
+    tools.execute({ callId: id, modelToolCallId: id, name, parameters });
+  const sources = [{ subagentId: "search", paths: ["literature_sources.json"] }];
+  const delegated = await call("delegate", "delegate_specialist", { specialistId: extractor.id,
+    objective: "Extract the risk estimates for the requested population.", deliverables: ["evidence.json"], inputSources: sources });
+  assert.equal(delegated.ok, true, delegated.content);
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0]?.specialistId, extractor.id);
+  assert.equal(dispatched[0]?.prompt, "Extract the risk estimates for the requested population.");
+  assert.deepEqual(dispatched[0]?.brief?.outputRequirements, ["evidence.json"]);
+  assert.deepEqual(dispatched[0]?.inputSources, sources, "task outputs still reach the specialist through inputSources");
+  assert.deepEqual(JSON.parse(delegated.content).workflow, { stage: "role:builtin-evidence-extractor" }, "the host's workflow report is returned for either entry");
+
+  // The old entry is not a second way to select a specialist.
+  const legacy = await call("legacy", "task", { description: "Extract", prompt: "Extract the risk estimates.", specialistId: extractor.id });
+  assert.equal(legacy.ok, false);
+  assert.equal(dispatched.length, 1, "a refused call starts no child");
+  assert.match(legacy.content, /delegate_specialist/);
+  // A specialist this run does not offer is refused before any child starts.
+  const unknown = await call("unknown", "delegate_specialist", { specialistId: "builtin-code-engineer", objective: "Analyse." });
+  assert.equal(unknown.ok, false);
+  assert.equal(dispatched.length, 1);
+  assert.match(unknown.content, /must name a specialist available in this Session/);
+  // An ordinary task still runs on the same path.
+  const ordinary = await call("ordinary", "task", { description: "Inspect", prompt: "List the workspace files." });
+  assert.equal(ordinary.ok, true);
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1]?.specialistId, undefined);
+
+  // A tool allowlist that withholds the specialist entry keeps the compatibility path in the same catalog.
+  const compat = await prepareHyperbotTools({
+    config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir },
+    enabledConnectorIds: [], sessionId: "delegate", workspaceRoot: dataDir,
+    executeShell: unused, executePython: unused, specialists: [extractor], toolPolicy: { allowed: ["task", "read_file"] },
+    runSubagent: async input => {
+      dispatched.push(input);
+      return { id: "compat", sessionId: "delegate", parentTurnId: "run", createdAt: new Date().toISOString(),
+        input, status: "completed", steps: [], maxTurns: 80, turnCount: 2, timeoutSeconds: 7_200 };
+    },
+  }, new AbortController().signal, () => {});
+  context.after(() => compat.dispose());
+  assert.equal(compat.catalog.some(tool => tool.name === "delegate_specialist"), false);
+  const properties = (compat.catalog.find(tool => tool.name === "task")?.parameters as { properties: Record<string, unknown> }).properties;
+  assert.ok(Object.hasOwn(properties, "specialistId"), "the only way to reach a specialist is not removed");
+  assert.match(compat.systemPrompt, /Use the platform task tool to delegate and collect results\./);
+  assert.doesNotMatch(compat.systemPrompt, /delegate_specialist/);
+});
+
+test("Hyperbot prompt drops SD skill catalog and specialist prose while keeping the specialist catalog in one place", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "sd-hb-dedupe-"));
   const unused = async () => { throw new Error("this test only assembles tools"); };
   const skillDescription = "Convert labels for Hyperbot prompt-dedupe fixtures.";
@@ -788,12 +856,20 @@ test("Hyperbot prompt drops SD skill catalog and specialist prose while keeping 
       assert.ok(task, "task tool should be present when runSubagent is configured");
       assert.equal(task.concurrencySafe, true);
       assert.equal(tools.catalog.find((tool) => tool.name === "run_shell")?.concurrencySafe, undefined);
-      // Tool prose must not re-list specialists; specialistId is the single index.
+      // Tool prose must not re-list specialists; the specialist entry's specialistId is the single index.
       assert.doesNotMatch(task.description, /Available specialists:/);
-      const specialistId = (task.parameters as { properties?: { specialistId?: { description?: string } } })
+      const delegate = tools.catalog.find((tool) => tool.name === "delegate_specialist");
+      assert.ok(delegate, "a listed specialist is delegated through its own entry");
+      assert.equal(Object.hasOwn((task.parameters as { properties: Record<string, unknown> }).properties, "specialistId"), false,
+        "task no longer offers a second way to select a specialist");
+      const specialistId = (delegate.parameters as { properties?: { specialistId?: { description?: string } } })
         ?.properties?.specialistId;
       assert.match(String(specialistId?.description ?? ""), /Available specialists:/);
       assert.match(String(specialistId?.description ?? ""), /literature-searcher|builtin-literature-searcher/);
+      assert.doesNotMatch(delegate.description, /Available specialists:/);
+      assert.equal(delegate.concurrencySafe, true);
+      assert.match(tools.systemPrompt, /Use task for work whose steps you write and delegate_specialist to hand an objective to a registered specialist/);
+      assert.match(tools.systemPrompt, /delegate_specialist hands an objective to a registered specialist/);
     } finally {
       await tools.dispose();
     }
@@ -1416,6 +1492,7 @@ test("Hyperbot reports the final model output limit even when the worker only re
   }).execute("Report the sample.");
   try {
     await assert.rejects(run("cut"), {
+      code: "MODEL_OUTPUT_LIMIT",
       message: "The model reached its output limit before completing the response (finish_reason=length, output_tokens=16384).",
     });
     recover = true;
@@ -1772,6 +1849,10 @@ test("Hyperbot terminates a blocked workflow instead of resolving it as an ordin
     enabledConnectorIds: [], sessionId: "session", workspaceRoot, runTimeoutMs: 5000,
     versioning: { agentId: "main", trajectoryId: "trajectory", requestExecutionId: "execution" },
     executePython: unused, executeShell: unused, analysisPreflightEnabled: true,
+    toolPolicy: { allowed: ["task"] },
+    specialists: ["engineer"].map(id => ({
+      id, name: id, description: id, enabledSkillIds: [], connectorIds: [],
+    })),
     runSubagent: async input => {
       dispatch({ input, role: input.specialistId, contract: { required: ["engineer", "reviewer"], after: new Map(),
         analysisPreflight: { engineerId: "engineer", reviewerId: "reviewer" } },

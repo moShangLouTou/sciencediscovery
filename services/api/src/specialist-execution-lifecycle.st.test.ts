@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import type { CreateSpecialistRequest, Session, SessionRun, Specialist, Subagent } from "@sciencediscovery/schema";
+import { SPECIALIST_DELEGATION_TOOL } from "@sciencediscovery/schema";
 import { createTest } from "../../../test/support/tagged/compat.mjs";
 import { nativeArtifactFixture, waitFor } from "./native-artifact.fixture.js";
 
@@ -48,10 +49,14 @@ function prompt(wire: Wire) {
   return wire.messages?.filter(item => item.role === "system").map(item => item.content).join("\n") ?? "";
 }
 
-function task(wire: Wire) {
-  const found = wire.tools?.find(item => item.function.name === "task")?.function;
-  assert.ok(found, "The main model must be able to delegate");
+function tool(wire: Wire, name: string) {
+  const found = wire.tools?.find(item => item.function.name === name)?.function;
+  assert.ok(found, `The main model must be offered ${name}`);
   return found;
+}
+
+function task(wire: Wire) {
+  return tool(wire, "task");
 }
 
 function delegate(f: Fixture, description: string, options: Record<string, unknown> = {}) {
@@ -59,6 +64,10 @@ function delegate(f: Fixture, description: string, options: Record<string, unkno
     description, prompt: "Compare the owned calibration observations and return the final result.",
     ...options,
   } });
+}
+
+function delegateSpecialist(f: Fixture, specialistId: string, objective: string) {
+  f.planned.push({ name: SPECIALIST_DELEGATION_TOOL, arguments: { specialistId, objective } });
 }
 
 async function children(f: Fixture) {
@@ -134,20 +143,21 @@ test("a specific-capability Specialist can remove all inherited tools and skills
   assert.deepEqual(restored.settled.settingsSnapshot.enabledConnectorIds, ["arxiv"]);
 });
 
-test("a disabled Specialist disappears from the actual task schema and returns there after re-enabling across API restart", async t => {
+test("a disabled Specialist disappears from the actual delegation schema and returns there after re-enabling across API restart", async t => {
   const f = await nativeArtifactFixture(t);
   const specialist = await role(f, "Catalog toggle reviewer");
   const path = `/api/specialists/${specialist.id}`;
-  const initial = await run(f, "the enabled task option");
-  assert.ok(JSON.stringify(task(initial.wire[0]!).parameters).includes(specialist.id));
+  const initial = await run(f, "the enabled specialist option");
+  assert.ok(JSON.stringify(tool(initial.wire[0]!, SPECIALIST_DELEGATION_TOOL).parameters).includes(specialist.id));
+  assert.equal(JSON.stringify(task(initial.wire[0]!).parameters).includes(specialist.id), false, "task does not select a specialist");
   await json(await f.api.json(path, { enabled: false }), 200);
   await f.api.stop();
   await f.api.start();
-  const disabled = await run(f, "the hidden task option");
-  assert.ok(!JSON.stringify(task(disabled.wire[0]!)).includes(specialist.id));
+  const disabled = await run(f, "the hidden specialist option");
+  assert.ok(!JSON.stringify(disabled.wire[0]).includes(specialist.id), "a disabled Specialist is not offered by any delegation tool");
   await json(await f.api.json(path, { enabled: true }), 200);
-  const recovered = await run(f, "the restored task option");
-  assert.ok(JSON.stringify(task(recovered.wire[0]!).parameters).includes(specialist.id));
+  const recovered = await run(f, "the restored specialist option");
+  assert.ok(JSON.stringify(tool(recovered.wire[0]!, SPECIALIST_DELEGATION_TOOL).parameters).includes(specialist.id));
 });
 
 test("a delegated child inherits the bound role when the model does not select a Specialist explicitly", async t => {
@@ -170,7 +180,7 @@ test("an explicit child Specialist replaces the inherited role for that child wh
   const lead = await role(f, "Lead calibration reviewer");
   const selected = await role(f, "Independent child reviewer");
   await bind(f, lead.id);
-  delegate(f, "Owned explicit child role", { specialistId: selected.id });
+  delegateSpecialist(f, selected.id, "Compare the owned calibration observations under the independent child role.");
   const { wire } = await run(f, "the explicit role override");
   const childWire = wire.find(item => prompt(item).includes("Applied subagent preset"));
   assert.ok(childWire);
@@ -184,12 +194,12 @@ test("an explicit child Specialist replaces the inherited role for that child wh
 test("a completed delegation keeps its Specialist config hash after an edit while the next child records the revised hash", async t => {
   const f = await nativeArtifactFixture(t);
   const specialist = await role(f, "Versioned child reviewer");
-  delegate(f, "Owned child on the original revision", { specialistId: specialist.id });
+  delegateSpecialist(f, specialist.id, "Compare the owned calibration observations on the original revision.");
   await run(f, "the original child hash");
   const [first] = await children(f);
   assert.ok(first?.specialistConfigHash);
   await json(await f.api.json(`/api/specialists/${specialist.id}`, { instructions: "Use only the corrected calibration." }), 200);
-  delegate(f, "Owned child on the corrected revision", { specialistId: specialist.id });
+  delegateSpecialist(f, specialist.id, "Compare the owned calibration observations on the corrected revision.");
   await run(f, "the revised child hash");
   await f.api.stop();
   await f.api.start();
@@ -218,7 +228,7 @@ test("a session binding prevents deleting a Specialist until the binding is remo
 test("a persisted child reference protects an otherwise unbound Specialist from deletion after API restart", async t => {
   const f = await nativeArtifactFixture(t);
   const specialist = await role(f, "Child deletion reviewer");
-  delegate(f, "Owned completed child referencing the role", { specialistId: specialist.id });
+  delegateSpecialist(f, specialist.id, "Compare the owned calibration observations and retain the role reference.");
   await run(f, "the durable specialist reference");
   await f.api.stop();
   await f.api.start();

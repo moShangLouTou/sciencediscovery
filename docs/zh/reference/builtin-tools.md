@@ -43,7 +43,8 @@
 | 工具 | 出现条件 | 参数要点 |
 |---|---|---|
 | `update_plan` | native Agent run，或设置 `SCIENCE_AGENT_JIUWENSWARM_PLANNING=update_plan` 的 JiuwenSwarm run | 完整替换的 `plan` 快照（0–20 项，每项包含 `step` 与状态），以及可选 `explanation`；空列表表示清空计划 |
-| `task` | 主运行注入（子 Agent 内不可再派生） | `description`（≤80 字符）、`prompt`（≤20000）、可选 `brief`（Brief v1 契约，见 [subagent-orchestration.md](../developer-docs/subagent-orchestration.md#41-subagent-brief-v1-契约)）、`inputPaths`（≤50）、`max_turns`（≤300）、`timeout_seconds`（≤3600）、`specialistId`、`tools`（白名单，≤32）；同轮多次调用可并行 |
+| `task` | 主运行注入（子 Agent 内不可再派生） | `description`（≤80 字符）、`prompt`（≤20000）、可选 `brief`（Brief v1 契约，见 [subagent-orchestration.md](../developer-docs/subagent-orchestration.md#41-subagent-brief-v1-契约)）、`inputPaths`（≤50）、`max_turns`（≤300）、`timeout_seconds`（≤3600）、`tools`（白名单，≤32）；`specialistId` 仅在有已启用专家且工具策略未开放 `delegate_specialist` 时可用；同轮多次调用可并行 |
+| `delegate_specialist` | 主运行注入：至少有一个已启用的专家，且没有工具白名单排除该工具（子 Agent 内不可再派生） | 必填 `specialistId`（已启用的专家）和 `objective`（≤20000）；可选 `deliverables`（最多 18 个带扩展名、不含空格的相对路径，每个最多 200 个字符）、`inputPaths`、`inputSources`、`workflow`；预算、工具和范围使用宿主默认值；同轮多次调用可并行 |
 | `query_graph` | 在 System Settings 中启用 ScienceMemory | `query`：跨会话记忆图的大小写不敏感子串搜索，返回 `{hits, total, truncated}` |
 
 `update_plan` 是 run 范围内的轻量进度快照，不是审批门禁，也不是治理实体。每次调用都会完整替换计划，因此新增、删除、重排和状态更新共用一个接口。同一 LLM step 声明多个 `update_plan` 时，只提交模型声明顺序中的最后一次；此前调用以 superseded 成功结束。成功提交的 `plan.updated` 写入 run event stream，并折叠后注入下一次模型调用；主 Agent 与各子 Agent 分别维护自己的快照。

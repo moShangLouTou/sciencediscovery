@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
 import { SessionStore } from "../store.js";
-import { analysisPlanAttempts, assertWorkflowDispatch, selectedWorkflowContract, workflowCompletionFeedback, workflowRunIds } from "./workflow-contract.js";
+import { normalizePersistedSubagent } from "../store/subagents.js";
+import { analysisPlanAttempts, assertWorkflowDispatch, delivered, selectedWorkflowContract, workflowRunIds } from "./workflow-contract.js";
+import { workflowCompletionFeedback } from "./workflow-state.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 
@@ -117,6 +119,36 @@ test("workflow lifecycle projection excludes trajectories and cannot mutate reta
   assert.equal("prompt" in state.input, false);
   state.input.specialistId = "changed";
   assert.equal(store.getSubagent(session.id, child.id)?.input.specialistId, "builtin-evidence-extractor");
+});
+
+test("a delivery assessment and its resume count survive a reload and reach the workflow projection", async context => {
+  const root = await mkdtemp(join(tmpdir(), "sd-workflow-delivery-"));
+  const store = new SessionStore(root);
+  context.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  await store.load();
+  const project = await store.createProject("Delivery");
+  const session = await store.createSession(project.id, "Current", {}, {}, { allowUnconfiguredModel: true });
+  const input = { description: "Search", prompt: "Find sources", specialistId: "builtin-literature-searcher" };
+  const child = await store.createSubagent(session.id, "current", input);
+  const delivery = { status: "partial" as const, files: ["sources.json"], artifacts: [{ artifactId: "artifact", version: 1 }],
+    missing: ["source_notes.md"], coverage: "PARTIAL" as const, assessedAt: "2026-12-14T00:00:00.000Z" };
+  await store.updateSubagent({ ...child, status: "completed", turnCount: 1, redeliveries: 1, delivery });
+  const reloaded = new SessionStore(root);
+  try {
+    await reloaded.load();
+    const loaded = reloaded.getSubagent(session.id, child.id);
+    assert.deepEqual(loaded?.delivery, delivery);
+    assert.equal(loaded?.redeliveries, 1);
+    const [state] = reloaded.listSubagentStates(session.id, new Set(["current"]));
+    assert.equal(state?.delivery?.status, "partial");
+    assert.deepEqual(state?.delivery?.missing, ["source_notes.md"]);
+    assert.equal(state?.redeliveries, 1);
+    assert.equal(delivered(state!), false);
+  } finally { reloaded.close(); }
+  // The assessment is host metadata: a record that claims an unknown status is unassessed, not approved.
+  const base = { id: "task", sessionId: session.id, parentTurnId: "current", status: "completed", turnCount: 1, input };
+  assert.equal(normalizePersistedSubagent({ ...base, delivery: { ...delivery, status: "approved" } })?.delivery, undefined);
+  assert.equal(normalizePersistedSubagent({ ...base, delivery: { ...delivery, files: "sources.json" }, redeliveries: -1 })?.redeliveries, undefined);
 });
 
 test("a revised report requires a new downstream check", () => {

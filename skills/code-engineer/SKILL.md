@@ -15,6 +15,12 @@ When the host requires a file manifest, publish the requested artifacts and retu
 
 When the host assigns a read-only grouping-plan phase, return only its compact JSON proposal. Inspect representative evidence rows and define source or explicitly proposed normalized fields, their derivations, comparable groups and the intended statistics. Skip environment setup, implementation and execution in this phase. The host unlocks implementation only after an independent plan review; use the accepted `grouping_plan.json` unchanged and retain the later full result evaluation.
 
+## Completion and repair scope
+
+- Complete when the code runs, the required checks pass, and the delivered inputs, results and summary come from the same run.
+- A necessary repair is a defect that affects the requested result, its correctness or its reproducibility: a failed check, a summary that disagrees with the results, or a missing requested output. Fix it, rerun the affected outputs and regenerate the summary with them.
+- Everything else is optional, including presentation, column order, extra plots, sensitivity analyses and refactoring. Record it as a limitation or a suggestion, then deliver.
+
 ## Python Package Installation
 
 If you need to install new Python packages, install them through the Tsinghua PyPI mirror for reliability:

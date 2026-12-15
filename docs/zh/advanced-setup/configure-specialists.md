@@ -64,7 +64,7 @@ Specialist 指令。普通会话使用默认的科研分析角色与工作方式
 
 ## Codex 专家运行时（Phase 2）
 
-通过 API 配置 `runtime: {"kind":"codex"}`，并通过 `task(specialistId=…)` 显式委派。
+通过 API 配置 `runtime: {"kind":"codex"}`，并通过 `delegate_specialist(specialistId=…, objective=…)` 显式委派；未提供该工具时用 `task(specialistId=…)`。
 省略 runtime 或使用 native 时行为不变。高级选项 model、reasoningEffort、
 timeoutSeconds（1–86400）和 fallback 可在同频道对话中向专家提出，专家调用
 `configure_specialist_runtime` 校验应用。密钥始终只在交互式配密卡输入，
@@ -94,7 +94,7 @@ SCIENCE_AGENT_CODEX_BASE_URL，专家元数据不接受此字段。
 
 ### Phase 3：Claude Code 与 ACP
 
-`runtime.kind` 现在支持 `claude-code` 和 `acp`，沿用显式 `task`、平台工具、
+`runtime.kind` 现在支持 `claude-code` 和 `acp`，沿用显式委派（`delegate_specialist`，或未提供该工具时的 `task`）、平台工具、
 权限请求及 `declare_artifact` 交付契约。主智能体可在委派前调用
 `configure_specialist_runtime(specialistId, settings)`，配置只影响后续任务。
 密钥通过同会话配密卡提交，按会话与运行时分别加密保存，不进入专家配置、

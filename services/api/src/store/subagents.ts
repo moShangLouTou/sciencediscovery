@@ -30,6 +30,38 @@ import { normalizeSubagentBrief } from "../subagent-brief.js";
 import { INTERRUPTION_PLACEHOLDER_ERRORS, SUBAGENT_RESTART_LOAD_PLACEHOLDER_ERROR } from "../subagent-continuation.js";
 import { hasOwn, isRecord } from "./catalog.js";
 
+const DELIVERY_STATUSES = new Set(["ready", "partial", "missing"]);
+const DELIVERY_COVERAGE = new Set(["SUFFICIENT", "PARTIAL", "INSUFFICIENT"]);
+
+function deliveryPaths(value: unknown, limit: number, maxLength: number): string[] {
+  return (Array.isArray(value) ? value : []).filter((item): item is string => typeof item === "string" && item.length > 0 && item.length <= maxLength).slice(0, limit);
+}
+
+/** A delivery assessment is host metadata. A malformed one is dropped, never repaired into a passing status. */
+function normalizeDelivery(value: unknown): Subagent["delivery"] {
+  if (!isRecord(value) || !DELIVERY_STATUSES.has(String(value.status))) return undefined;
+  const artifacts = (Array.isArray(value.artifacts) ? value.artifacts : []).flatMap((item) =>
+    isRecord(item) && typeof item.artifactId === "string" && Number.isInteger(item.version) && Number(item.version) > 0
+      ? [{ artifactId: item.artifactId, version: Number(item.version) }] : []).slice(0, 100);
+  return {
+    ...(isRecord(value.audit) && typeof value.audit.writerId === "string" && typeof value.audit.artifactId === "string"
+      && typeof value.audit.versionId === "string" && typeof value.audit.hash === "string"
+      ? { audit: { writerId: value.audit.writerId, artifactId: value.audit.artifactId, versionId: value.audit.versionId, hash: value.audit.hash,
+        ...(Array.isArray(value.audit.missing) ? { missing: deliveryPaths(value.audit.missing, 32, 500) } : {}) } } : {}),
+    ...(isRecord(value.publication) ? { publication: {
+      required: deliveryPaths(value.publication.required, 50, 2000), published: deliveryPaths(value.publication.published, 50, 2000),
+      missing: deliveryPaths(value.publication.missing, 50, 2000),
+    } } : {}),
+    status: value.status as NonNullable<Subagent["delivery"]>["status"],
+    files: deliveryPaths(value.files, 50, 2000),
+    artifacts,
+    missing: deliveryPaths(value.missing, 20, 500),
+    ...(DELIVERY_COVERAGE.has(String(value.coverage)) ? { coverage: value.coverage as NonNullable<Subagent["delivery"]>["coverage"] } : {}),
+    assessedAt: typeof value.assessedAt === "string" ? value.assessedAt : new Date().toISOString(),
+    ...(typeof value.note === "string" && value.note ? { note: value.note.slice(0, 1000) } : {}),
+  };
+}
+
 function persistedBriefVersion(value: unknown): number | undefined {
   if (!isRecord(value)) return undefined;
   const version = Number(value.version);
@@ -77,6 +109,7 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
     ...(inputSources?.length ? { inputSources } : {}),
     prompt,
     ...(specialistId ? { specialistId } : {}),
+    ...(specialistId && rawInput?.specialistDelegation === true ? { specialistDelegation: true } : {}),
     subagentType: typeof rawInput?.subagentType === "string" ? rawInput.subagentType : "general-purpose",
     ...(Array.isArray(rawInput?.tools)
       ? { tools: rawInput.tools.filter((tool): tool is string => typeof tool === "string") }
@@ -141,10 +174,13 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
     : undefined;
   const rawUsage = isRecord(value.usage) ? value.usage : undefined;
   const rawResultValidation = isRecord(value.resultValidation) ? value.resultValidation : undefined;
-  const resultValidation = rawResultValidation
+  const resultValidation: SubagentResultValidation | undefined = rawResultValidation
     && ["failed", "passed", "skipped"].includes(String(rawResultValidation.status))
     && Array.isArray(rawResultValidation.errors)
     ? {
+        ...(rawResultValidation.status === "failed" && (rawResultValidation.repairFailure === "timeout"
+          || rawResultValidation.repairFailure === "failed" || rawResultValidation.repairFailure === "exhausted")
+          ? { repairFailure: rawResultValidation.repairFailure } : {}),
         errors: rawResultValidation.errors.filter((item): item is string => typeof item === "string"),
         ...(isRecord(rawResultValidation.schema) ? { schema: structuredClone(rawResultValidation.schema) } : {}),
         status: rawResultValidation.status as SubagentResultValidation["status"],
@@ -161,6 +197,7 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
         totalTokens: rawUsage.totalTokens,
       }
     : undefined;
+  const delivery = normalizeDelivery(value.delivery);
   return {
     createdAt: typeof value.createdAt === "string" ? value.createdAt : new Date().toISOString(),
     ...(isRecord(value.contextRef) && value.contextRef.pool === "agent-state"
@@ -173,6 +210,7 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
     ...(typeof value.effectiveMaxTurns === "number" && value.effectiveMaxTurns > 0
       ? { effectiveMaxTurns: value.effectiveMaxTurns } : {}),
     ...(error ? { error } : {}),
+    ...(value.failureCode === "MODEL_OUTPUT_LIMIT" && status === "failed" ? { failureCode: value.failureCode } : {}),
     ...(finishedAt ? { finishedAt } : {}),
     ...(handoff ? { handoff } : {}),
     id: typeof value.id === "string" ? value.id : randomUUID(),
@@ -181,7 +219,9 @@ export function normalizePersistedSubagent(value: unknown): Subagent | undefined
     maxTurns: typeof value.maxTurns === "number" && value.maxTurns > 0 ? value.maxTurns : DEFAULT_SUBAGENT_MAX_TURNS,
     ...(model ? { model } : {}),
     parentTurnId: typeof value.parentTurnId === "string" ? value.parentTurnId : "migrated",
+    ...(delivery ? { delivery } : {}),
     ...(typeof value.rawStructuredResult === "string" ? { rawStructuredResult: value.rawStructuredResult } : {}),
+    ...(Number.isInteger(value.redeliveries) && Number(value.redeliveries) >= 0 && Number(value.redeliveries) <= 10 ? { redeliveries: Number(value.redeliveries) } : {}),
     ...(resultValidation ? { resultValidation } : {}),
     ...(hasOwn(value, "structuredResult") ? { structuredResult: structuredClone(value.structuredResult) } : {}),
     sessionId: typeof value.sessionId === "string" ? value.sessionId : "",

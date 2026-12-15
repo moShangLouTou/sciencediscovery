@@ -140,3 +140,101 @@ test("format repair cannot upgrade an implementation evaluation to acceptance", 
     assert.equal(final.validation.resultValidation?.status, "failed");
   }
 });
+
+test("an oversized normalization rule is repaired in isolation and the whole plan is validated", async () => {
+  const planning: SubagentInput = { ...input, analysisPhase: "plan", brief: { ...brief, outputJsonSchema: {
+    type: "object", properties: { normalization_rules: { type: "array", items: { type: "string", maxLength: 800 } } },
+  } } };
+  const plan = { group_by: ["measure"], normalization_rules: ["Keep", "E011 " + "x".repeat(800)] };
+  const final = await finalizeStructuredResult({ ...defaults, input: planning, output: JSON.stringify(plan), async repair(attempt) {
+    assert.match(attempt.prompt, /normalization_rules\/1.*800.*E011/);
+    assert.doesNotMatch(attempt.prompt, /Keep/);
+    return { result, output: attempt.attempt === 1 ? '{"replacement":"short","group_by":[]}' : '{"replacement":"E011 lacks a CI"}' };
+  } });
+  assert.equal(final.validation.resultValidation?.status, "passed");
+  assert.deepEqual(final.validation.structuredResult, { ...plan, normalization_rules: ["Keep", "E011 lacks a CI"] });
+  const interrupted = await finalizeStructuredResult({ ...defaults, input: planning, output: JSON.stringify(plan),
+    async repair() { throw new Error("repair timed out"); } });
+  assert.match(interrupted.validation.resultValidation?.errors.join(" ") ?? "", /normalization_rules.*800.*repair timed out/);
+});
+
+test("a revision merges only supplied fields, rejects unchanged and invalid plans, and preserves the previous proposal", async () => {
+  const previousPlan = { group_by: ["measure"], normalization_rules: ["Old rule"] };
+  const planning: SubagentInput = { ...input, analysisPhase: "plan", brief: { ...brief, outputJsonSchema: {
+    type: "object", additionalProperties: false, required: ["group_by", "normalization_rules"],
+    properties: { group_by: { type: "array" }, normalization_rules: { type: "array", items: { type: "string" } } },
+  } } };
+  const revise = (output: string) => finalizeStructuredResult({ ...defaults, input: planning, previousPlan, output, enabled: false,
+    async repair() { assert.fail("no repair"); } });
+  const final = await revise('{"normalization_rules":["E011 lacks a CI"]}');
+  assert.deepEqual(final.validation.structuredResult, { group_by: ["measure"], normalization_rules: ["E011 lacks a CI"] });
+  assert.deepEqual(JSON.parse(final.output), final.validation.structuredResult);
+  const indexed = await revise('{"normalization_rules":{"0":"E011 lacks a CI"}}');
+  assert.deepEqual(indexed.validation.structuredResult, final.validation.structuredResult);
+  for (const invalid of ['{"normalization_rules":{"1":"out of range"}}', '{"normalization_rules":{"0":null}}', '{}', '{"group_by":["measure"]}', '{"extra":true}', '{"normalization_rules":null}']) {
+    assert.equal((await revise(invalid)).validation.resultValidation?.status, "failed");
+  }
+  assert.deepEqual(previousPlan.normalization_rules, ["Old rule"]);
+});
+
+test("several invalid nested fields can be patched together without overwriting unrelated plan data", async () => {
+  const planning: SubagentInput = { ...input, analysisPhase: "plan", brief: { ...brief, outputJsonSchema: {
+    type: "object", properties: {
+      statistics: { type: "object", required: ["minimum_group_size"], properties: { minimum_group_size: { type: "integer", minimum: 2 } } },
+      representative_groups: { type: "array", items: { type: "object", properties: { rationale: { type: "string", maxLength: 10 } } } },
+    },
+  } } };
+  const plan = { statistics: { singleton_policy: "Keep this intact" }, representative_groups: [
+    { rationale: "Preserve", keys: ["OR"] }, { rationale: "Unnecessarily long", keys: ["HR"] }] };
+  const replacements = { "/statistics/minimum_group_size": 2, "/representative_groups/1/rationale": "Same unit" };
+  const final = await finalizeStructuredResult({ ...defaults, input: planning, output: JSON.stringify(plan), async repair(attempt) {
+    for (const key of Object.keys(replacements)) assert.ok(attempt.prompt.includes(key));
+    assert.doesNotMatch(attempt.prompt, /Keep this intact/);
+    const edits = attempt.attempt === 1 ? { ...replacements, "/statistics/singleton_policy": "changed" } : replacements;
+    return { result, output: JSON.stringify({ replacements: edits }) };
+  } });
+  assert.equal(final.validation.resultValidation?.status, "passed");
+  assert.deepEqual(final.validation.structuredResult, { statistics: { ...plan.statistics, minimum_group_size: 2 },
+    representative_groups: [plan.representative_groups[0], { rationale: "Same unit", keys: ["HR"] }] });
+});
+
+test("JSON pointer escaping, forbidden extra properties and failed repair preserve the original object", async () => {
+  const scoped: SubagentInput = { ...input, brief: { ...brief, outputJsonSchema: {
+    type: "object", additionalProperties: false, properties: { "a/b~c": { type: "number" }, untouched: { type: "string" } },
+  } } };
+  const output = '{"a/b~c":"bad","untouched":"original","__proto__":{"unsafe":true}}';
+  const final = await finalizeStructuredResult({ ...defaults, input: scoped, output, async repair() {
+    return { result, output: JSON.stringify({ replacements: { "/a~1b~0c": 2, "/__proto__": null } }) };
+  } });
+  assert.deepEqual(final.validation.structuredResult, { "a/b~c": 2, untouched: "original" });
+  assert.equal(Object.hasOwn(Object.prototype, "unsafe"), false);
+  const failed = await finalizeStructuredResult({ ...defaults, input: scoped, output, async repair() {
+    return { result, output: '{"replacements":{"/a~1b~0c":2,"/untouched":"bad"}}' };
+  } });
+  assert.equal(failed.output, output);
+  assert.equal(failed.validation.resultValidation?.repairFailure, "exhausted");
+});
+
+test("a repair timeout remains distinct from schema validation and cancellation", async () => {
+  const final = await finalizeStructuredResult({ ...defaults, output: '{"value":"invalid"}', async repair() {
+    throw new DOMException("budget expired", "TimeoutError");
+  } });
+  assert.equal(final.validation.resultValidation?.repairFailure, "timeout");
+  assert.equal(final.validation.rawStructuredResult, '{"value":"invalid"}');
+});
+
+test("an invalid alternative schema is repaired at its common field, leaving siblings intact", async () => {
+  const planning: SubagentInput = { ...input, analysisPhase: "plan", brief: { ...brief, outputJsonSchema: {
+    type: "object", properties: { dimension: { type: "object", oneOf: [
+      { required: ["fields"], additionalProperties: false, properties: { fields: { type: "array", minItems: 1 } } },
+      { required: ["gap"], additionalProperties: false, properties: { gap: { type: "string" } } },
+    ] } },
+  } } };
+  const final = await finalizeStructuredResult({ ...defaults, input: planning, output: '{"dimension":{"fields":[]},"other":"unchanged"}',
+    async repair({ prompt }) {
+      assert.match(prompt, /"path":"\/dimension"/);
+      assert.doesNotMatch(prompt, /"path":"\/dimension\//);
+      return { result, output: '{"replacement":{"fields":["population"]}}' };
+    } });
+  assert.deepEqual(final.validation.structuredResult, { dimension: { fields: ["population"] }, other: "unchanged" });
+});

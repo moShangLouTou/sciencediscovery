@@ -41,7 +41,7 @@ import { CONFIGURATION_CONNECTOR_DISCOVERY_INSTRUCTIONS } from "../configuration
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import type { AgentTool } from "@sciencediscovery/tools";
-import { effectivePermissionWaitMs, isEvidenceSessionReadOnly, isProvisionalSessionTitle, PermissionWaitExpiredError, specialistCapabilityAccess } from "@sciencediscovery/schema";
+import { effectivePermissionWaitMs, isEvidenceSessionReadOnly, isProvisionalSessionTitle, PermissionWaitExpiredError, SPECIALIST_DELEGATION_TOOL, specialistCapabilityAccess } from "@sciencediscovery/schema";
 import type { ExternalPermissionWait } from "@sciencediscovery/schema";
 import { specialistToolAllowlist } from "../specialist-runtime/config.js";
 import { pluginEnabled } from "@sciencediscovery/plugin-sdk";
@@ -62,6 +62,7 @@ import {
   DEFAULT_MAX_TOTAL_SUBAGENTS,
   subagentFinalText,
   type CreditBackedWorkspaceOptions,
+  type RunSubagentContext,
   type WorkspaceAgentOptions,
   WORKSPACE_SYSTEM_PROMPT_VERSION,
 } from "@sciencediscovery/workspace";
@@ -73,7 +74,8 @@ import {
   SubagentPool,
   type AgentHistoryMessage,
 } from "@sciencediscovery/orchestration";
-import { normalizeWorkspaceRelativePath, projectArtifactContent, resolveWorkspaceFile } from "@sciencediscovery/workspace";
+import { normalizeWorkspaceRelativePath, projectArtifactContent, resolveWorkspaceFile, specialistDelegationAvailable } from "@sciencediscovery/workspace";
+import type { DelegationEntry } from "../agent-run/workflow-controller.js";
 import { resolveProxyForUrl } from "@sciencediscovery/data-source";
 import type {
   ArtifactCandidate,
@@ -225,12 +227,16 @@ import { hyperbotConfigFromEnv, hyperbotWebSearchAvailable } from "../agent-run/
 import { resolveHyperbotConnection } from "../agent-run/hyperbot-connection.js";
 import { createConfigurationAgentTools } from "../configuration/agent-tools.js";
 import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestrators.js";
-import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress } from "../agent-run/research-progress.js";
-import { assertDeliveryCheck, implementationFiles, prepareAnalysisDelivery, researchRoleContext, sealAnalysisBundle } from "../agent-run/analysis-delivery.js";
-import { createAnalysisDispatcher, createDispatchFailureGuard } from "../agent-run/analysis-dispatch.js";
-import { selectedWorkflowContract, workflowCompletionFeedback, workflowRunIds } from "../agent-run/workflow-contract.js";
+import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress, researchTimeShareMs } from "../agent-run/research-progress.js";
+import { executeReportCheck, requestedPublications, sectionChecker, publishRequestedFiles, researchRoleContext, sealAnalysisBundle, workspaceOutputFiles } from "../agent-run/analysis-delivery.js";
+import { assessDelivery, deliveredManifest, deliveryManifestRole } from "../agent-run/delivery-contract.js";
+import { advanceWorkflow, createWorkflowDispatcher } from "../agent-run/analysis-dispatch.js";
+import { selectedWorkflowContract, workflowRunIds } from "../agent-run/workflow-contract.js";
+import { workflowCompletionFeedback } from "../agent-run/workflow-state.js";
+import { createWorkflowController, workflowAdvanceFeedback, workflowRefusalGuidance } from "../agent-run/workflow-controller.js";
+import { originalRequestContext, roleScopeContext } from "../agent-run/delegation-scope.js";
 import { finalizeStructuredResult } from "../agent-run/structured-finalization.js";
-import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs } from "../agent-run/analysis-preflight.js";
+import { analysisPreflightContext, assertImplementedPlan, assertPlanningInputs, planRevision } from "../agent-run/analysis-preflight.js";
 import { availableWorkflowProfiles, createWorkflowActivation, type WorkflowProfiles } from "../agent-run/workflow-profiles.js";
 import { createAgentPermissionRuntime } from "@sciencediscovery/governance";
 import type { EvolveRunProposal } from "@sciencediscovery/schema";
@@ -315,14 +321,18 @@ function formatSubagentToolInput(args: Record<string, unknown>): string {
  * fallback native loop that replaces an unavailable external runtime reports its
  * own clamped bound — which is why this reads the handle the run used instead of
  * predicting the executor when the record is created (#1113 review).
+ *
+ * A delivery resume continues a record whose `maxTurns` counts the turns of the task as a whole,
+ * so the bound stored for it is `resumedFrom` plus what the executor allowed this leg alone.
  */
 function stampEnforcedBound(
   subagent: Subagent,
   handle: { enforcedMaxModelTurns?: number } | undefined,
+  resumedFrom = 0,
 ): void {
   const enforced = handle?.enforcedMaxModelTurns;
   if (enforced === undefined) delete subagent.effectiveMaxTurns;
-  else subagent.effectiveMaxTurns = enforced;
+  else subagent.effectiveMaxTurns = resumedFrom + enforced;
 }
 
 export function cloneRunEventDetails(details: unknown): unknown | undefined {
@@ -408,7 +418,7 @@ export function buildSubagentToolStep(event: ToolExecutionEndRunEvent, runningSt
 }
 import { generateRefinedSessionTitle } from "../session-naming.js";
 import { executionNoticesForToolResults, notificationPrompt, runtimeNotice } from "../notification-dispatch.js";
-import { reopenSubagentForContinuation, settleSubagentContinuation, SUBAGENT_RESTART_PLACEHOLDER_ERROR } from "../subagent-continuation.js";
+import { reopenSubagentForContinuation, reopenSubagentForRedelivery, settleSubagentContinuation, SUBAGENT_RESTART_PLACEHOLDER_ERROR } from "../subagent-continuation.js";
 import type { NotificationBatch } from "../agent-notifications.js";
 
 import { type ServerConfig } from "../bootstrap/config.js";
@@ -1160,9 +1170,27 @@ async function executeAgentRun(
   let leaseHeartbeatQueue = Promise.resolve();
   let leaseHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
   const sessionSpecialist = store.getSpecialist(session.specialistId);
-  const enabledBuiltinSpecialists = store
+  const delegableSpecialists = store
     .listSpecialists()
-    .filter((specialist) => specialist.builtIn && specialist.enabled !== false);
+    .filter((specialist) => specialist.enabled !== false)
+    .map((specialist) => ({
+      ...(specialist.allowedTools !== undefined ? { allowedTools: specialist.allowedTools } : {}),
+      builtIn: specialist.builtIn,
+      connectorIds: specialist.connectorIds,
+      description: specialist.description,
+      enabledSkillIds: specialist.enabledSkillIds,
+      id: specialist.id,
+      name: specialist.name,
+    }));
+  const enabledBuiltinSpecialists = delegableSpecialists.filter((specialist) => specialist.builtIn);
+  // The entry the lead uses for a specialist: `delegate_specialist` where the tool and the specialists reach its
+  // tool list, otherwise `task` with its `specialistId` argument. The main run's only allowlist is the Session specialist's.
+  const specialistEntry = specialistDelegationAvailable({
+    specialists: delegableSpecialists,
+    toolPolicy: sessionSpecialist?.allowedTools === undefined ? undefined : { allowed: [...sessionSpecialist.allowedTools] },
+  });
+  const taskEntry = sessionSpecialist?.allowedTools?.includes("task") ?? true;
+  const delegationTool: DelegationEntry = specialistEntry ? SPECIALIST_DELEGATION_TOOL : "task";
   const initialPermissionEpoch = store.getSessionPermissionEpoch(sessionId);
   if (!initialPermissionEpoch) {
     throw new ApiStatusError(500, "The session Permission Epoch is not available");
@@ -1265,9 +1293,30 @@ async function executeAgentRun(
     retained: retainedWorkflow, required: requiresWorkflowSelection, validate: validateWorkflow,
     persist: async selection => { await store.updateSessionRun(sessionId, runId, { workflowSelection: selection }); },
   });
-  let workflowContract = workflowActivation.contract;
-  const dispatchAnalysis = createAnalysisDispatcher();
-  const rejectDelivery = createDispatchFailureGuard();
+  const workflowStart = Math.min(Date.now(), ...workflowRuns.filter(run => workflowScope.has(run.id))
+    .map(run => Date.parse(run.startedAt ?? run.createdAt)).filter(Number.isFinite));
+  const workflowTimeout = new AbortController();
+  let workflowDeadline: number | undefined;
+  let workflowTimer: ReturnType<typeof setTimeout> | undefined;
+  const currentContract = () => {
+    const contract = workflowActivation.contract;
+    if (!contract) return undefined;
+    if (contract.budgetMs && workflowDeadline !== workflowStart + contract.budgetMs) {
+      clearTimeout(workflowTimer);
+      workflowDeadline = workflowStart + contract.budgetMs;
+      const expire = () => workflowTimeout.abort(new DOMException("Workflow wall-clock budget exhausted", "TimeoutError"));
+      if (workflowDeadline <= Date.now()) expire();
+      else workflowTimer = setTimeout(expire, workflowDeadline - Date.now()).unref();
+    }
+    const checkers = new Map<string, string>();
+    for (const role of contract.required) {
+      const tool = sectionChecker(role, store.getSpecialist(role)?.allowedTools, contract);
+      if (tool) checkers.set(role, tool);
+    }
+    return { ...contract, checkers };
+  };
+  let workflowContract = currentContract();
+  const dispatchWorkflow = createWorkflowDispatcher(store, sessionId, workflowScope);
   if (skillPackagesRoot) {
     await prepareSkillSandbox(skillPackagesRoot, store.workspacePath(sessionId), activeSkills);
   }
@@ -1295,19 +1344,31 @@ async function executeAgentRun(
     return preflight ? [{ skillId: workflow.skillId, profileId: profile.id,
       engineerId: preflight.engineerId, reviewerId: preflight.reviewerId }] : [];
   }));
+  // Where the lead names a requested publication, and how it dispatches a workflow stage, in the terms of the entry this run offers.
+  const publications = specialistEntry ? "the `deliverables` of delegate_specialist" : "brief.outputRequirements";
+  const resultField = specialistEntry ? "delegation result" : "task result";
+  const preflightEngineer = workflowContract?.analysisPreflight?.engineerId;
+  const preflightRoutes = preflightProfiles.map(p => `${p.skillId}:${p.profileId} -> engineer=${p.engineerId}, reviewer=${p.reviewerId}`).join("; ");
   const workflowInstructions = [
     CONFIGURATION_CONNECTOR_DISCOVERY_INSTRUCTIONS,
     ideaTreeLeadInstructions(settingsSnapshot.ideaTreeSettings),
-    ...(workflowProfiles.length ? ["For a requested team workflow, select only its needed profiles with the first task.workflow dispatch; repeat the declaration in an initial parallel batch. Follow the package descriptions. Availability does not activate a workflow, and ordinary standalone tasks do not need a team. Stages persist across continuations.",
+    ...(workflowProfiles.length ? [specialistEntry
+      ? "For a requested team workflow, select only its needed profiles with the `workflow` argument of the first delegation, whether task or delegate_specialist; repeat the declaration in an initial parallel batch. Follow the package descriptions. Availability does not activate a workflow, and ordinary standalone tasks do not need a team. Stages persist across continuations."
+      : "For a requested team workflow, select only its needed profiles with the first task.workflow dispatch; repeat the declaration in an initial parallel batch. Follow the package descriptions. Availability does not activate a workflow, and ordinary standalone tasks do not need a team. Stages persist across continuations.",
       ...(workflowActivation.selection ? [`Retained workflow stages: ${JSON.stringify(workflowActivation.selection)}`] : [])] : []),
+    ...(hasWorkflowCapabilities ? [`In a selected workflow, name requested publications as bare paths in ${publications}. For coordinated retrieval the host supplies the original question and output contract. The retrieval specialist selects databases and search tactics. When you delegate to a workflow expert, state the objective, the user's explicit requirements and the requested deliverables; the expert decides how to do its own work, so do not add methods, source counts, review duties or deliverables that neither the user nor the workflow requires. A dedicated deliverable_check specialist runs automatically against the published writer version. Follow workflow.next.`] : []),
     ...(workflowContract ? [`Host-enforced workflow experts: ${JSON.stringify(workflowContract.required)}. Prerequisites: ${JSON.stringify(Object.fromEntries(workflowContract.after))}. Delegate these roles in prerequisite order; coordinator substitution does not satisfy completion. Reuse verified outputs and retained task files rather than rebuilding work.`] : []),
     ...(workflowContract?.analysisPreflight || preflightProfiles.length ? [
-      "Under active analysis_preflight the host seals the engineer manifest and delivers the package to full evaluation, repair and reporting. Omit duplicate file sources. Follow analysis_handoff and disposition. Only ACCEPT authorizes reporting. REPAIR keeps the plan, REPLAN changes it, BLOCKED requires resolving a prerequisite.",
+      `Under active analysis_preflight the host seals the engineer manifest, runs the full evaluation and the repairs it requires, and reports each result in the ${resultField}'s "workflow" field. Follow workflow.next and the evaluator's disposition. Only ACCEPT authorizes reporting. REPAIR keeps the plan, REPLAN changes it, BLOCKED requires resolving a prerequisite.`,
     ] : []),
     ...(workflowContract?.analysisPreflight
-      ? [`The active contract requires analysis_preflight: first task(specialistId="${workflowContract.analysisPreflight.engineerId}", analysisPhase="plan", <inputPaths and/or inputSources>) returns a read-only grouping proposal. Next task(specialistId="${workflowContract.analysisPreflight.reviewerId}", analysisPhase="review-plan", planTaskId=<plan task>) independently reviews scientific comparability. Only after ACCEPT with all checks PASS dispatch task(specialistId="${workflowContract.analysisPreflight.engineerId}", analysisPhase="implement", planReviewTaskId=<review task>). Evidence delivery is pinned automatically. Keep normal post-implementation result evaluation. Planning/review do not satisfy completed analysis roles; At most three schema-valid plan proposals and three failed planning tasks are allowed separately. Format-only repairs reuse the same task; they are not new scientific revisions. Use only declared specialistIds until required contributions finish.`]
+      ? [specialistEntry
+        ? `The active contract requires analysis_preflight. Dispatch the grouping plan with delegate_specialist(specialistId="${preflightEngineer}", objective=<the analysis objective and constraints>). The host then runs every step that needs no decision and reports it under "workflow" in the delegation result: the independent plan review, a revised plan while the review asks for one, the full result evaluation once the implementation is sealed, and the repairs an evaluation requires. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (delegate_specialist(specialistId="${preflightEngineer}", objective=<what the implementation must produce>)), and later roles such as the report writer. For those calls state the objective and the required deliverables; the host selects the stage and binds the evidence, plan and review references, so pass no inputSources. Never dispatch a plan review, a full evaluation or a repair yourself, and never publish or transfer files on behalf of a sealed implementation. Planning and review do not satisfy completed analysis roles. At most three schema-valid plan proposals and three failed planning tasks are allowed separately. Format-only repairs reuse the same task; they are not new scientific revisions. Use only declared specialistIds until required contributions finish.`
+        : `The active contract requires analysis_preflight. Dispatch the grouping plan with task(specialistId="${preflightEngineer}", analysisPhase="plan", <description, prompt and brief stating the analysis objective>). The host then runs every step that needs no decision and reports it under "workflow" in the task result: the independent plan review, a revised plan while the review asks for one, the full result evaluation once the implementation is sealed, and the repairs an evaluation requires. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (specialistId="${preflightEngineer}", analysisPhase="implement"), and later roles such as the report writer. For those calls supply description, prompt and brief; the host binds the evidence, plan and review references, so pass no inputSources and no task IDs unless workflow.next says otherwise. Never dispatch a plan review, a full evaluation or a repair yourself, and never publish or transfer files on behalf of a sealed implementation. Planning and review do not satisfy completed analysis roles. At most three schema-valid plan proposals and three failed planning tasks are allowed separately. Format-only repairs reuse the same task; they are not new scientific revisions. Use only declared specialistIds until required contributions finish.`]
       : preflightProfiles.length
-        ? [`Profiles requiring analysis_preflight (${preflightProfiles.map(p => `${p.skillId}:${p.profileId} -> engineer=${p.engineerId}, reviewer=${p.reviewerId}`).join("; ")}): when activated, first call task(specialistId=<engineer>, analysisPhase="plan", <inputPaths and/or inputSources>) for a read-only JSON grouping plan, then task(specialistId=<reviewer>, analysisPhase="review-plan", planTaskId=<plan task>), and only after ACCEPT with all checks PASS call task(specialistId=<engineer>, analysisPhase="implement", planReviewTaskId=<review task>), followed by normal full evaluation. Do not skip review-plan or substitute general/unrelated specialists. Format-only repairs reuse the same task, separately from scientific plan revisions.`]
+        ? [specialistEntry
+          ? `Profiles requiring analysis_preflight (${preflightRoutes}): once activated, dispatch the grouping plan with delegate_specialist(specialistId=<engineer>, objective=<the analysis objective and constraints>). The host runs the independent plan review, a revised plan while the review asks for one, the full result evaluation and any repair, and reports each under "workflow" in the delegation result. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (delegate_specialist(specialistId=<engineer>, objective=<what the implementation must produce>)) and later roles such as the report writer, passing no inputSources. Do not dispatch reviews, evaluations or repairs yourself, do not skip them, and do not substitute general/unrelated specialists. Format-only repairs reuse the same task, separately from scientific plan revisions.`
+          : `Profiles requiring analysis_preflight (${preflightRoutes}): once activated, dispatch the grouping plan with task(specialistId=<engineer>, analysisPhase="plan", <description, prompt and brief stating the analysis objective>). The host runs the independent plan review, a revised plan while the review asks for one, the full result evaluation and any repair, and reports each under "workflow" in the task result. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (task(specialistId=<engineer>, analysisPhase="implement")) and later roles such as the report writer, passing no inputSources and no task IDs. Do not dispatch reviews, evaluations or repairs yourself, do not skip them, and do not substitute general/unrelated specialists. Format-only repairs reuse the same task, separately from scientific plan revisions.`]
         : []),
   ].filter(Boolean).join("\n\n");
   const systemPrompt = buildWorkspaceSystemPrompt(
@@ -1323,7 +1384,10 @@ async function executeAgentRun(
       ...(enabledBuiltinSpecialists.length
         ? { builtinSpecialists: enabledBuiltinSpecialists.map((specialist) => ({ description: specialist.description, name: specialist.name })) }
         : {}),
-      subagentOrchestration: { maxConcurrent: maxConcurrentSubagents },
+      specialistEntry,
+      subagentOrchestration: (taskEntry || specialistEntry) && {
+        maxConcurrent: maxConcurrentSubagents, hasSpecialists: delegableSpecialists.length > 0, taskEntry,
+      },
       workflowInstructions,
     },
   );
@@ -1414,6 +1478,8 @@ async function executeAgentRun(
       ].join("\n")),
     ].join("\n")
     : undefined;
+  /** What the user asked, without the notices and feedback addressed to the lead alone. */
+  const userRequest = messagePromptContent(userMessage);
   const promptUserMessage = {
     ...userMessage,
     content: [
@@ -1658,7 +1724,7 @@ async function executeAgentRun(
     },
   });
   const requestExecution = createRequestExecutionContext({
-    abortSignal: requestAbortController.signal,
+    abortSignal: hasWorkflowCapabilities ? AbortSignal.any([requestAbortController.signal, workflowTimeout.signal]) : requestAbortController.signal,
     identity: { executionId: runId, ownerSessionId: sessionId },
     permission: permissionRuntime,
     responseSink,
@@ -1677,8 +1743,9 @@ async function executeAgentRun(
     }
     launchedSubagentCalls += 1;
     // A notification continuation resumes an existing child without starting
-    // a main AgentRun. There is no parent deadline to pause while it queues.
-    const releaseWait = continuation ? undefined : mainExecution?.beginExternalWait();
+    // a main AgentRun, and host workflow stages also run between two AgentRuns.
+    // Neither has a parent deadline to pause while it queues.
+    const releaseWait = continuation || !mainExecution?.isActive() ? undefined : mainExecution.beginExternalWait();
     try { return await subagentPool.acquire(signal); }
     finally { releaseWait?.(); }
   };
@@ -2062,45 +2129,44 @@ async function executeAgentRun(
       });
       return runtime ? { evolve: runtime } : {};
     })(),
-    runSubagent: async (input: SubagentInput, signal?: AbortSignal): Promise<Subagent> => {
+    runSubagent: async (input: SubagentInput, signal?: AbortSignal, context?: RunSubagentContext): Promise<Subagent> => {
       store.assertSessionWritable(sessionId);
       assertSubagentDispatchContract(input);
       await workflowActivation.activate(input.workflow);
-      workflowContract = workflowActivation.contract;
+      workflowContract = currentContract();
+      workflowTimeout.signal.throwIfAborted();
       // The run owns activation; individual retained tasks need no mutable workflow declaration.
       const { workflow: _workflow, ...taskInput } = input;
       input = taskInput;
+      // Only the serialized controller queue initiates host stages.
+      const hostStep = context?.initiatedBy === "host";
+      // A delivery resume continues a finished task on its saved context instead of starting a new one.
+      const resumeId = context?.resume?.taskId;
+      const resumeTurns = context?.resume?.maxTurns;
+      const resume = resumeId ? store.getSubagent(sessionId, resumeId) : undefined;
+      if (resumeId && (!resume || !resumeTurns)) throw new Error(`The task to resume (${resumeId}) is not available in this request`);
+      const resumed = resume ?? continuation;
       if (ideaTreeRuntime) {
         const activeIdeaTreeExecution = await ideaTreeRuntime.activeExecution();
         if (activeIdeaTreeExecution && activeIdeaTreeExecution.ownerRunId !== runId) {
           throw new Error(`Idea Tree leaf ${activeIdeaTreeExecution.nodeId} is leased to Run ${activeIdeaTreeExecution.ownerRunId}`);
         }
       }
-      const specialist = resolveSubagentSpecialist(store, session.specialistId, input);
-      const workflowTasks = workflowContract ? store.listSubagentStates(sessionId, workflowScope) : [];
-      input = dispatchAnalysis({
-        input, contract: workflowContract, role: specialist?.id, tasks: workflowTasks, scope: workflowScope,
-        getTask: id => store.getSubagent(sessionId, id), continuationId: continuation?.id,
-        publishedPaths: id => {
-          const prefix = `subagents/${id}/`;
-          const paths = new Set<string>();
-          for (const artifact of store.listArtifacts(sessionId)) {
-            if (artifact.deletedAt || artifact.originMeta?.subagentId !== id) continue;
-            const version = store.listArtifactVersions(sessionId, artifact.id).find(item => item.version === artifact.currentVersion);
-            if (version?.sourcePath?.startsWith(prefix)) paths.add(version.sourcePath.slice(prefix.length));
-          }
-          return [...paths];
-        },
+      input = await dispatchWorkflow(workflowController, workflowContract, input, {
+        host: hostStep, continuationId: continuation?.id, resume: !!resume,
       });
-      if (!continuation && workflowContract?.analysisPreflight) {
-        input = await prepareAnalysisDelivery(store, sessionId, input, specialist?.id, workflowContract, workflowTasks)
-          .catch(error => rejectDelivery(error, input, specialist?.id, workflowTasks));
+      const specialist = resolveSubagentSpecialist(store, session.specialistId, input);
+      if (!hostStep && !resumed && input.specialistId && (!specialist || specialist.enabled === false)) {
+        throw new Error("The requested specialist is no longer available in this Session.");
       }
       const subagentConfig = resolveSubagentConfig(input);
+      // Both legs restart the turn budget of one execution. The record of a delivery resume keeps a
+      // cumulative `maxTurns`; the executor is bound by this leg alone.
       if (continuation) subagentConfig.maxTurns = continuation.maxTurns;
+      else if (resume && resumeTurns) subagentConfig.maxTurns = resumeTurns;
       subagentConfig.tools = specialistToolAllowlist(specialist, subagentConfig.tools) ?? null;
       const codexRuntime = input.specialistId?.trim() && specialist?.runtime && specialist.runtime.kind !== "native" ? specialist.runtime : undefined;
-      const effectiveCodexRuntime = continuation?.runtimeOptions ?? codexRuntime;
+      const effectiveCodexRuntime = resumed?.runtimeOptions ?? codexRuntime;
       if (effectiveCodexRuntime && (input.analysisPhase === "plan" || input.analysisPhase === "review-plan")) {
         throw new Error("Analysis preflight planning and review require native Specialists");
       }
@@ -2116,7 +2182,9 @@ async function executeAgentRun(
       let childId: string | undefined;
       try {
         parentSignal.throwIfAborted();
-        let subagent = continuation ? await store.updateSubagent(reopenSubagentForContinuation(continuation)) : await store.createSubagent(sessionId, runId, subagentInput, {
+        let subagent = resume && resumeTurns ? await store.updateSubagent(reopenSubagentForRedelivery(resume, resumeTurns))
+          : continuation ? await store.updateSubagent(reopenSubagentForContinuation(continuation))
+          : await store.createSubagent(sessionId, runId, subagentInput, {
           maxTurns: subagentConfig.maxTurns,
           model: codexRuntime
             ? { id: codexRuntime.kind, model: codexRuntime.model ?? `${codexRuntime.kind} default`, name: codexRuntime.kind }
@@ -2147,7 +2215,7 @@ async function executeAgentRun(
         const wallClockTimeoutSignal = timeoutController.signal;
         const childSignal = AbortSignal.any([parentSignal, childController.signal, wallClockTimeoutSignal]);
         const owner = { sessionId, agentId: `subagent:${subagent.id}` };
-        const previousExecutionIds = continuation
+        const previousExecutionIds = resumed
           ? new Set(store.shellExecutions.list(owner).map((record) => record.id)) : undefined;
         await ideaTreeRuntime?.recordSubagent(subagent.id);
         await emit({ subagent, type: "subagent.updated" });
@@ -2171,11 +2239,12 @@ async function executeAgentRun(
         const steps: SubagentStep[] = [...subagent.steps];
         const startingTurn = subagent.turnCount;
         let handoff: NonNullable<Subagent["handoff"]> | undefined;
-        const releaseParentWait = continuation ? undefined : mainExecution?.beginExternalWait();
+        const releaseParentWait = continuation || !mainExecution?.isActive() ? undefined : mainExecution.beginExternalWait();
         let assistantOutput = "";
         let foregroundDelivery: NotificationBatch | undefined;
-        let additionalLegStartedAt: string | undefined;
-        let additionalLegSuffix: string | undefined;
+        // A delivery resume is a second leg of the same task: its usage adds to the first leg's instead of replacing it.
+        let additionalLegStartedAt: string | undefined = resume ? new Date().toISOString() : undefined;
+        let additionalLegSuffix: string | undefined = resume ? ":redelivery" : undefined;
         let activeMessageStep: { id: string; kind: Extract<SubagentStep["kind"], "assistant" | "thinking"> } | undefined;
         /** Turns the child actually reported a figure for, which is what its
          *  ledger row sums — `turnCount` also counts a turn that started and
@@ -2301,8 +2370,10 @@ async function executeAgentRun(
           }
           scheduleProgressFlush();
         };
+        const subagentWorkspaceRoot = store.agentWorkspacePath(sessionId, subagent.id);
+        const versions = new VersionStore(store.dataDir);
         try {
-          handoff = continuation?.handoff ?? await prepareSubagentHandoff(store, sessionId, subagent.id, subagent.input);
+          handoff = resumed?.handoff ?? await prepareSubagentHandoff(store, sessionId, subagent.id, subagent.input);
           assertSubagentRequiredInputs(subagent.input, handoff.inputPaths);
           assertPlanningInputs(subagent.input, handoff);
           childSignal.throwIfAborted();
@@ -2333,15 +2404,20 @@ async function executeAgentRun(
           });
           const subagentSkillIds = childCapabilities.skillIds;
           const subagentConnectorIds = childCapabilities.connectorIds;
-          const subagentWorkspaceRoot = store.agentWorkspacePath(sessionId, subagent.id);
-          const versions = new VersionStore(store.dataDir);
           if (subagent.input.analysisPhase === "plan") {
             await assertPlanningEvidence(versions, handoff, id => store.getSubagent(sessionId, id));
           }
           const references = specialist?.id === "builtin-evidence-extractor" && workflowContract?.required.includes(specialist.id)
             ? await deliveredReferences(versions, handoff) : undefined;
+          const shareMs = workflowDeadline && specialist
+            ? researchTimeShareMs(workflowDeadline - deadlineStarted, specialist.id, workflowController.state()?.pendingRoles ?? [])
+            : undefined;
           const progress = researchProgress(workflowContract, specialist?.id, subagent.input, references,
-            () => evidenceConflict(versions, subagentWorkspaceRoot, references));
+            () => evidenceConflict(versions, subagentWorkspaceRoot, references),
+            // Turns of this leg, which is the budget the turn check below enforces.
+            () => ({ used: subagent.turnCount - startingTurn, total: subagentProfile.budget.maxModelTurns,
+              elapsedMs: Date.now() - deadlineStarted, shareMs }),
+            () => workspaceOutputFiles(versions, subagentWorkspaceRoot), requestedPublications(subagent.input));
           const subagentSnapshots = scopeRuntimeSkills(skillCatalog.resolve(subagentSkillIds), "subagent");
           const subagentSkillPackagesRoot = subagentSnapshots.length
             ? store.skillPackagesPath(sessionId, skillPackageSetHash(subagentSnapshots))
@@ -2439,10 +2515,7 @@ async function executeAgentRun(
               emitPermissionRequest: (permissionRequest) => {
                 responseSink.emit({ request: permissionRequest, type: "permission.required" });
               },
-              pauseExternalWait: () => {
-                if (!subagentRunHandle) throw new Error("No subagent AgentRun is active");
-                return subagentRunHandle.beginExternalWait();
-              },
+              pauseExternalWait: () => subagentRunHandle?.beginExternalWait() ?? (() => undefined),
               paperService,
               permission: childExecution.permission,
               projectId: session.projectId,
@@ -2567,349 +2640,413 @@ async function executeAgentRun(
             ...(specialist ? { specialist: { description: specialist.description, instructions: specialist.instructions, name: specialist.name } } : {}),
             workspaceRoot: subagentWorkspaceRoot,
           };
-          const observeSubagentEvent = (event: Parameters<NonNullable<import("../agent-run/create-agent-run.js").AgentRunBindings["observer"]>>[0]) => {
-            const observation = capabilityObservationEvent(event, `subagent:${subagent.id}`);
-            if (observation) void emit(observation);
-            if (event.type === "turn_start") {
-              activeMessageStep = undefined;
-              const nextTurn = subagent.turnCount + 1;
-              if (nextTurn - startingTurn > subagentProfile.budget.maxModelTurns) {
-                maxTurnsExceeded = true;
-                subagentRunHandle?.abort();
-                return;
+          const checker = specialist && workflowContract?.checkers.get(specialist.id);
+          if (checker && workflowContract) {
+            if (!hostStep) throw new Error("Signoff requires a host dispatch");
+            const reportTask = workflowController.reportWriter(specialist.id);
+            const checked = await executeReportCheck({
+              store, writer: reportTask, task: subagent, contract: workflowContract, tools: subagentWorkspace.mcpTools,
+              allowed: subagentConfig.tools, denied: subagentProfile.toolPolicy.deniedToolNames, signal: childSignal,
+              read: async hash => Buffer.from(await provenanceRecorder.cas.read(hash)).toString("utf8"), publish: publishStep,
+            });
+            subagent = { ...checked, steps };
+            assistantOutput = JSON.stringify(checked.delivery?.audit);
+          } else {
+            const observeSubagentEvent = (event: Parameters<NonNullable<import("../agent-run/create-agent-run.js").AgentRunBindings["observer"]>>[0]) => {
+              const observation = capabilityObservationEvent(event, `subagent:${subagent.id}`);
+              if (observation) void emit(observation);
+              if (event.type === "turn_start") {
+                activeMessageStep = undefined;
+                const nextTurn = subagent.turnCount + 1;
+                if (nextTurn - startingTurn > subagentProfile.budget.maxModelTurns) {
+                  maxTurnsExceeded = true;
+                  subagentRunHandle?.abort();
+                  return;
+                }
+                subagent.turnCount = nextTurn;
+                publishStep({
+                  content: `Turn ${subagent.turnCount} started`,
+                  createdAt: new Date().toISOString(),
+                  id: randomUUID(),
+                  kind: "system",
+                  status: "completed",
+                });
               }
-              subagent.turnCount = nextTurn;
+            if (event.type === "message_update") {
+              const isText = event.assistantMessageEvent.type === "text_delta";
+              publishMessageDelta(isText ? "assistant" : "thinking", event.assistantMessageEvent.delta, event.evidence);
+            }
+            if (event.type === "tool_execution_start") {
+              activeMessageStep = undefined;
+              const input = formatSubagentToolInput(event.args);
               publishStep({
-                content: `Turn ${subagent.turnCount} started`,
+                content: input,
+                args: structuredClone(event.args),
+                createdAt: new Date().toISOString(),
+                id: event.toolCallId,
+                input,
+                kind: "tool",
+                status: "running",
+                toolCallId: event.toolCallId,
+                toolName: event.toolName,
+              }, event.evidence);
+            }
+            if (event.type === "tool_execution_progress") {
+              const runningStep = steps.find((step) => step.id === event.toolCallId && step.kind === "tool" && step.status === "running");
+              if (runningStep) {
+                const progress = appendToolProgress(runningStep.progress ?? "", event.chunk);
+                publishStep({ ...runningStep, content: progress, progress }, event.evidence, true);
+              }
+            }
+            if (event.type === "tool_execution_end") {
+              activeMessageStep = undefined;
+              const runningStep = steps.find((step) => step.id === event.toolCallId && step.kind === "tool");
+              const step = buildSubagentToolStep(event, runningStep);
+              progress?.observe(step);
+              publishStep(step, event.evidence);
+            }
+            if (event.type === "model_usage" && event.usageReported) subagentReportedTurns += 1;
+            if (event.type === "usage") {
+              const usage = capturedModelUsage({ usage: event.usage, usageReported: true });
+              if (additionalLegStartedAt && subagent.usage) {
+                const total = addCapturedModelUsage(capturedModelUsage({ usage: subagent.usage, usageReported: true }), usage);
+                subagent.usage = {
+                  cacheReadTokens: total.cacheReadTokens, cacheWriteTokens: total.cacheWriteTokens,
+                  reasoningTokens: total.reasoningTokens, inputTokens: total.inputTokens ?? 0,
+                  outputTokens: total.outputTokens ?? 0, totalTokens: total.totalTokens ?? 0,
+                };
+              } else subagent.usage = event.usage;
+              finalizeMessageStep();
+              void emit({ subagentId: subagent.id, type: "subagent.usage", usage: subagent.usage });
+              scheduleProgressFlush();
+              // Delegated spend is spend of this run, so it gets its own ledger
+              // row instead of vanishing (#1109). `delegation-track` was declared
+              // for exactly this and had no writer. The row cannot wait for the
+              // parent's prompt manifest: that is created only after the main loop
+              // returns, while this event fires during it. It names the child's
+              // own model and window, because a specialist may run a runtime
+              // model that differs from the parent's profile, and its
+              // `invocationId` names one execution so a resumed child appends its
+              // own row instead of a second one under the same id (#1109 review).
+              void appendDelegatedModelUsage(store, {
+                finishedAt: new Date().toISOString(),
+                invocationId: `subagent:${subagent.id}:${runId}${additionalLegSuffix ?? ""}`,
+                model: subagent.model?.model ?? selectedModel.model,
+                modelProfileId: subagent.model?.id ?? selectedModel.id,
+                modelProfileName: subagent.model?.name ?? selectedModel.name,
+                parentRunId: runId,
+                sessionId,
+                startedAt: additionalLegStartedAt ?? subagent.createdAt,
+                turnsRecorded: Math.max(1, subagentReportedTurns),
+                usage,
+              }).catch((error: unknown) => {
+                runLog.warn("subagent_usage_persist_failed", { errorMessage: shortErrorMessage(error), subagentId: subagent.id });
+              });
+            }
+          };
+            const revision = planRevision(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope);
+            const subagentExecutionPrompt = [formatSubagentExecutionPrompt(revision?.input ?? subagent.input, handoff),
+              specialist && workflowContract?.outputs?.has(specialist.id) && !["plan", "review-plan"].includes(subagent.input.analysisPhase ?? "")
+                ? `Required publications and formats from the selected workflow. Use the exact filenames in the brief for this round. ${JSON.stringify(workflowContract.outputs.get(specialist.id))}` : "",
+              workflowDeadline ? `The whole workflow has ${Math.max(0, Math.floor((workflowDeadline - Date.now()) / 1000))} seconds left, including all remaining stages. Save verified outputs early.` : "",
+              researchRoleContext(specialist?.id, specialist?.allowedTools, workflowContract),
+              revision?.context ?? analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope),
+              originalRequestContext(specialist?.id, workflowContract, userRequest, subagent.input.specialistDelegation),
+              roleScopeContext(specialist?.id, workflowContract)].filter(Boolean).join("\n\n");
+            const history = resumed?.contextRef
+              ? closedModelContext((await versions.readRecord<{ history: AgentHistoryMessage[] }>(resumed.contextRef, "SubagentContext")).value.history) : [];
+            const subagentRunOptions: Parameters<typeof runSubagentTask>[0] = {
+              bindings: {
+                pluginSettings: settingsSnapshot.plugins,
+                ...(codexRuntime ? {
+                  createAgent: codexAgentFactory({
+                    model: codexRuntime.model,
+                    runtime: effectiveCodexRuntime,
+                    readRuntime: () => store.listSubagents(sessionId).find(child => child.id === subagent.id)?.runtimeOptions ?? effectiveCodexRuntime,
+                    authorizeDirect: async () => { await childExecution.permission.requirePrivilege({
+                      action: "direct_code", executionId: subagent.id, signal: childSignal,
+                      resource: `specialist-runtime:${subagent.id}:${subagentWorkspaceRoot}`,
+                      summary: `Run ${codexRuntime.kind} directly on the API host in ${subagentWorkspaceRoot}. This removes the outer sandbox for this task; platform tools retain their own permissions.`,
+                      description: { kind: "specialist-runtime", runtime: codexRuntime.kind, workspaceRoot: subagentWorkspaceRoot },
+                    }); },
+                    configure: async runtime => {
+                      subagent = { ...subagent, runtimeOptions: runtime, timeoutSeconds: runtime.timeoutSeconds ?? subagent.timeoutSeconds };
+                      if (runtime.timeoutSeconds) { subagentConfig.timeoutSeconds = runtime.timeoutSeconds; setDeadline(runtime.timeoutSeconds); }
+                      await store.updateSubagent({ ...subagent, steps });
+                      await emit({ subagent: { ...subagent, steps }, type: "subagent.updated" });
+                    },
+                    fallbackFactory: options => {
+                      const builtin = store.getSpecialist("builtin-code-engineer")!;
+                      const skills = scopeRuntimeSkills(skillCatalog.resolve(builtin.enabledSkillIds), "subagent");
+                      return createNativeAgent({ ...options, specialist: builtin,
+                        skills: [...(options.skills ?? []), ...skills],
+                      });
+                    },
+                    maxTurns: subagentConfig.maxTurns,
+                    credential: async (runtimeSignal, needInput) => {
+                      // [W34-① blind spot] runtimeApiKey is a synchronous
+                      // ciphertext read; under the fully-lazy key design the
+                      // key may still be unresolved when a run starts right
+                      // after boot. An unresolved key reads as "no credential",
+                      // which would falsely trigger the need-input prompt —
+                      // resolve first, then read. The memo makes this free
+                      // after the first call.
+                      await store.ensureSecretKey().catch(() => undefined);
+                      let key = store.runtimeApiKey(sessionId, codexRuntime.kind);
+                      if (!key) {
+                        await needInput();
+                        while (!key) {
+                          await runtimeDelay(250, undefined, { signal: runtimeSignal });
+                          key = store.runtimeApiKey(sessionId, codexRuntime.kind);
+                        }
+                        subagent = { ...subagent, runtimeOptions: store.listSubagents(sessionId).find(child => child.id === subagent.id)?.runtimeOptions ?? effectiveCodexRuntime, runtimeInput: { ...subagent.runtimeInput!, state: "configured" } };
+                        await store.updateSubagent({ ...subagent, steps });
+                        await emit({ subagent: { ...subagent, steps }, type: "subagent.updated" });
+                      }
+                      return key;
+                    },
+                    onRuntimeEvent: async event => {
+                      if (event.type === "need_input") {
+                        subagent = { ...subagent, runtimeInput: { id: randomUUID(), runtime: codexRuntime.kind, state: "pending" } };
+                        await store.updateSubagent({ ...subagent, steps });
+                        await emit({ subagent: { ...subagent, steps }, type: "subagent.updated" });
+                      }
+                      if (event.type === "failure" || event.type === "sandbox_probe" || event.type === "fallback") {
+                        const diagnostics = subagent.runtimeDiagnostics ?? { fallbackCount: 0 };
+                        subagent.runtimeDiagnostics = { ...diagnostics,
+                          ...(event.type === "failure" ? { failureReason: event.reason } : {}),
+                          ...(event.type === "sandbox_probe" ? { sandboxProbe: { ok: event.ok, mode: event.mode } } : {}),
+                          ...(event.type === "fallback" ? { fallbackCount: diagnostics.fallbackCount + 1 } : {}),
+                        };
+                        await store.updateSubagent({ ...subagent, steps });
+                        await emit({ subagent: { ...subagent, steps }, type: "subagent.updated" });
+                      }
+                      if (event.type === "started") subagent.runtimeSessionId = event.runtimeSessionId;
+                      if (event.type === "fallback") {
+                        subagent.runtimeInput = undefined;
+                        publishStep({ id: randomUUID(), kind: "system", status: "completed",
+                          content: `${codexRuntime.kind} cannot run. Falling back to builtin-code-engineer.`, createdAt: new Date().toISOString() });
+                      }
+                    },
+                  }),
+                } : {}),
+                abortSignal: childExecution.abortSignal,
+                observer: observeSubagentEvent,
+                takeResearchGuidance: progress?.take,
+                recordEvent: async (event) => { finalizeMessageStep(); activeMessageStep = undefined; await emit(event); },
+                prepareToolResultNotice: executionNoticesForToolResults(store, owner),
+                planStore: createRunPlanStore(`subagent:${subagent.id}`, () => subagent.turnCount),
+                readVersioningAuthorities: versioningAuthorities(store, {
+                  sessionId, executionId: childExecution.identity.executionId, subagentId: subagent.id,
+                }),
+                runIdleTimeoutMs: timeoutSettings.gatewayIdleTimeoutMs,
+                workspace: subagentWorkspace,
+              },
+              profile: subagentProfile,
+              history,
+              prompt: resume ? input.prompt : continuation ? modelContent : subagentExecutionPrompt,
+              requestExecutionId: childExecution.identity.executionId,
+              runContract: subagentExecutionPrompt,
+            };
+            subagentRunHandle = runSubagentTask(subagentRunOptions);
+            subagentBoundHandle = subagentRunHandle;
+            externalWaitByExecution.set(
+              childExecution.identity.executionId,
+              () => subagentRunHandle!.beginExternalWait(),
+            );
+            if (notificationDelivery && !store.notifications.deliveryAllowed(notificationDelivery)) throw new Error("Agent stopped before notification delivery");
+            let result = await subagentRunHandle.execute();
+            // What the executor allowed this leg alone. A delivery resume stores it on top of the turns the task already had.
+            const enforcedTurns = subagentBoundHandle?.enforcedMaxModelTurns;
+            stampEnforcedBound(subagent, subagentBoundHandle, resume ? startingTurn : 0);
+            const foreground = await collectForegroundExecutionDelivery(store, owner, childSignal, previousExecutionIds);
+            foregroundDelivery = foreground.delivery;
+            if (foregroundDelivery) {
+              const maxModelTurns = (enforcedTurns ?? subagentProfile.budget.maxModelTurns)
+                - (subagent.turnCount - startingTurn);
+              if (maxModelTurns <= 0) {
+                maxTurnsExceeded = true;
+                throw new Error("Subagent turn budget exhausted before confirming foreground execution results");
+              }
+              const remainingMs = Math.max(1, subagentConfig.timeoutSeconds * 1000 - (Date.now() - deadlineStarted));
+              const allowedToolNames = ["execution_status", "execution_logs"].filter((name) =>
+                !subagentProfile.toolPolicy.deniedToolNames.includes(name)
+                && (!subagentProfile.toolPolicy.allowedToolNames || subagentProfile.toolPolicy.allowedToolNames.includes(name)));
+              const executionIds = new Set(foregroundDelivery.notifications.map((notice) => notice.sourceId));
+              const shell = subagentWorkspace.shellExecutions;
+              if (!shell) throw new Error("Subagent cannot read foreground execution results");
+              const inspect = (id: string) => {
+                if (!executionIds.has(id)) throw new Error("This execution is outside the foreground confirmation scope");
+                return id;
+              };
+              publishStep({
+                content: "Confirming foreground execution results",
+                createdAt: new Date().toISOString(), id: randomUUID(), kind: "system", status: "completed",
+              });
+              const confirmationStartStep = steps.length;
+              additionalLegStartedAt = new Date().toISOString();
+              additionalLegSuffix = ":foreground-confirmation";
+              subagentReportedTurns = 0;
+              subagentRunHandle = runSubagentTask({
+                ...subagentRunOptions,
+                bindings: {
+                  ...subagentRunOptions.bindings,
+                  workspace: {
+                    ...subagentWorkspace,
+                    shellExecutions: {
+                      ...shell,
+                      list: () => foreground.executions.filter((record) => executionIds.has(record.id)),
+                      get: (id) => shell.get(inspect(id)),
+                      logs: (id, cursor) => shell.logs(inspect(id), cursor),
+                      wait: (id, ms, signal) => shell.wait(inspect(id), ms, signal),
+                    },
+                  },
+                },
+                history: closedModelContext(result.finalMessages),
+                profile: {
+                  ...subagentProfile,
+                  budget: { maxModelTurns, runTimeoutMs: Math.min(remainingMs, subagentProfile.budget.runTimeoutMs) },
+                  toolPolicy: { ...subagentProfile.toolPolicy, allowedToolNames },
+                },
+                prompt: `${runtimeNotice(foregroundDelivery, foreground.executions).prompt}\n`
+                  + "Confirm these foreground execution results and update your final answer for the parent agent. "
+                  + "Preserve the delegated task's output requirements. Do not start new work or rerun commands.",
+              });
+              result = await subagentRunHandle.execute();
+              if (result.suspended || !subagentFinalText({ steps: steps.slice(confirmationStartStep) })) {
+                throw new Error("Subagent ended before confirming foreground execution results");
+              }
+            }
+            childSignal.throwIfAborted();
+            assistantOutput = subagentFinalText({ steps }) ?? "";
+            const verifyManifest = workflowContract?.analysisPreflight && subagent.input.analysisPhase === "implement"
+              && (!resumed || resumed.handoff?.analysisBundle);
+            const hashes = new Map<string, string>();
+            const outputFiles = verifyManifest && !result.suspended ? await workspaceOutputFiles(versions, subagentWorkspaceRoot, hashes) : undefined;
+            const finalized = await finalizeStructuredResult({
+              previousPlan: revision?.base,
+              implementationFiles: outputFiles && new Set([...outputFiles].filter(([, size]) => size > 0).map(([path]) => path)),
+              input: subagent.input, result, output: assistantOutput, signal: childSignal,
+              enabled: !effectiveCodexRuntime,
+              remaining: () => ({
+                turns: (enforcedTurns ?? subagentProfile.budget.maxModelTurns) - (subagent.turnCount - startingTurn),
+                ms: Math.max(0, subagentConfig.timeoutSeconds * 1000 - (Date.now() - deadlineStarted)),
+              }),
+              repair: async ({ attempt, result: prior, prompt, timeoutMs }) => {
+                publishStep({ content: `Repairing structured JSON result (${attempt}/2)`,
+                  createdAt: new Date().toISOString(), id: randomUUID(), kind: "system", status: "completed" });
+                const repairStartStep = steps.length;
+                additionalLegStartedAt = new Date().toISOString();
+                additionalLegSuffix = `:schema-repair-${attempt}`;
+                subagentReportedTurns = 0;
+                subagentRunHandle = runSubagentTask({
+                  ...subagentRunOptions,
+                  history: closedModelContext(prior.finalMessages),
+                  profile: {
+                    ...subagentProfile,
+                    budget: { maxModelTurns: 1, runTimeoutMs: timeoutMs },
+                    toolPolicy: { ...subagentProfile.toolPolicy, allowedToolNames: [] },
+                  },
+                  prompt,
+                });
+                const repaired = await subagentRunHandle.execute();
+                return { result: repaired, output: subagentFinalText({ steps: steps.slice(repairStartStep) }) };
+              },
+              onRepairFailure: message => publishStep({ content: `Structured JSON repair stopped: ${message}`,
+                createdAt: new Date().toISOString(), id: randomUUID(), kind: "system", status: "failed" }),
+            });
+            result = finalized.result;
+            assistantOutput = finalized.output;
+            const validation = finalized.validation;
+            const contextRef = await versions.putRecord("SubagentContext", { history: closedModelContext(result.finalMessages) });
+            const contextRefs = await RefStore.open(versions);
+            try {
+              const name = `agents/${encodeURIComponent(`subagent:${subagent.id}`)}/continuation`;
+              await contextRefs.commit(versions, name, contextRefs.head(name), contextRef);
+            } finally { contextRefs.close(); }
+            subagent.contextRef = contextRef;
+            childSignal.throwIfAborted();
+            if (!assistantOutput) {
+              publishStep({
+                content: "Subagent completed without a text response.",
                 createdAt: new Date().toISOString(),
                 id: randomUUID(),
-                kind: "system",
+                kind: "assistant",
                 status: "completed",
               });
             }
-          if (event.type === "message_update") {
-            const isText = event.assistantMessageEvent.type === "text_delta";
-            publishMessageDelta(isText ? "assistant" : "thinking", event.assistantMessageEvent.delta, event.evidence);
-          }
-          if (event.type === "tool_execution_start") {
-            activeMessageStep = undefined;
-            const input = formatSubagentToolInput(event.args);
-            publishStep({
-              content: input,
-              args: structuredClone(event.args),
-              createdAt: new Date().toISOString(),
-              id: event.toolCallId,
-              input,
-              kind: "tool",
-              status: "running",
-              toolCallId: event.toolCallId,
-              toolName: event.toolName,
-            }, event.evidence);
-          }
-          if (event.type === "tool_execution_progress") {
-            const runningStep = steps.find((step) => step.id === event.toolCallId && step.kind === "tool" && step.status === "running");
-            if (runningStep) {
-              const progress = appendToolProgress(runningStep.progress ?? "", event.chunk);
-              publishStep({ ...runningStep, content: progress, progress }, event.evidence, true);
+            subagent = {
+              ...subagent,
+              finishedAt: new Date().toISOString(),
+              steps,
+            };
+            const conflict = await evidenceConflict(versions, subagentWorkspaceRoot, references);
+            if (conflict) throw new Error(conflict);
+            if (validation.resultValidation?.status !== "failed") await assertImplementedPlan(subagent.input, subagentWorkspaceRoot,
+              workflowContract, id => store.getSubagent(sessionId, id), workflowScope);
+            if (verifyManifest && validation.resultValidation?.status !== "failed") {
+              if (!subagent.handoff || validation.resultValidation?.status !== "passed") throw new Error("Missing implementation manifest or handoff");
+              const analysisBundle = await sealAnalysisBundle(store, subagent, validation.structuredResult);
+              subagent = { ...subagent, handoff: { ...subagent.handoff, analysisBundle } };
+            }
+            childSignal.throwIfAborted();
+            subagent = {
+              ...subagent,
+              ...validation,
+              status: validation.resultValidation?.status === "failed" ? "failed" : "completed",
+            };
+            // Execution and delivery are separate facts: a task can end normally and have delivered nothing.
+            const requiredByWorkflow = workflowContract?.required.includes(specialist?.id ?? "");
+            if (requiredByWorkflow || (subagent.input.specialistDelegation && requestedPublications(subagent.input).length)) {
+              const files = outputFiles ?? await workspaceOutputFiles(versions, subagentWorkspaceRoot, hashes);
+              const prefix = `subagents/${subagent.id}/`;
+              const publications = () => store.listSessionArtifactOutputs(sessionId).filter(({ artifact, version }) =>
+                artifact.currentVersion === version.version && version.sourcePath?.startsWith(prefix)
+                && hashes.get(version.sourcePath.slice(prefix.length)) === version.content.hash);
+              const publishable = requiredByWorkflow && ((specialist && workflowContract?.outputs?.has(specialist.id)
+                && !["plan", "review-plan"].includes(subagent.input.analysisPhase ?? "")) || subagent.handoff?.analysisBundle || specialist?.id === "builtin-report-writer");
+              const allowed = (!subagentConfig.tools || subagentConfig.tools.includes("declare_artifact"))
+                && !subagentConfig.disallowedTools?.includes("declare_artifact");
+              const publication = publishable && subagent.status === "completed" && requestedPublications(subagent.input).length
+                ? await publishRequestedFiles(subagent, files,
+                  new Set(publications().map(({ version }) => version.sourcePath?.slice(prefix.length) ?? "")),
+                  allowed && subagentWorkspace.declareArtifact ? async args => {
+                    childSignal.throwIfAborted();
+                    const declared = await subagentWorkspace.declareArtifact?.(args);
+                    if (!declared || declared.version.content.hash !== hashes.get(args.path)) {
+                      throw new Error("The published version differs from the completed workspace snapshot");
+                    }
+                  } : undefined)
+                : undefined;
+              childSignal.throwIfAborted();
+              const delivery = assessDelivery(subagent, {
+                files, artifacts: publications().map(({ artifact, version }) => ({ artifactId: artifact.id, version: version.version })),
+              }, workflowContract);
+              if (!delivery && publication) {
+                subagent = { ...subagent, delivery: { status: "ready", files: publication.published,
+                  artifacts: publications().map(({ artifact, version }) => ({ artifactId: artifact.id, version: version.version })),
+                  assessedAt: new Date().toISOString(), missing: [], publication } };
+              }
+              if (delivery) {
+                subagent = { ...subagent, delivery: { ...delivery, ...(publication ? { publication } : {}) } };
+                // The lead reads the manifest to hand files to the next stage; it must not name a file that is not there.
+                const manifest = deliveryManifestRole(specialist?.id, workflowContract)
+                  ? deliveredManifest(subagent, delivery.files) : undefined;
+                if (manifest) subagent = { ...subagent, structuredResult: manifest };
+              }
+            }
+            if (subagent.resultValidation?.status === "failed") {
+              subagent = {
+                ...subagent,
+                error: `Subagent result validation failed: ${subagent.resultValidation.errors.join("; ")}`,
+              };
             }
           }
-          if (event.type === "tool_execution_end") {
-            activeMessageStep = undefined;
-            const runningStep = steps.find((step) => step.id === event.toolCallId && step.kind === "tool");
-            const step = buildSubagentToolStep(event, runningStep);
-            progress?.observe(step);
-            publishStep(step, event.evidence);
-          }
-          if (event.type === "model_usage" && event.usageReported) subagentReportedTurns += 1;
-          if (event.type === "usage") {
-            const usage = capturedModelUsage({ usage: event.usage, usageReported: true });
-            if (additionalLegStartedAt && subagent.usage) {
-              const total = addCapturedModelUsage(capturedModelUsage({ usage: subagent.usage, usageReported: true }), usage);
-              subagent.usage = {
-                cacheReadTokens: total.cacheReadTokens, cacheWriteTokens: total.cacheWriteTokens,
-                reasoningTokens: total.reasoningTokens, inputTokens: total.inputTokens ?? 0,
-                outputTokens: total.outputTokens ?? 0, totalTokens: total.totalTokens ?? 0,
-              };
-            } else subagent.usage = event.usage;
-            finalizeMessageStep();
-            void emit({ subagentId: subagent.id, type: "subagent.usage", usage: subagent.usage });
-            scheduleProgressFlush();
-            // Delegated spend is spend of this run, so it gets its own ledger
-            // row instead of vanishing (#1109). `delegation-track` was declared
-            // for exactly this and had no writer. The row cannot wait for the
-            // parent's prompt manifest: that is created only after the main loop
-            // returns, while this event fires during it. It names the child's
-            // own model and window, because a specialist may run a runtime
-            // model that differs from the parent's profile, and its
-            // `invocationId` names one execution so a resumed child appends its
-            // own row instead of a second one under the same id (#1109 review).
-            void appendDelegatedModelUsage(store, {
-              finishedAt: new Date().toISOString(),
-              invocationId: `subagent:${subagent.id}:${runId}${additionalLegSuffix ?? ""}`,
-              model: subagent.model?.model ?? selectedModel.model,
-              modelProfileId: subagent.model?.id ?? selectedModel.id,
-              modelProfileName: subagent.model?.name ?? selectedModel.name,
-              parentRunId: runId,
-              sessionId,
-              startedAt: additionalLegStartedAt ?? subagent.createdAt,
-              turnsRecorded: Math.max(1, subagentReportedTurns),
-              usage,
-            }).catch((error: unknown) => {
-              runLog.warn("subagent_usage_persist_failed", { errorMessage: shortErrorMessage(error), subagentId: subagent.id });
-            });
-          }
-        };
-        const subagentExecutionPrompt = [formatSubagentExecutionPrompt(subagent.input, handoff),
-          researchRoleContext(specialist?.id, specialist?.allowedTools, workflowContract),
-          analysisPreflightContext(subagent.input, workflowContract, id => store.getSubagent(sessionId, id), workflowScope)].filter(Boolean).join("\n\n");
-        const history = continuation?.contextRef
-          ? closedModelContext((await versions.readRecord<{ history: AgentHistoryMessage[] }>(continuation.contextRef, "SubagentContext")).value.history) : [];
-        const subagentRunOptions: Parameters<typeof runSubagentTask>[0] = {
-          bindings: {
-            pluginSettings: settingsSnapshot.plugins,
-            ...(codexRuntime ? {
-              createAgent: codexAgentFactory({
-                model: codexRuntime.model,
-                runtime: effectiveCodexRuntime,
-                readRuntime: () => store.listSubagents(sessionId).find(child => child.id === subagent.id)?.runtimeOptions ?? effectiveCodexRuntime,
-                authorizeDirect: async () => { await childExecution.permission.requirePrivilege({
-                  action: "direct_code", executionId: subagent.id, signal: childSignal,
-                  resource: `specialist-runtime:${subagent.id}:${subagentWorkspaceRoot}`,
-                  summary: `Run ${codexRuntime.kind} directly on the API host in ${subagentWorkspaceRoot}. This removes the outer sandbox for this task; platform tools retain their own permissions.`,
-                  description: { kind: "specialist-runtime", runtime: codexRuntime.kind, workspaceRoot: subagentWorkspaceRoot },
-                }); },
-                configure: async runtime => {
-                  subagent = { ...subagent, runtimeOptions: runtime, timeoutSeconds: runtime.timeoutSeconds ?? subagent.timeoutSeconds };
-                  if (runtime.timeoutSeconds) { subagentConfig.timeoutSeconds = runtime.timeoutSeconds; setDeadline(runtime.timeoutSeconds); }
-                  await store.updateSubagent({ ...subagent, steps });
-                  await emit({ subagent: { ...subagent, steps }, type: "subagent.updated" });
-                },
-                fallbackFactory: options => {
-                  const builtin = store.getSpecialist("builtin-code-engineer")!;
-                  const skills = scopeRuntimeSkills(skillCatalog.resolve(builtin.enabledSkillIds), "subagent");
-                  return createNativeAgent({ ...options, specialist: builtin,
-                    skills: [...(options.skills ?? []), ...skills],
-                  });
-                },
-                maxTurns: subagentConfig.maxTurns,
-                credential: async (runtimeSignal, needInput) => {
-                  // [W34-① blind spot] runtimeApiKey is a synchronous
-                  // ciphertext read; under the fully-lazy key design the
-                  // key may still be unresolved when a run starts right
-                  // after boot. An unresolved key reads as "no credential",
-                  // which would falsely trigger the need-input prompt —
-                  // resolve first, then read. The memo makes this free
-                  // after the first call.
-                  await store.ensureSecretKey().catch(() => undefined);
-                  let key = store.runtimeApiKey(sessionId, codexRuntime.kind);
-                  if (!key) {
-                    await needInput();
-                    while (!key) {
-                      await runtimeDelay(250, undefined, { signal: runtimeSignal });
-                      key = store.runtimeApiKey(sessionId, codexRuntime.kind);
-                    }
-                    subagent = { ...subagent, runtimeOptions: store.listSubagents(sessionId).find(child => child.id === subagent.id)?.runtimeOptions ?? effectiveCodexRuntime, runtimeInput: { ...subagent.runtimeInput!, state: "configured" } };
-                    await store.updateSubagent({ ...subagent, steps });
-                    await emit({ subagent: { ...subagent, steps }, type: "subagent.updated" });
-                  }
-                  return key;
-                },
-                onRuntimeEvent: async event => {
-                  if (event.type === "need_input") {
-                    subagent = { ...subagent, runtimeInput: { id: randomUUID(), runtime: codexRuntime.kind, state: "pending" } };
-                    await store.updateSubagent({ ...subagent, steps });
-                    await emit({ subagent: { ...subagent, steps }, type: "subagent.updated" });
-                  }
-                  if (event.type === "failure" || event.type === "sandbox_probe" || event.type === "fallback") {
-                    const diagnostics = subagent.runtimeDiagnostics ?? { fallbackCount: 0 };
-                    subagent.runtimeDiagnostics = { ...diagnostics,
-                      ...(event.type === "failure" ? { failureReason: event.reason } : {}),
-                      ...(event.type === "sandbox_probe" ? { sandboxProbe: { ok: event.ok, mode: event.mode } } : {}),
-                      ...(event.type === "fallback" ? { fallbackCount: diagnostics.fallbackCount + 1 } : {}),
-                    };
-                    await store.updateSubagent({ ...subagent, steps });
-                    await emit({ subagent: { ...subagent, steps }, type: "subagent.updated" });
-                  }
-                  if (event.type === "started") subagent.runtimeSessionId = event.runtimeSessionId;
-                  if (event.type === "fallback") {
-                    subagent.runtimeInput = undefined;
-                    publishStep({ id: randomUUID(), kind: "system", status: "completed",
-                      content: `${codexRuntime.kind} cannot run. Falling back to builtin-code-engineer.`, createdAt: new Date().toISOString() });
-                  }
-                },
-              }),
-            } : {}),
-            abortSignal: childExecution.abortSignal,
-            observer: observeSubagentEvent,
-            takeResearchGuidance: progress?.take,
-            recordEvent: async (event) => { finalizeMessageStep(); activeMessageStep = undefined; await emit(event); },
-            prepareToolResultNotice: executionNoticesForToolResults(store, owner),
-            planStore: createRunPlanStore(`subagent:${subagent.id}`, () => subagent.turnCount),
-            readVersioningAuthorities: versioningAuthorities(store, {
-              sessionId, executionId: childExecution.identity.executionId, subagentId: subagent.id,
-            }),
-            runIdleTimeoutMs: timeoutSettings.gatewayIdleTimeoutMs,
-            workspace: subagentWorkspace,
-          },
-          profile: subagentProfile,
-          history,
-          prompt: continuation ? modelContent : subagentExecutionPrompt,
-          requestExecutionId: childExecution.identity.executionId,
-          runContract: subagentExecutionPrompt,
-        };
-        subagentRunHandle = runSubagentTask(subagentRunOptions);
-        subagentBoundHandle = subagentRunHandle;
-        externalWaitByExecution.set(
-          childExecution.identity.executionId,
-          () => subagentRunHandle!.beginExternalWait(),
-        );
-        if (notificationDelivery && !store.notifications.deliveryAllowed(notificationDelivery)) throw new Error("Agent stopped before notification delivery");
-        let result = await subagentRunHandle.execute();
-        stampEnforcedBound(subagent, subagentBoundHandle);
-        const foreground = await collectForegroundExecutionDelivery(store, owner, childSignal, previousExecutionIds);
-        foregroundDelivery = foreground.delivery;
-        if (foregroundDelivery) {
-          const maxModelTurns = (subagent.effectiveMaxTurns ?? subagentProfile.budget.maxModelTurns)
-            - (subagent.turnCount - startingTurn);
-          if (maxModelTurns <= 0) {
-            maxTurnsExceeded = true;
-            throw new Error("Subagent turn budget exhausted before confirming foreground execution results");
-          }
-          const remainingMs = Math.max(1, subagentConfig.timeoutSeconds * 1000 - (Date.now() - deadlineStarted));
-          const allowedToolNames = ["execution_status", "execution_logs"].filter((name) =>
-            !subagentProfile.toolPolicy.deniedToolNames.includes(name)
-            && (!subagentProfile.toolPolicy.allowedToolNames || subagentProfile.toolPolicy.allowedToolNames.includes(name)));
-          const executionIds = new Set(foregroundDelivery.notifications.map((notice) => notice.sourceId));
-          const shell = subagentWorkspace.shellExecutions;
-          if (!shell) throw new Error("Subagent cannot read foreground execution results");
-          const inspect = (id: string) => {
-            if (!executionIds.has(id)) throw new Error("This execution is outside the foreground confirmation scope");
-            return id;
-          };
-          publishStep({
-            content: "Confirming foreground execution results",
-            createdAt: new Date().toISOString(), id: randomUUID(), kind: "system", status: "completed",
-          });
-          const confirmationStartStep = steps.length;
-          additionalLegStartedAt = new Date().toISOString();
-          additionalLegSuffix = ":foreground-confirmation";
-          subagentReportedTurns = 0;
-          subagentRunHandle = runSubagentTask({
-            ...subagentRunOptions,
-            bindings: {
-              ...subagentRunOptions.bindings,
-              workspace: {
-                ...subagentWorkspace,
-                shellExecutions: {
-                  ...shell,
-                  list: () => foreground.executions.filter((record) => executionIds.has(record.id)),
-                  get: (id) => shell.get(inspect(id)),
-                  logs: (id, cursor) => shell.logs(inspect(id), cursor),
-                  wait: (id, ms, signal) => shell.wait(inspect(id), ms, signal),
-                },
-              },
-            },
-            history: closedModelContext(result.finalMessages),
-            profile: {
-              ...subagentProfile,
-              budget: { maxModelTurns, runTimeoutMs: Math.min(remainingMs, subagentProfile.budget.runTimeoutMs) },
-              toolPolicy: { ...subagentProfile.toolPolicy, allowedToolNames },
-            },
-            prompt: `${runtimeNotice(foregroundDelivery, foreground.executions).prompt}\n`
-              + "Confirm these foreground execution results and update your final answer for the parent agent. "
-              + "Preserve the delegated task's output requirements. Do not start new work or rerun commands.",
-          });
-          result = await subagentRunHandle.execute();
-          if (result.suspended || !subagentFinalText({ steps: steps.slice(confirmationStartStep) })) {
-            throw new Error("Subagent ended before confirming foreground execution results");
-          }
-        }
-        childSignal.throwIfAborted();
-        assistantOutput = subagentFinalText({ steps }) ?? "";
-        const verifyManifest = workflowContract?.analysisPreflight && subagent.input.analysisPhase === "implement"
-          && (!continuation || continuation.handoff?.analysisBundle);
-        const finalized = await finalizeStructuredResult({
-          implementationFiles: verifyManifest && !result.suspended ? await implementationFiles(versions, subagentWorkspaceRoot) : undefined,
-          input: subagent.input, result, output: assistantOutput, signal: childSignal,
-          enabled: !effectiveCodexRuntime,
-          remaining: () => ({
-            turns: (subagent.effectiveMaxTurns ?? subagentProfile.budget.maxModelTurns) - (subagent.turnCount - startingTurn),
-            ms: Math.max(0, subagentConfig.timeoutSeconds * 1000 - (Date.now() - deadlineStarted)),
-          }),
-          repair: async ({ attempt, result: prior, prompt, timeoutMs }) => {
-            publishStep({ content: `Repairing structured JSON result (${attempt}/2)`,
-              createdAt: new Date().toISOString(), id: randomUUID(), kind: "system", status: "completed" });
-            const repairStartStep = steps.length;
-            additionalLegStartedAt = new Date().toISOString();
-            additionalLegSuffix = `:schema-repair-${attempt}`;
-            subagentReportedTurns = 0;
-            subagentRunHandle = runSubagentTask({
-              ...subagentRunOptions,
-              history: closedModelContext(prior.finalMessages),
-              profile: {
-                ...subagentProfile,
-                budget: { maxModelTurns: 1, runTimeoutMs: timeoutMs },
-                toolPolicy: { ...subagentProfile.toolPolicy, allowedToolNames: [] },
-              },
-              prompt,
-            });
-            const repaired = await subagentRunHandle.execute();
-            return { result: repaired, output: subagentFinalText({ steps: steps.slice(repairStartStep) }) };
-          },
-          onRepairFailure: message => publishStep({ content: `Structured JSON repair stopped: ${message}`,
-            createdAt: new Date().toISOString(), id: randomUUID(), kind: "system", status: "failed" }),
-        });
-        result = finalized.result;
-        assistantOutput = finalized.output;
-        const validation = finalized.validation;
-        const contextRef = await versions.putRecord("SubagentContext", { history: closedModelContext(result.finalMessages) });
-        const contextRefs = await RefStore.open(versions);
-        try {
-          const name = `agents/${encodeURIComponent(`subagent:${subagent.id}`)}/continuation`;
-          await contextRefs.commit(versions, name, contextRefs.head(name), contextRef);
-        } finally { contextRefs.close(); }
-        subagent.contextRef = contextRef;
-        childSignal.throwIfAborted();
-        if (!assistantOutput) {
-          publishStep({
-            content: "Subagent completed without a text response.",
-            createdAt: new Date().toISOString(),
-            id: randomUUID(),
-            kind: "assistant",
-            status: "completed",
-          });
-        }
-        subagent = {
-          ...subagent,
-          finishedAt: new Date().toISOString(),
-          steps,
-        };
-        const conflict = await evidenceConflict(versions, subagentWorkspaceRoot, references);
-        if (conflict) throw new Error(conflict);
-        assertDeliveryCheck(specialist?.id, specialist?.allowedTools, workflowContract, steps);
-        if (validation.resultValidation?.status !== "failed") await assertImplementedPlan(subagent.input, subagentWorkspaceRoot,
-          workflowContract, id => store.getSubagent(sessionId, id), workflowScope);
-        if (verifyManifest && validation.resultValidation?.status !== "failed") {
-          if (!subagent.handoff || validation.resultValidation?.status !== "passed") throw new Error("Missing implementation manifest or handoff");
-          const analysisBundle = await sealAnalysisBundle(store, subagent, validation.structuredResult);
-          subagent = { ...subagent, handoff: { ...subagent.handoff, analysisBundle } };
-        }
-        childSignal.throwIfAborted();
-        subagent = {
-          ...subagent,
-          ...validation,
-          status: validation.resultValidation?.status === "failed" ? "failed" : "completed",
-        };
-        if (subagent.resultValidation?.status === "failed") {
-          subagent = {
-            ...subagent,
-            error: `Subagent result validation failed: ${subagent.resultValidation.errors.join("; ")}`,
-          };
-        }
         } catch (error) {
           // The handle knows which loop ran, so record the bound it enforced even
-          // when the child stopped by exhausting it (#1113 review).
-          stampEnforcedBound(subagent, subagentBoundHandle);
+          // when the child stopped by exhausting it (#1113 review). A delivery resume
+          // stores it on top of the turns the task already had, as the success path does.
+          stampEnforcedBound(subagent, subagentBoundHandle, resume ? startingTurn : 0);
           const failureError = wallClockTimeoutSignal.aborted
             ? new Error(`Subagent wall-clock timeout after ${subagentConfig.timeoutSeconds} seconds`)
             : error;
@@ -2930,10 +3067,25 @@ async function executeAgentRun(
             ...(codexRuntime ? { runtimeDiagnostics: { ...subagent.runtimeDiagnostics, fallbackCount: subagent.runtimeDiagnostics?.fallbackCount ?? 0,
               failureReason: failure.status === "timed_out" ? "timeout" as const : failure.status === "cancelled" ? "cancelled" as const : subagent.runtimeDiagnostics?.failureReason ?? "policy_or_task" as const } } : {}),
             error: failure.error,
+            ...(failureError instanceof Error && "code" in failureError && failureError.code === "MODEL_OUTPUT_LIMIT"
+              ? { failureCode: failureError.code } : {}),
             finishedAt: new Date().toISOString(),
             status: failure.status,
             steps,
           };
+          // A task that was cut off keeps what it wrote: assess it, so a resume can finish the delivery
+          // instead of repeating the work. An assessment that cannot be made leaves the role to be dispatched again.
+          if (workflowContract?.required.includes(specialist?.id ?? "") || (subagent.input.specialistDelegation && requestedPublications(subagent.input).length)) {
+            try {
+              const delivery = assessDelivery(subagent, {
+                files: await workspaceOutputFiles(versions, subagentWorkspaceRoot),
+                artifacts: store.listArtifacts(sessionId)
+                  .filter(artifact => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)
+                  .map(artifact => ({ artifactId: artifact.id, version: artifact.currentVersion })),
+              }, workflowContract);
+              if (delivery) subagent = { ...subagent, delivery };
+            } catch { /* The recorded failure stands. */ }
+          }
         } finally {
           clearTimeout(deadlineTimer!);
           for (const timer of progressTimers.values()) clearTimeout(timer);
@@ -3003,18 +3155,36 @@ async function executeAgentRun(
     skills: runtimeSkills,
     inheritGlobalSdkSkills: settingsSnapshot.skillSelectionMode === "all" && pluginEnabled(settingsSnapshot.plugins, "skill")
       && (!sessionSpecialist || specialistCapabilityAccess(sessionSpecialist) !== "specific"),
-    specialists: store.listSpecialists()
-      .filter((specialist) => specialist.enabled !== false)
-      .map((specialist) => ({
-        ...(specialist.allowedTools !== undefined ? { allowedTools: specialist.allowedTools } : {}),
-        builtIn: specialist.builtIn,
-        connectorIds: specialist.connectorIds,
-        description: specialist.description,
-        enabledSkillIds: specialist.enabledSkillIds,
-        id: specialist.id,
-        name: specialist.name,
-      })),
+    specialists: delegableSpecialists,
     workspaceRoot: store.workspacePath(sessionId),
+  };
+  const workflowController = createWorkflowController({
+    contract: () => workflowContract,
+    tasks: () => workflowContract ? store.listSubagentStates(sessionId, workflowScope) : [],
+    getTask: id => store.getSubagent(sessionId, id),
+    request: userRequest,
+    delegationTool,
+    remainingMs: () => workflowDeadline ? Math.max(0, workflowDeadline - Date.now()) : undefined,
+    run: (input, resume) => agentOptions.runSubagent!(input, requestExecution.abortSignal, { initiatedBy: "host",
+      ...(resume ? { resume: { taskId: resume.resumeTaskId, maxTurns: resume.maxTurns } } : {}) }),
+  });
+  agentOptions.afterSubagent = async outcome => {
+    if (!workflowContract) return undefined;
+    const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+    if (outcome.error instanceof Error && "fatal" in outcome.error) throw outcome.error;
+    const advanced = await advanceWorkflow(workflowController);
+    const current = workflowController.state();
+    if (!current) return undefined;
+    const executed = advanced?.executed ?? [];
+    // A refused call is reported as refused unless the host ran the stage that was due instead. The
+    // refusal then carries what the workflow still allows, so the lead stops trying stages that are not due.
+    if (outcome.error && !executed.length) {
+      throw new Error(workflowRefusalGuidance(current, message(outcome.error), delegationTool, workflowContract.analysisPreflight?.engineerId));
+    }
+    const note = outcome.error ? `The task call was not dispatched: ${message(outcome.error)}` : undefined;
+    const refreshed = executed.findLast(task => task.id === outcome.subagent?.id);
+    return { ...(executed.length ? { subagent: refreshed ?? executed.at(-1) } : {}),
+      workflow: workflowController.report(current, executed, note || undefined) };
   };
   // Register lazy configuration callbacks only after every captured tool dependency
   // is initialized. MCP construction above may synchronously emit readiness.
@@ -3163,9 +3333,16 @@ async function executeAgentRun(
 
   mainExecution = runMainRequestExecution({
     ...(hasWorkflowCapabilities ? {
-      completionCheck: () => workflowActivation.needsSelection
-        ? "Workflow completion is not accepted. Declare only the user-requested stages with task.workflow and complete their required experts; do not enable unrelated stages."
-        : workflowContract ? workflowCompletionFeedback(workflowContract, store.listSubagentStates(sessionId, workflowScope), workflowScope) : undefined,
+      completionCheck: async () => {
+        if (workflowActivation.needsSelection) {
+          return "Workflow completion is not accepted. Declare only the user-requested stages with task.workflow and complete their required experts; do not enable unrelated stages.";
+        }
+        if (!workflowContract) return undefined;
+        // A stage that needs no decision is run here rather than requested from the lead again.
+        const advanced = await advanceWorkflow(workflowController);
+        return advanced ? workflowAdvanceFeedback(advanced, workflowController)
+          : workflowCompletionFeedback(workflowContract, store.listSubagentStates(sessionId, workflowScope), workflowScope);
+      },
       onCompletionRejected: async () => {
         assertRunActive();
         assistantText = "";
@@ -3481,6 +3658,7 @@ async function executeAgentRun(
     }
     return "failed";
   } finally {
+    clearTimeout(workflowTimer);
     if (leaseHeartbeatTimer) clearInterval(leaseHeartbeatTimer);
     await leaseHeartbeatQueue;
     if (ideaTreeRuntime) {

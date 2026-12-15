@@ -621,7 +621,7 @@ class HyperbotAgent implements NativeAgentHandle {
     if (tools && Buffer.byteLength(JSON.stringify(submission)) > 2 * 1024 * 1024) throw new Error("This run exceeds Hyperbot's submission size limit");
     this.deadlines.start();
     let unregisterGateway: (() => void) | undefined;
-    let modelGatewayFailure: string | undefined;
+    let modelGatewayFailure: Error | undefined;
     let taskModelTurns = 0;
     let streamedResponseId: string | undefined;
     let streamedText = "";
@@ -673,7 +673,7 @@ class HyperbotAgent implements NativeAgentHandle {
                 type: "thinking_delta", responseId: this.response.id, delta,
               } });
             },
-            onFailure: (message) => { modelGatewayFailure = message; },
+            onFailure: (message) => { modelGatewayFailure = new Error(message); },
             // Counts describe the final visible tools[] and system prompt of this
             // gateway attempt; the deferred and already-disclosed sets come from
             // the run's catalog because this path has no exposeTools bridge.
@@ -734,7 +734,7 @@ class HyperbotAgent implements NativeAgentHandle {
               // execution after reading it, without a gateway exception to report.
               if (turn.truncated) {
                 const output = turn.usage ? `, output_tokens=${turn.usage.outputTokens}` : "";
-                modelGatewayFailure = `The model reached its output limit before completing the response (finish_reason=length${output}).`;
+                modelGatewayFailure = Object.assign(new Error(`The model reached its output limit before completing the response (finish_reason=length${output}).`), { code: "MODEL_OUTPUT_LIMIT" });
               }
               if (thinking && call) this.emit({ type: "message_update",
                 assistantMessageEvent: { type: "thinking_delta", responseId: call.responseId, delta: thinking } });
@@ -831,12 +831,12 @@ class HyperbotAgent implements NativeAgentHandle {
         if (!modelGatewayFailure && this.enforcedMaxModelTurns !== undefined && taskModelTurns >= this.enforcedMaxModelTurns) {
           throw new Error(`Agent exceeded maxTurns=${this.enforcedMaxModelTurns}`);
         }
-        throw new Error(modelGatewayFailure ?? `Hyperbot execution ended with ${settled.error ?? settled.state}`);
+        throw modelGatewayFailure ?? new Error(`Hyperbot execution ended with ${settled.error ?? settled.state}`);
       }
       // Gateway-internal recovery may still leave a truncated final turn. Do not
       // treat Hyperbot "succeeded" as delivered research when the last model
       // response hit the output limit without executable tool calls.
-      if (modelGatewayFailure) throw new Error(modelGatewayFailure);
+      if (modelGatewayFailure) throw modelGatewayFailure;
       if (!this.response && this.lastWorkerCall) this.beginResponse(this.lastWorkerCall);
       if (!this.response) throw new Error("Hyperbot completed without a matching model invocation");
       const finalDelta = this.response.id === streamedResponseId && settled.output.startsWith(streamedText)

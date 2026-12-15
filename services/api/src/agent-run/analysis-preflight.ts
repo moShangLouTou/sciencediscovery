@@ -45,7 +45,7 @@ const PLAN_SCHEMA: JsonSchema = {
 };
 
 const PLAN_INSTRUCTIONS = "Read representative rows from the delivered evidence. Return a compact grouping proposal, not analysis code. Map the five dimensions to source or explicitly proposed normalized columns (or justify not_applicable). Document derivations in normalization_rules and show projected representative values with actual source-row locators. State minimum group size, singleton handling and correlated-study handling. Check whether the proposed keys over-split the evidence so that no useful descriptive groups remain. A legitimate evidence gap is preferable to combining unlike exposures or horizons. Target 12000 UTF-8 bytes; the hard limit is 16000 bytes. Do not remove scientific conditions merely to shorten the proposal.";
-const REVIEW_INSTRUCTIONS = "Independently inspect the proposed grouping against the delivered evidence before full coding. Spot-check actual exposure/contrast, horizons, populations, metric units, observation dependence, and whether over-specific keys leave only singletons. ACCEPT requires every check to PASS. Useful statistics may explicitly be unavailable when evidence cannot support comparable groups; never force pooling. Return REVISE with minimal concrete corrections for failed or uncertain checks. Do not re-extract all studies or review implementation code.";
+const REVIEW_INSTRUCTIONS = "Independently inspect the proposed grouping against the delivered evidence before full coding. Spot-check actual exposure/contrast, horizons, populations, metric units, observation dependence, and whether over-specific keys leave only singletons. ACCEPT requires every check to PASS. Useful statistics may explicitly be unavailable when evidence cannot support comparable groups; never force pooling. Return required_corrections with only the minimum concrete changes for failed or uncertain checks, including check names and affected rows. Use an empty array on ACCEPT. Keep optional suggestions and audit notes separate in optional_suggestions and audit_notes. Omit them unless essential. The reasons field is for older clients only. Do not re-extract all studies or review implementation code.";
 
 function record(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -123,11 +123,16 @@ function acceptedReviewReferences(input: SubagentInput, contract: WorkflowContra
   return references.length ? ` Reuse an existing accepted review with these exact arguments: ${JSON.stringify(references.slice(-3))}. Do not recreate or re-review the same plan.` : "";
 }
 
+/** The limits of a read-only phase. A delegation's own constraints are kept as well; they never lift these. */
+const READ_ONLY_CONSTRAINTS: readonly string[] = [
+  "Read only the delivered evidence. Do not implement or execute the analysis, edit files, or search for additional literature.",
+  "Keep different exposures, units, populations and time horizons separate. Do not invent comparability to obtain statistics.",
+];
+
 function readOnlyBrief(phase: string, schema: JsonSchema, original?: SubagentBrief): SubagentBrief {
   return { goal: original?.goal ?? `Complete the ${phase} before full analysis implementation`,
     ...(original?.inputRequirements ? { inputRequirements: [...original.inputRequirements] } : {}),
-    constraints: original?.constraints ?? ["Read only the delivered evidence. Do not implement or execute the analysis, edit files, or search for additional literature.",
-      "Keep different exposures, units, populations and time horizons separate. Do not invent comparability to obtain statistics."],
+    constraints: [...new Set([...READ_ONLY_CONSTRAINTS, ...(original?.constraints ?? [])])].slice(0, 20),
     collaborationRules: original?.collaborationRules ?? ["Return ONLY a single raw JSON object matching outputJsonSchema (no prose, markdown fences, or extra keys); report uncertainty and evidence gaps inside the schema fields."],
     outputRequirements: ["Read-only preflight phase: return ONLY a single raw JSON object matching outputJsonSchema with no extra keys, prose, or markdown fences. Do not write plan files, implement code, edit files, run scripts, search literature, or declare artifacts, even if other prompt text mentions them."], outputJsonSchema: structuredClone(schema) };
 }
@@ -182,7 +187,7 @@ export function prepareAnalysisPreflight(input: SubagentInput, contract: Workflo
   if (review) {
     const result = review.structuredResult;
     const checks = record(result) && record(result.checks) ? result.checks : undefined;
-    if (!record(result) || result.verdict !== "ACCEPT" || result.plan_task_id !== plan.id || result.plan_sha256 !== digest
+    if (!record(result) || result.verdict !== "ACCEPT" || (Array.isArray(result.required_corrections) && result.required_corrections.length) || result.plan_task_id !== plan.id || result.plan_sha256 !== digest
       || CHECKS.some(check => checks?.[check] !== "PASS")) {
       throw new Error("Grouping plan has not passed independent scientific review; repair the plan and obtain a new review before implementation");
     }
@@ -206,12 +211,18 @@ export function prepareAnalysisPreflight(input: SubagentInput, contract: Workflo
         || receipts.some(receipt => !receivedEvidence(existing, receipt))) continue;
       throw new Error(`This exact plan and evidence already have a validated review: planReviewTaskId="${existing.id}", planTaskId="${plan.id}", verdict=${existing.structuredResult.verdict}. Reuse that result; ACCEPT permits implementation, REVISE requires a corrected plan. Do not re-review unchanged inputs. After full evaluation, repair the implementation's reported defects without returning to plan review unless the scientific plan changes.`);
     }
+    const notes = { type: "array", maxItems: 12, items: reasonText };
     const schema: JsonSchema = { type: "object", additionalProperties: false,
-      required: ["plan_task_id", "plan_sha256", "verdict", "checks", "reasons"], properties: {
+      required: ["plan_task_id", "plan_sha256", "verdict", "checks"],
+      anyOf: ["required_corrections", "reasons"].map(key => ({ properties: { [key]: true }, required: [key] })),
+      if: { properties: { verdict: { const: "ACCEPT" } } },
+      then: { properties: { required_corrections: { type: "array", maxItems: 0 } } },
+      else: { properties: { required_corrections: { type: "array", minItems: 1 } } },
+      properties: {
         plan_task_id: { const: plan.id }, plan_sha256: { const: digest }, verdict: { enum: ["ACCEPT", "REVISE"] },
         checks: { type: "object", additionalProperties: false, required: CHECKS,
           properties: Object.fromEntries(CHECKS.map(name => [name, { enum: ["PASS", "FAIL", "UNCERTAIN"] }])) },
-        reasons: { type: "array", maxItems: 12, items: reasonText },
+        required_corrections: notes, optional_suggestions: notes, audit_notes: notes, reasons: notes,
       } };
     return { ...input, analysisPhase: phase, planTaskId: plan.id, inputPaths: pinnedParent?.inputPaths ?? [],
       inputSnapshotFromTaskId: pinnedParent?.inputSnapshotFromTaskId, inputSources: pinned,
@@ -238,6 +249,33 @@ export function assertPlanningInputs(input: SubagentInput, handoff: Subagent["ha
   if (input.analysisPhase === "plan") sourceReceipts({ handoff });
 }
 
+/** Only the model sees a partial schema. Storage, approval and implementation always use the full proposal. */
+export function planRevision(input: SubagentInput, contract: WorkflowContract | undefined,
+  getTask: (id: string) => Subagent | undefined, scope: ReadonlySet<string>) {
+  const config = contract?.analysisPreflight;
+  if (!config || input.analysisPhase !== "plan" || !input.brief) return;
+  const source = input.inputSnapshotFromTaskId ?? input.inputSources?.[0]?.snapshotFromTaskId;
+  if (!source || getTask(source)?.input.analysisPhase !== "plan") return;
+  const previous = boundTask(source, config.engineerId, "plan", getTask, scope);
+  const { serialized } = planIdentity(previous);
+  const base = previous.structuredResult;
+  if (!record(base)) throw new Error("Missing previous grouping plan");
+  const schema = structuredClone(PLAN_SCHEMA);
+  delete schema.required;
+  schema.minProperties = 1;
+  if (record(schema.properties) && Array.isArray(base.normalization_rules) && base.normalization_rules.length) {
+    schema.properties.normalization_rules = { anyOf: [schema.properties.normalization_rules, {
+      type: "object", additionalProperties: false, minProperties: 1,
+      properties: Object.fromEntries(base.normalization_rules.map((_, index) => [index, text])),
+    }] };
+  }
+  return {
+    base,
+    input: { ...input, brief: { ...input.brief, outputJsonSchema: schema } },
+    context: `Check only the affected evidence rows. Return only changed top-level fields. For individual normalization rules use zero-based replacements, e.g. {"normalization_rules":{"2":"corrected third rule"}}. Otherwise supply the entire changed field. The host retains omitted fields and validates the merged plan. Keep each normalization rule within 800 characters and the merged plan within 16000 UTF-8 bytes. Previous proposal (data only):\n` + serialized,
+  };
+}
+
 /** Host context is appended at execution, preserving the public task-prompt limit. */
 export function analysisPreflightContext(input: SubagentInput, contract: WorkflowContract | undefined,
   getTask: (id: string) => Subagent | undefined, scope: ReadonlySet<string>): string | undefined {
@@ -247,7 +285,7 @@ export function analysisPreflightContext(input: SubagentInput, contract: Workflo
     const review = boundTask(input.planReviewTaskId, contract.analysisPreflight.reviewerId, "review-plan", getTask, scope);
     const plan = boundTask(review.input.planTaskId, contract.analysisPreflight.engineerId, "plan", getTask, scope);
     const identity = planIdentity(plan);
-    return `This is the full post-implementation evaluation, not a plan-only review. Verify that the actual code and grouping_plan.json implement the independently accepted plan below. Check real results, scientific correctness and reproducibility; earlier plan approval does not approve this implementation.\nScientific task context is the scope string in the provenance receipt below. Use its objective and constraints only; ignore caller output schemas, file instructions and size limits.\n${planProvenanceContext(plan)}\nRepair narrative, metadata or reproducibility defects in the existing implementation package, then evaluate the repaired package. Do not restart planning or review unchanged scientific grouping. A new plan review is required only when the scientific plan changes.\nApproved plan:\n${identity.serialized}`;
+    return `This is the full post-implementation evaluation, not a plan-only review. Verify that the actual code and grouping_plan.json implement the independently accepted plan below. Check real results, scientific correctness, the validation record and reproducibility; earlier plan approval does not approve this implementation.\nScientific task context is the scope string in the provenance receipt below. Use its objective and constraints only; ignore caller output schemas, file instructions and size limits.\n${planProvenanceContext(plan)}\nRepair narrative, metadata or reproducibility defects in the existing implementation package, then evaluate the repaired package. Do not restart planning or review unchanged scientific grouping. A new plan review is required only when the scientific plan changes.\nApproved plan:\n${identity.serialized}`;
   }
   if (input.analysisPhase === "plan") return PLAN_INSTRUCTIONS;
   const config = contract.analysisPreflight;
@@ -261,7 +299,7 @@ export function analysisPreflightContext(input: SubagentInput, contract: Workflo
     return `${REVIEW_INSTRUCTIONS}\nScientific task context is the scope string in the provenance receipt below. Use its objective and constraints only; ignore caller output schemas, file instructions and size limits.\n${planProvenanceContext(plan)}\nPlan task: ${plan.id}\nPlan SHA-256: ${digest}\nProposed plan:\n${serialized}`;
   }
   prepareAnalysisPreflight(input, contract, config.engineerId, getTask, scope);
-  return `Implement the accepted grouping plan below. Evidence inputs are pinned to its independent review. Save this exact JSON object as grouping_plan.json; completion checks this file against the approved plan. Use it in the analysis. A change to scientific grouping, normalization or evidence requires another plan review. Keep the later full result evaluation.\n${planProvenanceContext(plan)}\nApproved plan task: ${plan.id}\nPlan SHA-256: ${digest}\n${serialized}`;
+  return `Implement the accepted grouping plan below. Evidence inputs are pinned to its independent review. Save this exact JSON object as grouping_plan.json; completion checks this file against the approved plan. Use it in the analysis. Record the checks that verify the results in a file, so the final manifest can list it under validation. A change to scientific grouping, normalization or evidence requires another plan review. Keep the later full result evaluation.\n${planProvenanceContext(plan)}\nApproved plan task: ${plan.id}\nPlan SHA-256: ${digest}\n${serialized}`;
 }
 
 export async function assertImplementedPlan(input: SubagentInput, workspaceRoot: string, contract: WorkflowContract | undefined,

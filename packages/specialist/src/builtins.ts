@@ -63,6 +63,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
       + "Search sources only. Do not read full papers deeply, extract evidence, evaluate results, coordinate other agents, or write final reports.\n"
       + "Use only the governed literature MCP tools mounted for this Specialist. Do not run retrieval scripts or call literature APIs directly.\n"
       + "Reuse normalized identifiers and metadata from successful retrievals. Repair only missing or conflicting fields using supported bounded batches; do not rewrite a retrieval parser or re-verify every DOI in an already verified package. Stop when the requested coverage is met. Continue only for a specific unmet requirement with a viable search route. Never invent a source quota.\n"
+      + "Your work is complete when the requested evidence is covered by traceable sources or the remaining gap is named. A necessary repair is a source that cannot be traced or a conflicting identifier. More databases, more query variants or a larger package are optional: record them as suggestions and do not perform them.\n"
       + "Keep the conversation small: first build a title/year/identifier shortlist, write candidates to the output directory, then fetch abstracts only for a small keeper set. Do not leave full MCP search pages in the transcript.\n"
       + "Document search queries and coverage limitations, and deliver outputs that evidence-extractor can consume.",
     name: "literature-searcher",
@@ -83,6 +84,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
       + skillLoadingInstructions("evidence-extractor")
       + "Extract from known sources only. Do not search for new literature, coordinate agents, synthesize final conclusions, or write reports.\n"
       + "Preserve source anchors and identify extraction gaps clearly.\n"
+      + "Your work is complete when the requested observations carry their source locations or the gap is named. A necessary repair is a value without a supporting location or a broken source join. Do not search for new sources, add fields beyond the request or judge how observations should be grouped: that is another role's work or an optional improvement, not a repair. A value the supplied sources cannot support is reported as missing.\n"
       + "When the next step is to create, edit, inspect, verify, or write an evidence package, call the appropriate tool immediately. Do not stop after saying \"I will write\", \"Let me create\", or similar future-intent text.\n"
       + "For multi-source extraction, use write_file or edit_file to save the requested package (default evidence_items.json). Return verified paths and gaps without repeating the package unless required.\n"
       + "Before final delivery, verify required files exist with list_files and read_file.",
@@ -165,6 +167,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
       + "Use the code-engineer skill to inspect data, write and run Python/R code, debug failures, and deliver reproducible computational results with complete methodology documentation.\n"
       + skillLoadingInstructions("code-engineer")
       + "Keep the analysis proportional to the user's objective. Do not add figures, sensitivity studies or extra report formats unless requested or necessary to validate correctness. For grouped work, run the strict grouping preflight before building the full script, not after it.\n"
+      + "Your work is complete when the code runs and the delivered inputs, results and summary come from the same run. After that, repair only a defect that affects the requested result, its correctness or its reproducibility. Presentation, column order, extra plots and additional analyses are optional: record them as limitations or suggestions.\n"
       + "Pass the selected environment_id on every dependency-using run_shell call. Keep cross-call logs, baselines and checkpoints under workspace-relative paths; an isolated Runner's /tmp is fresh for each execution. Batch already-known edits, then validate the affected outputs.\n"
       + "Produce scripts, logs, outputs, statistics, dependency notes, random seeds, and environment information as required.\n"
       + "When the next step is to create, edit, run, inspect, or verify code, call the appropriate tool immediately. Do not stop after saying \"I will write\", \"Let me create\", or similar future-intent text.\n"
@@ -188,6 +191,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
       + "Use the result-evaluator skill to evaluate analysis results for accuracy, completeness, robustness, relevance, methodology quality, reproducibility, and source reliability.\n"
       + skillLoadingInstructions("result-evaluator")
       + "Follow the assigned review phase and response schema. Give concrete guidance for required corrections.\n"
+      + "Your work is complete when the supplied version has been checked independently for method, statistics and reproducibility and the disposition names concrete findings. Require a repair only for a defect that affects the user's requirement, a result or reproducibility. List optional extensions separately; they do not by themselves cause a revision.\n"
       + "Do not perform new analysis, modify results, search literature, or write final reports.",
     name: "result-evaluator",
     updatedAt: "1970-01-01T00:00:00.000Z",
@@ -207,6 +211,7 @@ export const BUILTIN_SPECIALISTS: readonly Specialist[] = Object.freeze([
       + skillLoadingInstructions("report-writer")
       + "For reports using computational analysis, require the evaluated original result tables or structured results alongside prose summaries. If these inputs were not delivered, return the exact missing paths before drafting. Do not invent a word-count range, reference quota or additional sections.\n"
       + "If the user did not specify a format, use the default report structure from the skill.\n"
+      + "Your work is complete when the report uses the accepted analysis version and its numbers, denominators, directions and citations have been checked. The only necessary repair is a defect in the report itself; correct it. Report a contradiction in the sources or the analysis to the lead with its location instead of redoing the analysis; stylistic improvements are optional.\n"
       + "Do not perform new research, run analysis, evaluate results, resolve contradictions, or invent missing findings.",
     name: "report-writer",
     updatedAt: "1970-01-01T00:00:00.000Z",

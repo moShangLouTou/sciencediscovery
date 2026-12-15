@@ -3,8 +3,13 @@
 
 import { isDeepStrictEqual } from "node:util";
 import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
+import type { SessionStore } from "../store.js";
+import { automaticAction } from "./workflow-state.js";
+import type { WorkflowAdvance, WorkflowController } from "./workflow-controller.js";
+import { bindWorkflowOutputs, prepareAnalysisDelivery } from "./analysis-delivery.js";
+import { deliveryManifestRole, withDeliveryManifest } from "./delivery-contract.js";
 import { prepareAnalysisPreflight } from "./analysis-preflight.js";
-import { analysisPlanAttempts, assertWorkflowDispatch, type WorkflowContract, type WorkflowTask } from "./workflow-contract.js";
+import { analysisPlanAttempts, assertWorkflowDispatch, delivered, type WorkflowContract, type WorkflowTask } from "./workflow-contract.js";
 
 interface Dispatch {
   input: SubagentInput;
@@ -15,6 +20,8 @@ interface Dispatch {
   getTask: (id: string) => Subagent | undefined;
   publishedPaths: (id: string) => string[];
   continuationId?: string;
+  /** A host-authored dispatch is validated like any other but is not a repeated model failure. */
+  host?: boolean;
 }
 
 function choose(label: string, candidates: readonly WorkflowTask[]) {
@@ -40,8 +47,7 @@ function route(dispatch: Dispatch, contract: WorkflowContract, tasks: readonly W
   if (role === "builtin-literature-searcher" && contract.required.includes(role)
     && !input.inputPaths?.length && !input.inputSources?.length) {
     for (const task of tasks) {
-      if ((task.specialistId ?? task.input.specialistId) !== role || (task.status !== "running"
-        && (task.status !== "completed" || !task.turnCount || task.resultValidation?.status === "failed"))) continue;
+      if ((task.specialistId ?? task.input.specialistId) !== role || (task.status !== "running" && !delivered(task))) continue;
       const previous = getTask(task.id)?.input;
       if (!previous || previous.inputPaths?.length || previous.inputSources?.length) continue;
       if (previous.prompt.trim() === input.prompt.trim() && isDeepStrictEqual(previous.brief, input.brief
@@ -51,7 +57,7 @@ function route(dispatch: Dispatch, contract: WorkflowContract, tasks: readonly W
     }
   }
   if (!config || (role !== config.engineerId && role !== config.reviewerId)) return input;
-  const completed = tasks.filter(t => t.status === "completed" && t.turnCount > 0 && t.resultValidation?.status !== "failed");
+  const completed = tasks.filter(delivered);
   const forRole = (t: WorkflowTask) => t.specialistId ?? t.input.specialistId;
   const plans = completed.filter(t => forRole(t) === config.engineerId && t.input.analysisPhase === "plan" && t.resultValidation?.status === "passed");
   const implementations = completed.filter(t => forRole(t) === config.engineerId && t.input.analysisPhase === "implement");
@@ -125,7 +131,61 @@ export class WorkflowDispatchBlocked extends Error {
   readonly fatal = true;
 }
 
-/** One guard per main execution. A changed request or completed analysis step gets a fresh allowance. */
+/** A blocked workflow with no live or admissible work must stop before the lead can substitute its own tools. */
+export function assertWorkflowProgress(state: ReturnType<WorkflowController["state"]>): void {
+  if (state?.stage === "blocked" && !state.activeTasks.length && !state.nextActions.length && state.blockers.length) {
+    throw new WorkflowDispatchBlocked(`Workflow blocked. ${state.blockers.map(item => item.detail).join("\n")}`);
+  }
+}
+
+/** Keep bounded ticks internal while the host still owns the next action. No model turn is a scheduler. */
+export async function advanceWorkflow(controller: WorkflowController): Promise<WorkflowAdvance | undefined> {
+  const executed: Subagent[] = [];
+  const seen = new Set<string>();
+  for (;;) {
+    const current = controller.state();
+    assertWorkflowProgress(current);
+    const next = current && !current.activeTasks.length && current.nextActions.find(automaticAction);
+    if (!next) return executed.length && current ? { executed, state: current } : undefined;
+    const key = JSON.stringify(next);
+    if (seen.has(key)) throw new WorkflowDispatchBlocked(`Workflow blocked: no progress on ${next.kind}`);
+    seen.add(key);
+    try {
+      const batch = await controller.tick();
+      if (batch) executed.push(...batch.executed);
+    } catch (error) {
+      if (error instanceof Error && ("fatal" in error || error.name === "AbortError")) throw error;
+      throw new WorkflowDispatchBlocked(`Workflow blocked at ${next.kind}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+/** Production entry. Only the controller chooses a stage. Preflight verifies its references and frozen inputs. */
+export function createWorkflowDispatcher(store: SessionStore, sessionId: string, scope: ReadonlySet<string>) {
+  const reject = createDispatchFailureGuard();
+  return async (controller: WorkflowController, contract: WorkflowContract | undefined, request: SubagentInput,
+    context: { host: boolean; continuationId?: string; resume?: boolean }): Promise<SubagentInput> => {
+    const { host, continuationId } = context;
+    const input = host || continuationId ? request : controller.admit(request);
+    const role = input.specialistId?.trim();
+    if (!contract) return prepareAnalysisPreflight(input, undefined, role, () => undefined, scope);
+    const tasks = store.listSubagentStates(sessionId, scope);
+    try {
+      const checked = prepareAnalysisPreflight(input, contract, role, id => store.getSubagent(sessionId, id), scope,
+        analysisPlanAttempts(contract, tasks, scope, continuationId),
+        tasks.filter(task => task.input.analysisPhase === "review-plan").map(task => task.id));
+      if (continuationId || context.resume) return checked;
+      const bound = bindWorkflowOutputs(checked, contract, tasks);
+      const prepared = await prepareAnalysisDelivery(store, sessionId, bound, role, contract, tasks);
+      return deliveryManifestRole(role, contract) ? withDeliveryManifest(prepared) : prepared;
+    } catch (error) {
+      if (host || continuationId || !contract.analysisPreflight) throw error;
+      return reject(error, input, role, tasks);
+    }
+  };
+}
+
+/** Compatibility for standalone preflight callers without a workflow controller. */
 export function createAnalysisDispatcher() {
   const reject = createDispatchFailureGuard();
   return (dispatch: Dispatch): SubagentInput => {
@@ -138,7 +198,7 @@ export function createAnalysisDispatcher() {
         contract ? analysisPlanAttempts(contract, tasks, scope, continuationId) : undefined,
         tasks.filter(t => t.input.analysisPhase === "review-plan").map(t => t.id));
     };
-    if (!contract?.analysisPreflight || continuationId) return prepare();
+    if (!contract?.analysisPreflight || continuationId || dispatch.host) return prepare();
     try {
       return prepare();
     } catch (error) {

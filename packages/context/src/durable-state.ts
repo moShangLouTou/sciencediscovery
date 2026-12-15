@@ -168,7 +168,8 @@ export class DurableContextStore {
       if (id) this.skillRefs.set(id, { id });
       return;
     }
-    if (call.name === "task") return this.append(this.delegations, record);
+    // Either delegation entry: `task`, or `delegate_specialist` for a registered specialist.
+    if (call.name === "task" || call.name === "delegate_specialist") return this.append(this.delegations, record);
     if (["artifact_download", "declare_artifact", "materialize_artifact", "paper_extract_pdf"].includes(call.name)) {
       if (!result.isError) this.append(this.artifacts, record);
       return;

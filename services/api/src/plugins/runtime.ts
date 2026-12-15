@@ -30,6 +30,7 @@ export function runtimePluginDefinitions<M extends RuntimeMessage>(options: {
     mcpPlugin<M>({ mcpTools: options.workspace.mcpTools, toolPolicy: options.workspace.toolPolicy }),
     schedulerPlugin<M>({
       runSubagent: options.workspace.runSubagent,
+      afterSubagent: options.workspace.afterSubagent,
       specialists: options.workspace.specialists,
       toolPolicy: options.workspace.toolPolicy,
       listArtifacts: options.workspace.listArtifacts,
