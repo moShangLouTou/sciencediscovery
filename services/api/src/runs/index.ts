@@ -38,7 +38,7 @@ import { CONFIGURATION_CONNECTOR_DISCOVERY_INSTRUCTIONS } from "../configuration
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import type { AgentTool } from "@sciencediscovery/tools";
-import { isEvidenceSessionReadOnly, isProvisionalSessionTitle, PermissionWaitExpiredError, specialistCapabilityAccess } from "@sciencediscovery/schema";
+import { isEvidenceSessionReadOnly, isProvisionalSessionTitle, PermissionWaitExpiredError, SPECIALIST_DELEGATION_TOOL, specialistCapabilityAccess } from "@sciencediscovery/schema";
 import { specialistToolAllowlist } from "../specialist-runtime/config.js";
 import { pluginEnabled } from "@sciencediscovery/plugin-sdk";
 import { filterEnabledMcpSources } from "@sciencediscovery/mcp-sources";
@@ -70,7 +70,8 @@ import {
   SubagentPool,
   type AgentHistoryMessage,
 } from "@sciencediscovery/orchestration";
-import { normalizeWorkspaceRelativePath, projectArtifactContent, resolveWorkspaceFile } from "@sciencediscovery/workspace";
+import { normalizeWorkspaceRelativePath, projectArtifactContent, resolveWorkspaceFile, specialistDelegationAvailable } from "@sciencediscovery/workspace";
+import type { DelegationEntry } from "../agent-run/workflow-controller.js";
 import { resolveProxyForUrl } from "@sciencediscovery/data-source";
 import type {
   ArtifactCandidate,
@@ -1141,9 +1142,26 @@ async function executeAgentRun(
   let leaseHeartbeatQueue = Promise.resolve();
   let leaseHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
   const sessionSpecialist = store.getSpecialist(session.specialistId);
-  const enabledBuiltinSpecialists = store
+  const delegableSpecialists = store
     .listSpecialists()
-    .filter((specialist) => specialist.builtIn && specialist.enabled !== false);
+    .filter((specialist) => specialist.enabled !== false)
+    .map((specialist) => ({
+      ...(specialist.allowedTools !== undefined ? { allowedTools: specialist.allowedTools } : {}),
+      builtIn: specialist.builtIn,
+      connectorIds: specialist.connectorIds,
+      description: specialist.description,
+      enabledSkillIds: specialist.enabledSkillIds,
+      id: specialist.id,
+      name: specialist.name,
+    }));
+  const enabledBuiltinSpecialists = delegableSpecialists.filter((specialist) => specialist.builtIn);
+  // The entry the lead uses for a specialist: `delegate_specialist` where the tool and the specialists reach its
+  // tool list, otherwise `task` with its `specialistId` argument. The main run's only allowlist is the Session specialist's.
+  const specialistEntry = specialistDelegationAvailable({
+    specialists: delegableSpecialists,
+    toolPolicy: sessionSpecialist?.allowedTools === undefined ? undefined : { allowed: [...sessionSpecialist.allowedTools] },
+  });
+  const delegationTool: DelegationEntry = specialistEntry ? SPECIALIST_DELEGATION_TOOL : "task";
   const initialPermissionEpoch = store.getSessionPermissionEpoch(sessionId);
   if (!initialPermissionEpoch) {
     throw new ApiStatusError(500, "The session Permission Epoch is not available");
@@ -1297,20 +1315,31 @@ async function executeAgentRun(
     return preflight ? [{ skillId: workflow.skillId, profileId: profile.id,
       engineerId: preflight.engineerId, reviewerId: preflight.reviewerId }] : [];
   }));
+  // Where the lead names a requested publication, and how it dispatches a workflow stage, in the terms of the entry this run offers.
+  const publications = specialistEntry ? "the `deliverables` of delegate_specialist" : "brief.outputRequirements";
+  const resultField = specialistEntry ? "delegation result" : "task result";
+  const preflightEngineer = workflowContract?.analysisPreflight?.engineerId;
+  const preflightRoutes = preflightProfiles.map(p => `${p.skillId}:${p.profileId} -> engineer=${p.engineerId}, reviewer=${p.reviewerId}`).join("; ");
   const workflowInstructions = [
     CONFIGURATION_CONNECTOR_DISCOVERY_INSTRUCTIONS,
     ideaTreeLeadInstructions(settingsSnapshot.ideaTreeSettings),
-    ...(workflowProfiles.length ? ["For a requested team workflow, select only its needed profiles with the first task.workflow dispatch; repeat the declaration in an initial parallel batch. Follow the package descriptions. Availability does not activate a workflow, and ordinary standalone tasks do not need a team. Stages persist across continuations.",
+    ...(workflowProfiles.length ? [specialistEntry
+      ? "For a requested team workflow, select only its needed profiles with the `workflow` argument of the first delegation, whether task or delegate_specialist; repeat the declaration in an initial parallel batch. Follow the package descriptions. Availability does not activate a workflow, and ordinary standalone tasks do not need a team. Stages persist across continuations."
+      : "For a requested team workflow, select only its needed profiles with the first task.workflow dispatch; repeat the declaration in an initial parallel batch. Follow the package descriptions. Availability does not activate a workflow, and ordinary standalone tasks do not need a team. Stages persist across continuations.",
       ...(workflowActivation.selection ? [`Retained workflow stages: ${JSON.stringify(workflowActivation.selection)}`] : [])] : []),
-    ...(hasWorkflowCapabilities ? ["In a selected workflow, name requested publications as bare paths in brief.outputRequirements. For coordinated retrieval the host supplies the original question and output contract. The retrieval specialist selects databases and search tactics. When you delegate to a workflow expert, state the objective, the user's explicit requirements and the requested deliverables; the expert decides how to do its own work, so do not add methods, source counts, review duties or deliverables that neither the user nor the workflow requires. A dedicated deliverable_check specialist runs automatically against the published writer version. Follow workflow.next."] : []),
+    ...(hasWorkflowCapabilities ? [`In a selected workflow, name requested publications as bare paths in ${publications}. For coordinated retrieval the host supplies the original question and output contract. The retrieval specialist selects databases and search tactics. When you delegate to a workflow expert, state the objective, the user's explicit requirements and the requested deliverables; the expert decides how to do its own work, so do not add methods, source counts, review duties or deliverables that neither the user nor the workflow requires. A dedicated deliverable_check specialist runs automatically against the published writer version. Follow workflow.next.`] : []),
     ...(workflowContract ? [`Host-enforced workflow experts: ${JSON.stringify(workflowContract.required)}. Prerequisites: ${JSON.stringify(Object.fromEntries(workflowContract.after))}. Delegate these roles in prerequisite order; coordinator substitution does not satisfy completion. Reuse verified outputs and retained task files rather than rebuilding work.`] : []),
     ...(workflowContract?.analysisPreflight || preflightProfiles.length ? [
-      "Under active analysis_preflight the host seals the engineer manifest, runs the full evaluation and the repairs it requires, and reports each result in the task result's \"workflow\" field. Follow workflow.next and the evaluator's disposition. Only ACCEPT authorizes reporting. REPAIR keeps the plan, REPLAN changes it, BLOCKED requires resolving a prerequisite.",
+      `Under active analysis_preflight the host seals the engineer manifest, runs the full evaluation and the repairs it requires, and reports each result in the ${resultField}'s "workflow" field. Follow workflow.next and the evaluator's disposition. Only ACCEPT authorizes reporting. REPAIR keeps the plan, REPLAN changes it, BLOCKED requires resolving a prerequisite.`,
     ] : []),
     ...(workflowContract?.analysisPreflight
-      ? [`The active contract requires analysis_preflight. Dispatch the grouping plan with task(specialistId="${workflowContract.analysisPreflight.engineerId}", analysisPhase="plan", <description, prompt and brief stating the analysis objective>). The host then runs every step that needs no decision and reports it under \"workflow\" in the task result: the independent plan review, a revised plan while the review asks for one, the full result evaluation once the implementation is sealed, and the repairs an evaluation requires. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (specialistId="${workflowContract.analysisPreflight.engineerId}", analysisPhase="implement"), and later roles such as the report writer. For those calls supply description, prompt and brief; the host binds the evidence, plan and review references, so pass no inputSources and no task IDs unless workflow.next says otherwise. Never dispatch a plan review, a full evaluation or a repair yourself, and never publish or transfer files on behalf of a sealed implementation. Planning and review do not satisfy completed analysis roles. At most three schema-valid plan proposals and three failed planning tasks are allowed separately. Format-only repairs reuse the same task; they are not new scientific revisions. Use only declared specialistIds until required contributions finish.`]
+      ? [specialistEntry
+        ? `The active contract requires analysis_preflight. Dispatch the grouping plan with delegate_specialist(specialistId="${preflightEngineer}", objective=<the analysis objective and constraints>). The host then runs every step that needs no decision and reports it under "workflow" in the delegation result: the independent plan review, a revised plan while the review asks for one, the full result evaluation once the implementation is sealed, and the repairs an evaluation requires. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (delegate_specialist(specialistId="${preflightEngineer}", objective=<what the implementation must produce>)), and later roles such as the report writer. For those calls state the objective and the required deliverables; the host selects the stage and binds the evidence, plan and review references, so pass no inputSources. Never dispatch a plan review, a full evaluation or a repair yourself, and never publish or transfer files on behalf of a sealed implementation. Planning and review do not satisfy completed analysis roles. At most three schema-valid plan proposals and three failed planning tasks are allowed separately. Format-only repairs reuse the same task; they are not new scientific revisions. Use only declared specialistIds until required contributions finish.`
+        : `The active contract requires analysis_preflight. Dispatch the grouping plan with task(specialistId="${preflightEngineer}", analysisPhase="plan", <description, prompt and brief stating the analysis objective>). The host then runs every step that needs no decision and reports it under "workflow" in the task result: the independent plan review, a revised plan while the review asks for one, the full result evaluation once the implementation is sealed, and the repairs an evaluation requires. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (specialistId="${preflightEngineer}", analysisPhase="implement"), and later roles such as the report writer. For those calls supply description, prompt and brief; the host binds the evidence, plan and review references, so pass no inputSources and no task IDs unless workflow.next says otherwise. Never dispatch a plan review, a full evaluation or a repair yourself, and never publish or transfer files on behalf of a sealed implementation. Planning and review do not satisfy completed analysis roles. At most three schema-valid plan proposals and three failed planning tasks are allowed separately. Format-only repairs reuse the same task; they are not new scientific revisions. Use only declared specialistIds until required contributions finish.`]
       : preflightProfiles.length
-        ? [`Profiles requiring analysis_preflight (${preflightProfiles.map(p => `${p.skillId}:${p.profileId} -> engineer=${p.engineerId}, reviewer=${p.reviewerId}`).join("; ")}): once activated, dispatch the grouping plan with task(specialistId=<engineer>, analysisPhase="plan", <description, prompt and brief stating the analysis objective>). The host runs the independent plan review, a revised plan while the review asks for one, the full result evaluation and any repair, and reports each under "workflow" in the task result. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (task(specialistId=<engineer>, analysisPhase="implement")) and later roles such as the report writer, passing no inputSources and no task IDs. Do not dispatch reviews, evaluations or repairs yourself, do not skip them, and do not substitute general/unrelated specialists. Format-only repairs reuse the same task, separately from scientific plan revisions.`]
+        ? [specialistEntry
+          ? `Profiles requiring analysis_preflight (${preflightRoutes}): once activated, dispatch the grouping plan with delegate_specialist(specialistId=<engineer>, objective=<the analysis objective and constraints>). The host runs the independent plan review, a revised plan while the review asks for one, the full result evaluation and any repair, and reports each under "workflow" in the delegation result. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (delegate_specialist(specialistId=<engineer>, objective=<what the implementation must produce>)) and later roles such as the report writer, passing no inputSources. Do not dispatch reviews, evaluations or repairs yourself, do not skip them, and do not substitute general/unrelated specialists. Format-only repairs reuse the same task, separately from scientific plan revisions.`
+          : `Profiles requiring analysis_preflight (${preflightRoutes}): once activated, dispatch the grouping plan with task(specialistId=<engineer>, analysisPhase="plan", <description, prompt and brief stating the analysis objective>). The host runs the independent plan review, a revised plan while the review asks for one, the full result evaluation and any repair, and reports each under "workflow" in the task result. Dispatch only the stage named in workflow.next: the grouping plan, the first implementation (task(specialistId=<engineer>, analysisPhase="implement")) and later roles such as the report writer, passing no inputSources and no task IDs. Do not dispatch reviews, evaluations or repairs yourself, do not skip them, and do not substitute general/unrelated specialists. Format-only repairs reuse the same task, separately from scientific plan revisions.`]
         : []),
   ].filter(Boolean).join("\n\n");
   const systemPrompt = buildWorkspaceSystemPrompt(
@@ -1325,6 +1354,7 @@ async function executeAgentRun(
       ...(enabledBuiltinSpecialists.length
         ? { builtinSpecialists: enabledBuiltinSpecialists.map((specialist) => ({ description: specialist.description, name: specialist.name })) }
         : {}),
+      specialistEntry,
       subagentOrchestration: { maxConcurrent: maxConcurrentSubagents },
       workflowInstructions,
     },
@@ -3074,17 +3104,7 @@ async function executeAgentRun(
     skills: runtimeSkills,
     inheritGlobalSdkSkills: settingsSnapshot.skillSelectionMode === "all" && pluginEnabled(settingsSnapshot.plugins, "skill")
       && (!sessionSpecialist || specialistCapabilityAccess(sessionSpecialist) !== "specific"),
-    specialists: store.listSpecialists()
-      .filter((specialist) => specialist.enabled !== false)
-      .map((specialist) => ({
-        ...(specialist.allowedTools !== undefined ? { allowedTools: specialist.allowedTools } : {}),
-        builtIn: specialist.builtIn,
-        connectorIds: specialist.connectorIds,
-        description: specialist.description,
-        enabledSkillIds: specialist.enabledSkillIds,
-        id: specialist.id,
-        name: specialist.name,
-      })),
+    specialists: delegableSpecialists,
     workspaceRoot: store.workspacePath(sessionId),
   };
   const workflowController = createWorkflowController({
@@ -3092,6 +3112,7 @@ async function executeAgentRun(
     tasks: () => workflowContract ? store.listSubagentStates(sessionId, workflowScope) : [],
     getTask: id => store.getSubagent(sessionId, id),
     request: userRequest,
+    delegationTool,
     remainingMs: () => workflowDeadline ? Math.max(0, workflowDeadline - Date.now()) : undefined,
     run: (input, resume) => agentOptions.runSubagent!(input, requestExecution.abortSignal, { initiatedBy: "host",
       ...(resume ? { resume: { taskId: resume.resumeTaskId, maxTurns: resume.maxTurns } } : {}) }),
@@ -3107,7 +3128,7 @@ async function executeAgentRun(
     // refusal then carries what the workflow still allows, so the lead stops trying stages that are not due.
     if (outcome.error && !executed.length) {
       if (outcome.error instanceof Error && "fatal" in outcome.error) return undefined;
-      throw new Error(workflowRefusalGuidance(current, message(outcome.error)));
+      throw new Error(workflowRefusalGuidance(current, message(outcome.error), delegationTool, workflowContract.analysisPreflight?.engineerId));
     }
     const note = [
       outcome.error ? `The task call was not dispatched: ${message(outcome.error)}` : "",

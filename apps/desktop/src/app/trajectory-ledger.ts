@@ -524,7 +524,7 @@ export function buildLedger(
     });
   }
 
-  // Sub-agents delegated by this Agent. A delegation row is the `task` call.
+  // Sub-agents delegated by this Agent. A delegation row is a `task` or `delegate_specialist` call.
   // The child's parentRunId is the Session run that created it, and the call
   // event records that id as requestExecutionId; the event's runId is a
   // per-Agent id space and is only a fallback for records with no evidence.
@@ -532,7 +532,9 @@ export function buildLedger(
   if (options.agentId === undefined) {
     const rootId = mainAgentId(index);
     const children = index.agents.filter((agent) => agent.parentId === rootId);
-    const taskName = (label: string): boolean => label === "task" || label.startsWith("task · ");
+    // This module stays import-free, so the specialist entry is spelled out: a row is a tool name or "name · summary".
+    const taskName = (label: string): boolean => ["task", "delegate_specialist"]
+      .some(name => label === name || label.startsWith(`${name} · `));
     const taskRows: { row: LedgerRow; requestExecutionId?: string; runId?: string }[] = [];
     for (const turn of turnsOut) {
       for (const row of turn.rows) {

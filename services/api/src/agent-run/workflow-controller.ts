@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Huawei Technologies Co., Ltd
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Subagent, SubagentInput } from "@sciencediscovery/schema";
+import { SPECIALIST_DELEGATION_TOOL, type Subagent, type SubagentInput } from "@sciencediscovery/schema";
 import { requestedPublications } from "./analysis-delivery.js";
 import { redeliveryPrompt } from "./delivery-contract.js";
 import { unstatedMethod, unstatedQuantity } from "./delegation-scope.js";
@@ -27,7 +27,12 @@ export interface WorkflowControllerOptions {
   request: string;
   remainingMs?(): number | undefined;
   stepLimit?: number;
+  /** The tool the lead's instructions name for a stage it dispatches itself. Defaults to `task`, the entry every run offers. */
+  delegationTool?: DelegationEntry;
 }
+
+/** The model-facing entry a workflow instruction names: `task` with its specialist argument, or `delegate_specialist`. */
+export type DelegationEntry = "task" | typeof SPECIALIST_DELEGATION_TOOL;
 
 /**
  * How the lead's own `task` call proceeds: unchanged, with host-owned bindings, through the ordinary
@@ -63,7 +68,8 @@ function actionRole(action: WorkflowAction, preflight: Preflight | undefined): s
 }
 
 /** One instruction per action, telling the lead exactly what it still has to author. */
-export function workflowInstruction(action: WorkflowAction): string {
+export function workflowInstruction(action: WorkflowAction, entry: DelegationEntry = "task", engineerId?: string): string {
+  if (entry === SPECIALIST_DELEGATION_TOOL) return specialistInstruction(action, engineerId);
   switch (action.kind) {
     case "dispatch":
       return `Call task with specialistId="${action.role}", a description, a prompt stating what this stage must produce, and a brief naming its output files. The host delivers the finished upstream outputs unless you name other inputs.`;
@@ -75,6 +81,25 @@ export function workflowInstruction(action: WorkflowAction): string {
         : 'Call task with specialistId of the analysis engineer, analysisPhase="implement", a description and a prompt stating what the implementation must produce. The host binds the accepted plan review: pass no inputSources and no task IDs.';
     case "write_report":
       return `Call task with specialistId="${action.role}", a description, the report requirements in prompt and brief, and the report file in brief.outputRequirements. The host delivers the accepted analysis package: pass no inputSources and no task IDs.`;
+    default:
+      return "The host runs this step and reports its result; do not dispatch it yourself.";
+  }
+}
+
+/** The same stages for the specialist entry: the lead states an objective and deliverables, and names no phase, task ID or brief. */
+function specialistInstruction(action: WorkflowAction, engineerId: string | undefined): string {
+  const engineer = engineerId ? `specialistId="${engineerId}"` : "the specialistId of the analysis engineer";
+  switch (action.kind) {
+    case "dispatch":
+      return `Call delegate_specialist with specialistId="${action.role}", an objective stating what this stage must answer or produce and the user's explicit requirements, and the required deliverables. The host delivers the finished upstream outputs unless you name other inputs.`;
+    case "plan":
+      return `Call delegate_specialist with ${engineer} and an objective stating the analysis objective and constraints. The host selects the plan stage and delivers the evidence.`;
+    case "implement":
+      return action.automatic
+        ? "The host implements the revised grouping plan; wait for its result."
+        : `Call delegate_specialist with ${engineer} and an objective stating what the implementation must produce. The host binds the accepted plan review: pass no inputSources.`;
+    case "write_report":
+      return `Call delegate_specialist with specialistId="${action.role}", an objective stating the report requirements and the user's explicit format requirements, and deliverables naming the report file. The host delivers the accepted analysis package: pass no inputSources.`;
     default:
       return "The host runs this step and reports its result; do not dispatch it yourself.";
   }
@@ -356,7 +381,7 @@ export function createWorkflowController(options: WorkflowControllerOptions) {
           ...(child.error ? { error: child.error.slice(0, 300) } : {}) })) } : {}),
         next: current.nextActions.map(action => ({ action: action.kind,
           ...(role(action) ? { specialist_id: role(action) } : {}),
-          instruction: workflowInstruction(action) })),
+          instruction: workflowInstruction(action, options.delegationTool, preflight()?.engineerId) })),
         ...(current.blockers.length ? { blockers: current.blockers } : {}),
         ...(current.activeTasks.length ? { running: current.activeTasks } : {}),
       };
@@ -371,9 +396,9 @@ export type WorkflowController = ReturnType<typeof createWorkflowController>;
  * keeps trying stages that are not due: on 2026-12-14 it made thirteen refused calls after the third
  * grouping plan was rejected.
  */
-export function workflowRefusalGuidance(current: WorkflowState, reason: string): string {
+export function workflowRefusalGuidance(current: WorkflowState, reason: string, entry: DelegationEntry = "task", engineerId?: string): string {
   const allowed = current.nextActions.filter(action => !automaticAction(action));
-  const stages = allowed.map(action => `${describeStage(action)}: ${workflowInstruction(action)}`);
+  const stages = allowed.map(action => `${describeStage(action)}: ${workflowInstruction(action, entry, engineerId)}`);
   return [
     reason,
     `Workflow stage: ${current.stage}.`,

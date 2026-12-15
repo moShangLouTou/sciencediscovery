@@ -419,3 +419,29 @@ test("a dedicated section checker needs its own successful tool call and cannot 
   assert.throws(() => assertDeliveryCheck(role, allowed, contract, [{ ...step, content: "{}" }]), /no verifiable/);
   assert.doesNotThrow(() => assertDeliveryCheck(role, allowed, undefined, []));
 });
+
+test("a read-only phase keeps its limits beside the constraints a delegation carried", () => {
+  const f = fixture();
+  const prepared = prepareAnalysisPreflight({ description: "Grouping plan", prompt: "Compare risk estimates by metric", specialistId: "engineer",
+    analysisPhase: "plan", inputPaths: ["data/evidence.csv"],
+    // delegate_specialist always writes a brief, so the plan phase receives one on every delegation.
+    brief: { goal: "Deliver the stated objective and the requested deliverables", constraints: ["Choose the method within your role"],
+      collaborationRules: ["Report evidence gaps, missing inputs and uncertainty instead of guessing."], outputRequirements: ["State the delivered paths"],
+    inputRequirements: ["data/evidence.csv"] } },
+  f.contract, "engineer", () => undefined, SCOPE);
+  assert.equal(prepared.brief?.goal, "Deliver the stated objective and the requested deliverables");
+  assert.deepEqual(prepared.brief?.constraints, [
+    "Read only the delivered evidence. Do not implement or execute the analysis, edit files, or search for additional literature.",
+    "Keep different exposures, units, populations and time horizons separate. Do not invent comparability to obtain statistics.",
+    "Choose the method within your role",
+  ]);
+  assert.deepEqual(prepared.brief?.inputRequirements, ["data/evidence.csv"]);
+  assert.match(prepared.brief?.outputRequirements[0] ?? "", /Read-only preflight phase: return ONLY a single raw JSON object/);
+  assert.ok(prepared.brief?.outputJsonSchema);
+  assert.deepEqual(prepared.tools, ["read_file", "list_files", "read_artifact", "read_project_artifact", "read_tool_output",
+    "read_skill", "search_skills", "read_tool_result", "tool_search", "execution_status", "execution_logs", "execution_cancel"]);
+  // Without a brief the limits are exactly what they were.
+  const bare = prepareAnalysisPreflight({ description: "Grouping plan", prompt: "Compare risk estimates", specialistId: "engineer",
+    analysisPhase: "plan", inputPaths: ["data/evidence.csv"] }, f.contract, "engineer", () => undefined, SCOPE);
+  assert.deepEqual(bare.brief?.constraints, prepared.brief?.constraints.slice(0, 2));
+});

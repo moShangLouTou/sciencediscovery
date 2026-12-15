@@ -34,8 +34,8 @@ const stub = createServer(async (req, res) => {
   assert.equal(raw.includes(key), false);
   const stage = active.stage++;
   const calls = stage === 0 ? active.specialists.map(specialist => ({ name: "configure_specialist_runtime", arguments: { specialistId: specialist.id, settings: { model: "fixture-model", fallback: active.fallback } } }))
-    : stage === 1 ? active.specialists.map(specialist => ({ name: "task", arguments: { specialistId: specialist.id, description: specialist.runtime.kind,
-      prompt: active.cancel && specialist.runtime.kind === "acp" ? "[hold]" : "Create and declare result.txt, keep scratch.txt private.", max_turns: 4 } })) : [];
+    : stage === 1 ? active.specialists.map(specialist => ({ name: "delegate_specialist", arguments: { specialistId: specialist.id,
+      objective: active.cancel && specialist.runtime.kind === "acp" ? "[hold]" : "Create and declare result.txt, keep scratch.txt private." } })) : [];
   const delta = calls.length ? { role: "assistant", tool_calls: calls.map((call, index) => ({ index, id: `call_${randomUUID()}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) } : { role: "assistant", content: "Both delegations settled." };
   res.writeHead(200, { "content-type": "text/event-stream" });
   const frame = (delta, finish_reason) => ({ id: "lead", object: "chat.completion.chunk", created: 1, model: "lead", choices: [{ index: 0, delta, finish_reason }] });

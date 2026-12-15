@@ -4,6 +4,7 @@
 import type { HostToolSpec } from "@hyperbot/contracts";
 import { DurableContextStore } from "@sciencediscovery/context";
 import type { AgentEvent, AgentHistoryMessage } from "@sciencediscovery/orchestration";
+import { SPECIALIST_DELEGATION_TOOL } from "@sciencediscovery/schema";
 import { isDeferredToolName, type ToolSpec } from "@sciencediscovery/tools";
 import { workspaceRulesForTool } from "@sciencediscovery/workspace";
 
@@ -116,6 +117,15 @@ function scrubSkillFilesystemInvites(text: string): string {
       /If a skill matches, read its exact <package_path>\/SKILL\.md with read_file\. read_skill\(skillId\) remains a compatibility fallback for the same frozen instructions\./g,
       "If a skill matches, call Hyperbot's read_skill with name=<skill name>.",
     );
+}
+
+/** How the lead delegates, naming only the entries this run actually offers. */
+export function delegationRule(tools: ReadonlySet<string>): string {
+  const task = tools.has("task");
+  const specialist = tools.has(SPECIALIST_DELEGATION_TOOL);
+  if (task && specialist) return "Use task for work whose steps you write and delegate_specialist to hand an objective to a registered specialist; both wait for the result and return it.";
+  if (specialist) return "Use delegate_specialist to hand an objective to a registered specialist and collect its result.";
+  return task ? "Use the platform task tool to delegate and collect results." : "Delegation is unavailable in this run.";
 }
 
 /** What a model is told when it finds a connector it may not use yet. */
@@ -276,9 +286,7 @@ export async function prepareHyperbotTools(
       "After fetch_webpage returns status partial, continue that same result with read_tool_result instead of fetching the URL again. Each fetch receipt reports remainingPages: when it is low (for example 2 or fewer), stop opening new pages and synthesize from the sources already read. After retrieval_budget_exhausted, stop fetching and use the sources already read. If fetch_webpage returns retryable:false, do not repeat that URL; try web_search for the title/DOI and an accessible copy, or another official/preprint source. State the evidence gap only if none works; do not claim the page was read.",
       "A page you read with fetch_webpage is a WebPage even when its URL is a DOI or publisher link: pass source_webpage_link to declare_evidence. source_paper_link only resolves a Paper already in the graph (for example from a literature connector); otherwise it returns source_paper_not_found.",
       "Keep later turns cache-friendly: prefer paged reads (offset/limit, read_tool_result, execution_logs cursor) over dumping whole files or full stdout into chat; write large working data to workspace files and return paths/summaries; do not re-read the same artifact or report for verification when a short excerpt or checksum already confirms it.",
-      names.has("task")
-        ? "Use the platform task tool to delegate and collect results."
-        : "Delegation is unavailable in this run.",
+      delegationRule(names),
       names.has("read_tool_output") && "For a ScienceDiscovery host tool-output ref (tool-output-<16 hex>), use read_tool_output. Hyperbot native tool results (fetch_webpage, web_search, read_tool_result) are read with read_tool_result using result_id and next_offset; never pass their IDs to read_tool_output.",
     ].filter(Boolean).join("\n\n");
     // Mirror JiuwenSwarm's systemPromptTail: keep protectedInstructions / tools[] stable

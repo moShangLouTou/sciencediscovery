@@ -395,7 +395,7 @@ export async function prepareSubagentHandoff(store: SessionStore, sessionId: str
     if (isOutputOnlyPath(input, path, outputs) || !mentionsWorkspacePath(referenceText, path)) continue;
     requiredInputs.push(path);
     if (!plannedInputs.has(path)) {
-      throw new Error(`Required subagent input references an existing file that was not selected for delivery: ${path}. Add it to inputPaths or inputSources, preserving the required snapshot version. If it is only a new output, declare the output path in brief.outputRequirements.`);
+      throw new Error(`Required subagent input references an existing file that was not selected for delivery: ${path}. Add it to inputPaths or inputSources, preserving the required snapshot version. If it is only a new output, declare the output path in brief.outputRequirements, or in the deliverables of delegate_specialist.`);
     }
   }
   for (const path of requiredInputs) {

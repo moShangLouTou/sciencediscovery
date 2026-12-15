@@ -82,8 +82,9 @@ const stub = createServer(async (req, res) => {
     // The lead and native fallback are local stubs; only Codex auth is live in real mode.
     const nativeFallback = body.messages?.some(message => message.role === "system" && message.content?.includes("You are code-engineer"));
     const hasResult = body.messages?.some(message => message.role === "tool");
-    const call = !nativeFallback && !hasResult ? { name: "task", arguments: { description: active.name, specialistId: active.specialist.id,
-      prompt: "Use the Codex Specialist. As requested by the user, first set reasoningEffort=low, timeoutSeconds=45, fallback=false using configure_specialist_runtime. Then run_shell to write result.txt containing declared and scratch.txt containing private. Explicitly declare only result.txt. Return a brief handoff. Do not declare scratch.txt.", max_turns: 8 } } : undefined;
+    // A registered Specialist is delegated through its own entry; the budget is the host's.
+    const call = !nativeFallback && !hasResult ? { name: "delegate_specialist", arguments: { specialistId: active.specialist.id,
+      objective: "Use the Codex Specialist. As requested by the user, first set reasoningEffort=low, timeoutSeconds=45, fallback=false using configure_specialist_runtime. Then run_shell to write result.txt containing declared and scratch.txt containing private. Explicitly declare only result.txt. Return a brief handoff. Do not declare scratch.txt." } } : undefined;
     const delta = call ? { role: "assistant", tool_calls: [{ index: 0, id: `call_${randomUUID()}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
       : { role: "assistant", content: nativeFallback ? "Native fallback completed." : "Delegation ended." };
     res.writeHead(200, { "content-type": "text/event-stream" });

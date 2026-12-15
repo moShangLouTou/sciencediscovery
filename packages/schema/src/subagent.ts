@@ -16,6 +16,14 @@ import type { ModelRunInfo } from "./model-usage.js";
 
 export type JsonSchema = Record<string, unknown>;
 
+/** The model-facing tool that hands an objective to a registered specialist. `task` keeps work whose steps the lead writes. */
+export const SPECIALIST_DELEGATION_TOOL = "delegate_specialist";
+
+/** Whether a tool call starts a child Agent for the lead, whichever entry it used. */
+export function isDelegationToolName(name: string): boolean {
+  return name === "task" || name === SPECIALIST_DELEGATION_TOOL;
+}
+
 export interface SubagentBrief {
   collaborationRules: string[];
   constraints: string[];

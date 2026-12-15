@@ -2067,7 +2067,12 @@ async function startSubagentModel(
               delta: {
                 role: "assistant",
                 tool_calls: Array.from({ length: taskCount }, (_, index) => ({
-                  function: {
+                  // A registered specialist is reached through its own entry, with an objective instead of instructions.
+                  function: specialistId ? {
+                    arguments: JSON.stringify({ specialistId,
+                      objective: `Inspect workspace partition ${index + 1} and summarize what is available.` }),
+                    name: "delegate_specialist",
+                  } : {
                     arguments: JSON.stringify({
                       ...(options.structuredSubagentResult ? {
                         brief: {
@@ -2089,7 +2094,6 @@ async function startSubagentModel(
                       } : {}),
                       description: taskCount === 1 ? "Inspect workspace" : `Inspect workspace ${index + 1}`,
                       prompt: `Inspect workspace partition ${index + 1} and summarize what is available.`,
-                      ...(specialistId ? { specialistId } : {}),
                       subagent_type: options.subagentType ?? "general-purpose",
                       ...(options.taskTimeoutSeconds === undefined ? {} : { timeout_seconds: options.taskTimeoutSeconds }),
                     }),
@@ -5858,8 +5862,10 @@ test("API runs one observable subagent through task and keeps nested task denied
   );
   assert.equal(subagents.response.status, 200);
   assert.equal(subagents.body.length, 1);
-  assert.equal(subagents.body[0]?.input.description, "Inspect workspace");
-  assert.equal(subagents.body[0]?.input.subagentType, "code-engineer");
+  // The specialist entry labels the task with the specialist and the objective; nothing else about the call is the lead's to set.
+  assert.equal(subagents.body[0]?.input.description, "Structure reviewer: Inspect workspace partition 1 and summarize what is available.");
+  assert.equal(subagents.body[0]?.input.prompt, "Inspect workspace partition 1 and summarize what is available.");
+  assert.equal(subagents.body[0]?.input.subagentType, "general-purpose");
   assert.equal(subagents.body[0]?.parentTurnId, parentExecutionId);
   assert.equal(subagents.body[0]?.status, "completed");
   assert.equal(subagents.body[0]?.maxTurns, DEFAULT_SUBAGENT_MAX_TURNS);

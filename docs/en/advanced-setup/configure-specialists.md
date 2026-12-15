@@ -103,7 +103,7 @@ are `model`, `reasoningEffort` (`minimal`, `low`, `medium`, `high`, `xhigh`),
 commands, argv and arbitrary environment variables are rejected. Non-native
 runtime options participate in `specialistConfigHash`; native hashes are unchanged.
 
-Ask the lead to delegate explicitly with `task(specialistId=…)`. The Specialist
+Ask the lead to delegate explicitly with `delegate_specialist(specialistId=…, objective=…)`, or with `task(specialistId=…)` where that tool is not offered. The Specialist
 uses the same conversation channel for messages, permission requests and config.
 Ask it in chat to adjust advanced settings; `configure_specialist_runtime`
 validates and applies model/reasoning to the next decision, the total wall-clock

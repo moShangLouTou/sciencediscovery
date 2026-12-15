@@ -86,9 +86,9 @@ test("Custom Specialist receives dedicated MCP and returns results through Swarm
     const lanes = ["alpha", "beta"] as const;
     const source = (lane: typeof lanes[number]) => `${marker}-${lane}`;
     const evidence = (lane: typeof lanes[number]) => source(lane).toUpperCase();
-    const task = (lane: typeof lanes[number]) => ({ name: "task", arguments: {
-      specialistId, description: `Inspect source ${lane}`, prompt: `LR_CHILD_${lane}: inspect ${source(lane)}.`,
-      max_turns: 6, timeout_seconds: 120,
+    // A registered Specialist is delegated through its own entry: an objective, with the budget left to the host.
+    const task = (lane: typeof lanes[number]) => ({ name: "delegate_specialist", arguments: {
+      specialistId, objective: `LR_CHILD_${lane}: inspect ${source(lane)}.`,
     } });
     const echoCall = (text: string) => ({ name: toolName, arguments: { text } });
     const synthesis = `Parent received both sources: [${evidence("alpha")}] and [${evidence("beta")}]`;

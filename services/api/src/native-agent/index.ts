@@ -65,6 +65,7 @@ import {
 } from "@sciencediscovery/model";
 import type { Agent, AgentEvent, AgentHistoryMessage } from "@sciencediscovery/orchestration";
 import type { PlanStore } from "@sciencediscovery/plan";
+import { SPECIALIST_DELEGATION_TOOL } from "@sciencediscovery/schema";
 import type { EvolveToolRuntime } from "@sciencediscovery/evolve";
 import {
   DEFAULT_MAX_PARALLEL_TOOL_CALLS,
@@ -398,7 +399,9 @@ export function composeSystemPrompt(
       ? { builtinSpecialists: options.specialists!.filter((specialist) => specialist.builtIn).map((specialist) => ({ description: specialist.description, name: specialist.name })) }
       : {}),
     ...(options.subagent ? { subagent: options.subagent } : {}),
-    ...(toolNames.has("task") && !options.subagent ? { subagentOrchestration: true } : {}),
+    ...((toolNames.has("task") || toolNames.has(SPECIALIST_DELEGATION_TOOL)) && !options.subagent
+      ? { subagentOrchestration: true, ...(toolNames.has(SPECIALIST_DELEGATION_TOOL) ? { specialistEntry: true } : {}) }
+      : {}),
   };
   const baseSystemPrompt = buildWorkspaceSystemPrompt(promptSkills, Boolean(options.environments), governance);
   return {

@@ -59,7 +59,7 @@ test("system prompt shows produced images by path and links produced files", () 
   assert.match(prompt, /save it as an image file such as PNG/);
   assert.match(prompt, /Declare the useful ones as artifacts/);
   assert.ok(prompt.includes(MAIN_AGENT_FILE_REFERENCE_GUIDANCE));
-  assert.equal(WORKSPACE_SYSTEM_PROMPT_VERSION, "m8.9.9");
+  assert.equal(WORKSPACE_SYSTEM_PROMPT_VERSION, "m8.10.0");
 });
 
 test("the file-reference guidance reaches the main agent, not a subagent", () => {
@@ -422,4 +422,33 @@ test("workspaceRulesForTool leaves out rules already in the fixed prompt", () =>
   assert.ok(leaving.some((rule) => rule.includes("not shell sleep")));
   assert.ok(leaving.every((rule) => !rule.includes("can notify you in a later turn")));
   assert.ok(workspaceRulesForTool("write_file").some((rule) => rule.includes("edit_file for creating or updating")));
+});
+
+test("the orchestration section names only the delegation entries the run offers", () => {
+  const taskOnly = buildWorkspaceSystemPrompt([], false, { subagentOrchestration: true });
+  assert.match(taskOnly, /Maximum 10 task calls in a single model response/);
+  assert.match(taskOnly, /A task with specialistId hands work to a specialist/);
+  assert.doesNotMatch(taskOnly, /delegate_specialist/);
+
+  const both = buildWorkspaceSystemPrompt([], false, { subagentOrchestration: true, specialistEntry: true });
+  assert.match(both, /Maximum 10 delegation calls in a single model response/);
+  assert.match(both, /Maximum 50 delegation calls for the current user request\/run/);
+  assert.match(both, /- task runs a general subagent for work you direct/);
+  assert.match(both, /- delegate_specialist hands an objective to a registered specialist/);
+  assert.match(both, /Do not add search tactics, analysis methods, source counts, review duties or deliverables/);
+  assert.doesNotMatch(both, /A task with specialistId/);
+  // One bullet per line, as the rest of the section.
+  assert.match(both, /what evidence to report\.\n- delegate_specialist hands an objective/);
+  assert.match(both, /neither the user nor the selected workflow asks for\.\n- Use a specialist when/);
+
+  // The section follows the tools the model can call, not what the deployment has.
+  const specialistOnly = buildWorkspaceSystemPrompt([], false, { subagentOrchestration: true, specialistEntry: true,
+    visibleToolNames: new Set(["delegate_specialist", "read_file"]) });
+  assert.match(specialistOnly, /<subagent_system>/);
+  assert.match(specialistOnly, /delegate_specialist hands an objective/);
+  assert.doesNotMatch(specialistOnly, /- task runs a general subagent|use a general subagent/);
+
+  const neither = buildWorkspaceSystemPrompt([], false, { subagentOrchestration: true, specialistEntry: true,
+    visibleToolNames: new Set(["read_file"]) });
+  assert.doesNotMatch(neither, /<subagent_system>/);
 });

@@ -284,8 +284,8 @@ function describeAction(action: WorkflowAction): string {
     case "verify_report": return `verify report from ${action.writerId} (host-run)`;
     case "correct_report": return `correct report from ${action.writerId} (host-run)`;
     case "dispatch": return `dispatch ${action.role} with its objective`;
-    case "plan": return "dispatch the grouping plan (engineer, analysisPhase=plan) with the analysis objective";
-    case "implement": return `implement the accepted plan (engineer, analysisPhase=implement)${action.automatic ? "; the host runs it" : ""}`;
+    case "plan": return "dispatch the grouping plan to the engineer with the analysis objective";
+    case "implement": return `implement the accepted plan (engineer)${action.automatic ? "; the host runs it" : " with an objective stating what it must produce"}`;
     case "write_report": return `dispatch ${action.role} with the report requirements; the host binds the accepted package`;
     case "review_plan": return `review grouping plan ${action.planTaskId} (host-run)`;
     case "revise_plan": return `revise grouping plan ${action.planTaskId} (host-run)`;

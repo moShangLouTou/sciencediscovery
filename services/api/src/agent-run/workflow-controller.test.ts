@@ -20,7 +20,7 @@ import { normalizePersistedSubagent } from "../store/subagents.js";
 import type { WorkflowContract, WorkflowTask } from "./workflow-contract.js";
 import { selectedWorkflowContract } from "./workflow-contract.js";
 import { automaticAction } from "./workflow-state.js";
-import { createWorkflowController, workflowRefusalGuidance, type WorkflowController, type WorkflowControllerOptions } from "./workflow-controller.js";
+import { createWorkflowController, workflowInstruction, workflowRefusalGuidance, type WorkflowController, type WorkflowControllerOptions } from "./workflow-controller.js";
 import { assessDelivery } from "./delivery-contract.js";
 
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
@@ -529,4 +529,61 @@ test("the host runs signoff and a newer artifact head invalidates the recorded a
     content: { hash: "b".repeat(64), size: 50 } });
   assert.throws(() => reportForCheck(h.store, report), /one current report/);
   assert.notEqual(h.controller.state()?.stage, "complete");
+});
+
+test("workflow instructions name the delegation entry the run offers", () => {
+  const tasks: WorkflowTask[] = [];
+  const run = async (): Promise<Subagent> => { throw new Error("no stage runs in this test"); };
+  const base = { contract: () => contract, tasks: () => tasks, getTask: () => undefined, request: "Compare the estimates", run };
+  const task = createWorkflowController(base);
+  const specialist = createWorkflowController({ ...base, delegationTool: "delegate_specialist" });
+  // The default is the entry every run offers.
+  const instruction = (report: Record<string, unknown>) => (report.next as Array<{ instruction: string }>)[0]!.instruction;
+  assert.match(instruction(task.report(task.state()!)), /^Call task with specialistId="builtin-evidence-extractor", a description, a prompt/);
+
+  const first = specialist.state()!;
+  assert.deepEqual(first.nextActions.map(action => action.kind), ["dispatch"]);
+  assert.deepEqual(specialist.report(first).next, [{ action: "dispatch", specialist_id: extractor,
+    instruction: `Call delegate_specialist with specialistId="${extractor}", an objective stating what this stage must answer or produce and the user's explicit requirements, and the required deliverables. The host delivers the finished upstream outputs unless you name other inputs.` }]);
+
+  const extraction: WorkflowTask = { id: "extract", specialistId: extractor, parentTurnId: "run", status: "completed", turnCount: 5,
+    input: { specialistId: extractor },
+    delivery: { status: "ready", files: ["data/effect_sizes.csv"], missing: [] } };
+  tasks.push(extraction);
+  const planning = specialist.state()!;
+  assert.deepEqual(planning.nextActions.map(action => action.kind), ["plan"]);
+  assert.deepEqual(specialist.report(planning).next, [{ action: "plan", specialist_id: engineer,
+    instruction: `Call delegate_specialist with specialistId="${engineer}" and an objective stating the analysis objective and constraints. The host selects the plan stage and delivers the evidence.` }]);
+  // A refusal carries the same instructions, so the lead is not sent back to a phase, a brief or a task ID.
+  const guidance = workflowRefusalGuidance(planning, "This specialist is still running.", "delegate_specialist", engineer);
+  assert.match(guidance, /The only stage\(s\) you may dispatch now: plan: Call delegate_specialist with specialistId="builtin-code-engineer" and an objective/);
+  assert.doesNotMatch(guidance, /analysisPhase|\btask\(|brief|planTaskId/);
+  assert.match(workflowInstruction({ kind: "implement", planTaskId: "plan-1", planReviewTaskId: "review-1", automatic: false }, "delegate_specialist", engineer),
+    /^Call delegate_specialist with specialistId="builtin-code-engineer" and an objective stating what the implementation must produce\. The host binds the accepted plan review: pass no inputSources\.$/);
+  assert.match(workflowInstruction({ kind: "plan" }, "delegate_specialist"), /the specialistId of the analysis engineer/);
+  // A stage the host runs reads the same for either entry.
+  assert.equal(workflowInstruction({ kind: "review_plan", planTaskId: "plan-1" }, "delegate_specialist"),
+    workflowInstruction({ kind: "review_plan", planTaskId: "plan-1" }));
+});
+
+test("a specialist delegation names no phase: the host selects the stage and binds its references", async context => {
+  const h = await harness(context);
+  // The shape delegate_specialist produces: an objective and a host-written brief, and no analysis argument.
+  const delegation = (objective: string): SubagentInput => ({ specialistId: engineer, description: `code-engineer: ${objective}`, prompt: objective,
+    brief: { goal: "Deliver the stated objective", constraints: ["Choose the method within your role"], collaborationRules: ["Report gaps"], outputRequirements: ["State the delivered paths"] } });
+  await h.put(evidence());
+  const plan = h.controller.normalize(delegation("Group the estimates by metric and comparable study conditions"));
+  assert.ok(plan.kind === "run");
+  assert.equal(plan.input.analysisPhase, "plan", "with a plan due and no phase named, the call is the plan");
+  assert.equal(plan.initiatedBy, "model");
+  for (const record of acceptedPlan()) await h.put(record);
+  const implement = h.controller.normalize({ ...delegation("Implement the approved grouping plan"), inputSources: [{ subagentId: "extract", paths: ["data/effect_sizes.csv"] }] });
+  assert.ok(implement.kind === "run");
+  assert.equal(implement.input.analysisPhase, "implement", "with an implementation due, the same call is the implementation");
+  assert.equal(implement.input.planTaskId, "plan-1");
+  assert.equal(implement.input.planReviewTaskId, "review-1");
+  assert.equal(implement.input.inputSources, undefined, "the first implementation receives the evidence the host bound to the approved plan");
+  // The lead's objective and deliverables still reach the engineer.
+  assert.equal(implement.input.prompt, "Implement the approved grouping plan");
+  assert.deepEqual(implement.input.brief?.outputRequirements, ["State the delivered paths"]);
 });

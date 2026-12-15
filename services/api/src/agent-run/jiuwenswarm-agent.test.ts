@@ -1589,6 +1589,44 @@ test("explicit jiuwenswarm mode delegates with native subagent tools, not our ta
   }
 });
 
+test("explicit jiuwenswarm mode withholds the specialist entry together with task", async () => {
+  let sent: any;
+  const adapter = await fakeAdapter(async ({ body }, response) => { sent = body; response.writeHead(200); response.end(line({ done: { finalText: "ok" } })); });
+  try {
+    await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url, subagents: "jiuwenswarm" })(withRunSubagent({
+      specialists: [{ connectorIds: [], description: "Retrieves sources.", enabledSkillIds: [], id: "builtin-literature-searcher", name: "literature-searcher" }],
+    })).execute("go");
+    // Native sub-agents replace both platform entries: neither may remain as a second way to start a child.
+    for (const name of ["task", "delegate_specialist"]) {
+      assert.equal(sent.tools.some((tool: { name: string }) => tool.name === name), false, name);
+    }
+  } finally {
+    await adapter.close();
+  }
+});
+
+test("a specialist beside task gives the model delegate_specialist and the rule for choosing between them", async () => {
+  let sent: any;
+  const adapter = await fakeAdapter(async ({ body }, response) => { sent = body; response.writeHead(200); response.end(line({ done: { finalText: "ok" } })); });
+  try {
+    await createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url })(withRunSubagent({
+      specialists: [{ connectorIds: [], description: "Retrieves sources.", enabledSkillIds: [], id: "builtin-literature-searcher", name: "literature-searcher" }],
+    })).execute("go");
+    const names = sent.tools.map((tool: { name: string }) => tool.name);
+    assert.ok(names.includes("task"));
+    assert.ok(names.includes("delegate_specialist"));
+    assert.deepEqual(Object.keys(sent.tools.find((tool: { name: string }) => tool.name === "task").inputSchema.properties).includes("specialistId"), false);
+    assert.deepEqual(sent.tools.find((tool: { name: string }) => tool.name === "delegate_specialist").inputSchema.required, ["specialistId", "objective"]);
+    assert.match(sent.systemPrompt, /<subagent_system>/);
+    assert.match(sent.systemPrompt, /Maximum 10 delegation calls in a single model response/);
+    assert.match(sent.systemPrompt, /delegate_specialist hands an objective to a registered specialist/);
+    assert.match(sent.systemPrompt, /To hand an objective to a registered specialist use delegate_specialist instead/);
+    assert.equal(sent.toolTimeoutSeconds, subagentCapableParentRunTimeoutMs() / 1000, "a specialist delegation keeps a call open as long as a task");
+  } finally {
+    await adapter.close();
+  }
+});
+
 test("default delegation uses platform task and hides the Swarm-native lifecycle", async () => {
   let sent: any;
   const adapter = await fakeAdapter(async ({ body }, response) => { sent = body; response.writeHead(200); response.end(line({ done: { finalText: "ok" } })); });
@@ -3187,8 +3225,8 @@ test("core tools are visible immediately, unknown SDK tools require discovery, a
     const factory = createJiuwenSwarmAgentFactory({ adapterUrl: adapter.url,
       modelStreamer: async (_endpoint, prompt, _history, tools) => {
         seen.push(tools.map(tool => tool.name));
-        assert.equal(prompt.includes("<subagent_system>"), tools.some(tool => tool.name === "task"),
-          "delegation procedures must follow task schema visibility");
+        assert.equal(prompt.includes("<subagent_system>"), tools.some(tool => tool.name === "task" || tool.name === "delegate_specialist"),
+          "delegation procedures must follow the delegation tools' visibility");
         const pendingTools = /<available-deferred-tools>\n(.*?)\n<\/available-deferred-tools>/s.exec(prompt)?.[1] ?? "";
         for (const name of [...deferred, ...nativeDeferred]) {
           assert.equal(pendingTools.split("\n").includes(name), !tools.some(tool => tool.name === name), name);

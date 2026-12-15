@@ -51,7 +51,7 @@ metadata:
 
 Select only the requested domains. A knowledge-only or data-only workflow is valid when explicitly requested.
 
-When supported, set `task.workflow` on the first dispatch with `skillId: "science-research-team"` and a `profiles` array. Repeat the same declaration for every task in an initial parallel batch. The host retains these stages across continuations.
+When supported, set the `workflow` argument on the first delegation with `skillId: "science-research-team"` and a `profiles` array. Repeat the same declaration for every call in an initial parallel batch. The host retains these stages across continuations.
 
 - Select `knowledge` for literature discovery and extraction.
 - Select `data` for ordinary computation or `comparative-data` for study estimates requiring independent grouping review. Never select both. Supplied comparative data needs evidence inspection only before planning, without added retrieval.

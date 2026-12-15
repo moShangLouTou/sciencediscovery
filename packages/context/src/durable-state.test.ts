@@ -101,3 +101,15 @@ test("domain contributors expose bounded structured runtime observations as data
     assert.match(String(message.content), /authority="data_only"/u);
   }
 });
+
+test("a specialist delegation is retained in the delegation channel like a task call", () => {
+  const store = new DurableContextStore();
+  store.observe(call("delegate_specialist", { specialistId: "builtin-literature-searcher", objective: "Retrieve sources" }), {
+    content: "{\"subagent_status\":\"completed\"}", isError: false,
+  }, 1);
+  store.observe(call("read_file", { path: "notes.md" }), { content: "notes", isError: false }, 2);
+  const { delegations } = store.snapshot();
+  assert.equal(delegations.length, 1);
+  assert.equal(delegations[0]?.toolName, "delegate_specialist");
+  assert.equal(delegations[0]?.status, "succeeded");
+});

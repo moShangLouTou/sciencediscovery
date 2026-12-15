@@ -2248,6 +2248,7 @@ test("subagent tools preserve structured governance inputs", async () => {
   const task = tools.find((candidate) => candidate.name === "task");
   assert.ok(task);
   const taskProperties = (task.parameters as unknown as { properties: Record<string, unknown> }).properties;
+  // With a specialist to delegate to, selecting one belongs to delegate_specialist alone.
   assert.deepEqual(Object.keys(taskProperties).toSorted(), [
     "analysisPhase",
     "brief",
@@ -2258,12 +2259,16 @@ test("subagent tools preserve structured governance inputs", async () => {
     "planReviewTaskId",
     "planTaskId",
     "prompt",
-    "specialistId",
     "subagent_type",
     "timeout_seconds",
     "tools",
     "workflow",
   ]);
+  const delegate = tools.find((candidate) => candidate.name === "delegate_specialist");
+  assert.ok(delegate);
+  const delegateProperties = (delegate.parameters as unknown as { properties: Record<string, unknown> }).properties;
+  assert.deepEqual(Object.keys(delegateProperties).toSorted(), ["deliverables", "inputPaths", "inputSources", "objective", "specialistId", "workflow"]);
+  assert.deepEqual((delegate.parameters as unknown as { required?: string[] }).required, ["specialistId", "objective"]);
   const source = { subagentId: "analysis", paths: ["results.csv"] };
   const acceptsSource = (fields: Record<string, string>) => Check(task.parameters, {
     description: "Report", prompt: "Use the analysis results", inputSources: [{ ...source, ...fields }],
@@ -2273,7 +2278,7 @@ test("subagent tools preserve structured governance inputs", async () => {
   assert.ok(acceptsSource({ snapshotFromTaskId: "judge" }));
   assert.equal(acceptsSource({ checkpointId: "saved", snapshotFromTaskId: "judge" }), false);
   assert.deepEqual(taskProperties.subagent_type, {
-    description: "Legacy preset or skill label. Use specialistId to select a specialist. Omit this label or use general or general-purpose to apply smaller explicit max_turns and timeout_seconds. Other labels retain at least the preset defaults and may match a scoped skill. An unknown label creates no role.",
+    description: "Legacy preset or skill label; it does not select a specialist. Omit this label or use general or general-purpose to apply smaller explicit max_turns and timeout_seconds. Other labels retain at least the preset defaults and may match a scoped skill. An unknown label creates no role.",
     maxLength: 80,
     minLength: 1,
     type: "string",
@@ -2292,12 +2297,14 @@ test("subagent tools preserve structured governance inputs", async () => {
     minimum: 1,
     type: "integer",
   });
-  assert.match(JSON.stringify(taskProperties.specialistId), /specialist-evidence/);
-  assert.match(JSON.stringify(taskProperties.specialistId), /specialist-code/);
-  assert.match(JSON.stringify(taskProperties.specialistId), /Reviews biomedical evidence and citation quality/);
-  assert.match(JSON.stringify(taskProperties.specialistId), /tool ceiling: mcp__pubmed__search.*cannot be widened/);
-  assert.equal(JSON.stringify(task.parameters).split("Reviews biomedical evidence and citation quality.").length - 1, 1);
+  assert.match(JSON.stringify(delegateProperties.specialistId), /specialist-evidence/);
+  assert.match(JSON.stringify(delegateProperties.specialistId), /specialist-code/);
+  assert.match(JSON.stringify(delegateProperties.specialistId), /Reviews biomedical evidence and citation quality/);
+  assert.match(JSON.stringify(delegateProperties.specialistId), /tool ceiling: mcp__pubmed__search.*cannot be widened/);
+  // The catalog is listed once, in the entry that selects a specialist.
+  assert.equal(JSON.stringify([task.parameters, delegate.parameters]).split("Reviews biomedical evidence and citation quality.").length - 1, 1);
   assert.doesNotMatch(task.description, /Available specialists|specialist-code|specialist-evidence/);
+  assert.doesNotMatch(delegate.description, /Available specialists|specialist-code|specialist-evidence/);
   assert.match(task.description, /wait for its terminal result/);
   assert.match(task.description, /artifact ID\/version/);
   assert.match(JSON.stringify(taskProperties.prompt), /description never substitutes for prompt/);
@@ -2334,12 +2341,11 @@ test("subagent tools preserve structured governance inputs", async () => {
     tools: [],
     max_turns: 900,
     prompt: "Read the inputs, run method A, and summarize the result.",
-    specialistId: "specialist-evidence",
     subagent_type: "method-a-worker",
     timeout_seconds: 12_000,
   });
   assert.equal(subagentDescription, "Compare method A");
-  assert.equal(subagentSpecialistId, "specialist-evidence");
+  assert.equal(subagentSpecialistId, undefined, "task no longer selects a specialist when delegate_specialist is offered");
   assert.equal(subagentMaxTurns, 900);
   assert.equal(subagentTimeoutSeconds, 12_000);
   assert.equal((result.details as { subagent: Subagent }).subagent.input.analysisPhase, "implement");

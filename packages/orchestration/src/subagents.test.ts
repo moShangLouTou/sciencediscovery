@@ -32,7 +32,8 @@ test("general-purpose preset inherits tools, denies nesting, and matches the run
 
   assert.equal(config.name, "general-purpose");
   assert.equal(config.tools, null);
-  assert.deepEqual(config.disallowedTools, ["task", "propose_remote_job"]);
+  // Neither delegation entry reaches a child, so a specialist cannot delegate in turn.
+  assert.deepEqual(config.disallowedTools, ["task", "delegate_specialist", "propose_remote_job"]);
   assert.equal(config.timeoutSeconds, DEFAULT_SUBAGENT_TIMEOUT_SECONDS);
   assert.equal(config.maxTurns, DEFAULT_SUBAGENT_MAX_TURNS);
   assert.deepEqual(listSubagentPresets(), [GENERAL_PURPOSE_SUBAGENT]);
@@ -96,5 +97,5 @@ test("subagent tool restrictions distinguish omission, null and an empty allowli
   assert.equal(resolveSubagentConfig({ ...input, tools: null }).tools, null);
   assert.deepEqual(resolveSubagentConfig({ ...input, tools: [] }).tools, []);
   assert.deepEqual(resolveSubagentConfig({ ...input, tools: ["read_file"] }).tools, ["read_file"]);
-  assert.deepEqual(resolveSubagentConfig({ ...input, tools: null }).disallowedTools, ["task", "propose_remote_job"]);
+  assert.deepEqual(resolveSubagentConfig({ ...input, tools: null }).disallowedTools, ["task", "delegate_specialist", "propose_remote_job"]);
 });

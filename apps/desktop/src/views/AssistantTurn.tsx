@@ -18,6 +18,7 @@ import { Markdown } from "../Markdown.js";
 import { formatBytes } from "../app/format-bytes.js";
 import type { ApiClient } from "../api/client.js";
 import type { ToolDetail } from "../app/tool-io.js";
+import { isDelegationToolName } from "@sciencediscovery/schema";
 import { isRetryableRunFailure } from "../run-failure.js";
 import { RunFailureCard } from "./RunFailureCard.js";
 import { waitSeconds } from "../permission-summary.js";
@@ -241,7 +242,8 @@ function SubagentLine({ onOpen, subagent }: { onOpen?: (id: string) => void; sub
 const DELEGATION_TOOL_PREFIX = "subagent_";
 
 function isDelegationTool(name: string): boolean {
-  return name === "task" || name.startsWith(DELEGATION_TOOL_PREFIX);
+  // `task`, `delegate_specialist` and the child-management tools are all drawn as the subagent line.
+  return isDelegationToolName(name) || name.startsWith(DELEGATION_TOOL_PREFIX);
 }
 
 /**

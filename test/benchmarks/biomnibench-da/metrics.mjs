@@ -14,7 +14,7 @@ export function teamWorkflowEvidence(children, records, backend, skillId) {
   const successful = traces.filter(event => event.type === 'tool.completed' && event.trace.status === 'completed')
     .map(event => event.trace);
   const reviews = completed('builtin-result-evaluator').filter(child => {
-    const receipt = successful.find(trace => trace.name === 'task' &&
+    const receipt = successful.find(trace => ['task', 'delegate_specialist'].includes(trace.name) &&
       trace.details?.summary?.id === child.id && trace.details.summary.status === 'completed');
     const decision = child.structuredResult ?? receipt?.details.summary.finalText ??
       child.steps?.filter(step => step.kind === 'assistant').at(-1)?.content;

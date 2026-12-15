@@ -14,9 +14,9 @@ export async function ideaTreeModel(options: { pauseDesign?: boolean } = {}) {
   const errors: string[] = [];
   const candidate = "candidate-A: Fe-N-C catalyst";
   const mutate = (params: object) => ({ tree_id: treeId, expected_revision: revision, idempotency_key: `journey-${generation}-${step}`, ...params });
-  const delegate = (role: string, prompt: string) => ({ tool: "task", args: {
-    description: `Idea Tree ${role}`, prompt, specialistId: `builtin-${role}`,
-    subagent_type: "general-purpose", timeout_seconds: 60,
+  // The Idea Tree roles are registered Specialists, so each is delegated through the specialist entry.
+  const delegate = (role: string, prompt: string) => ({ tool: "delegate_specialist", args: {
+    specialistId: `builtin-${role}`, objective: prompt,
   } });
   let steps = [
     () => ({ tool: "tree_create", args: { idempotency_key: "journey-create", max_depth: 2, max_nodes: 8, max_search_rounds: 2, objective: "Compare catalyst hypotheses", root_hypothesis: "Catalyst research" } }),

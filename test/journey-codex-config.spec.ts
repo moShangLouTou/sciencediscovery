@@ -33,7 +33,7 @@ test.describe("Codex specialist configuration", { tag: ["@fixture:standard", "@i
     const created = await page.request.post(`${apiBaseUrl()}/api/specialists`, { headers, data: { name: `Codex ${Date.now()}`, description: "Coding runtime", instructions: "Solve the task", runtime: { kind: runtime } } });
     expect(created.ok()).toBeTruthy();
     const specialist = await created.json();
-    const stub = await scriptedModel([{ tool: "task", arguments: { description: "Codex work", prompt: "Produce a result", specialistId: specialist.id } }, { text: "Delegation ended." }]);
+    const stub = await scriptedModel([{ tool: "delegate_specialist", arguments: { specialistId: specialist.id, objective: "Produce a result" } }, { text: "Delegation ended." }]);
     const fixture = await createProjectAndSession(page, { projectName: `Codex config ${Date.now()}`, sessionTitle: "Codex setup", approvalMode: "always_allow", model: { ...stub, name: `Lead ${Date.now()}` } });
     let child: { id: string; runtimeInput: { id: string; state: string }; status: string };
     try {

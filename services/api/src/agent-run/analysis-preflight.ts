@@ -123,11 +123,16 @@ function acceptedReviewReferences(input: SubagentInput, contract: WorkflowContra
   return references.length ? ` Reuse an existing accepted review with these exact arguments: ${JSON.stringify(references.slice(-3))}. Do not recreate or re-review the same plan.` : "";
 }
 
+/** The limits of a read-only phase. A delegation's own constraints are kept as well; they never lift these. */
+const READ_ONLY_CONSTRAINTS: readonly string[] = [
+  "Read only the delivered evidence. Do not implement or execute the analysis, edit files, or search for additional literature.",
+  "Keep different exposures, units, populations and time horizons separate. Do not invent comparability to obtain statistics.",
+];
+
 function readOnlyBrief(phase: string, schema: JsonSchema, original?: SubagentBrief): SubagentBrief {
   return { goal: original?.goal ?? `Complete the ${phase} before full analysis implementation`,
     ...(original?.inputRequirements ? { inputRequirements: [...original.inputRequirements] } : {}),
-    constraints: original?.constraints ?? ["Read only the delivered evidence. Do not implement or execute the analysis, edit files, or search for additional literature.",
-      "Keep different exposures, units, populations and time horizons separate. Do not invent comparability to obtain statistics."],
+    constraints: [...READ_ONLY_CONSTRAINTS, ...(original?.constraints ?? [])].slice(0, 20),
     collaborationRules: original?.collaborationRules ?? ["Return ONLY a single raw JSON object matching outputJsonSchema (no prose, markdown fences, or extra keys); report uncertainty and evidence gaps inside the schema fields."],
     outputRequirements: ["Read-only preflight phase: return ONLY a single raw JSON object matching outputJsonSchema with no extra keys, prose, or markdown fences. Do not write plan files, implement code, edit files, run scripts, search literature, or declare artifacts, even if other prompt text mentions them."], outputJsonSchema: structuredClone(schema) };
 }
