@@ -57,6 +57,21 @@ and recording a blocked result when that preparation is missing. The real
 counterpart is the separate `e2e.desktop-real` entry, so real evidence can
 never be counted as mock evidence.
 
+## Native platform journeys
+
+`native-*.spec.ts` and `macos-*.spec.ts` drive the real Electron shell
+(`application`) on the platform each was written for, against a real local API
+and a JiuwenSwarm instance. Only the model protocol is a local stub. Each suite
+has its own Playwright configuration: `native.config.ts` runs on Windows and
+`macos.config.ts` on macOS.
+
+Nightly runs both on GitHub-hosted runners through
+`.github/workflows/desktop-native-e2e.yml`: every Windows case, and the macOS
+cases that need no Accessibility permission. The two macOS journeys that click
+menus and dialog buttons through System Events still need a self-hosted host.
+[`.ci/manual-desktop-tests.md`](../../../.ci/manual-desktop-tests.md) lists what
+runs where, and how to run a mode by hand.
+
 ## Specs
 
 | File | Journey |

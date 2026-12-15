@@ -321,7 +321,7 @@ test('Nightly and Release call all external ST groups outside the PR and merge q
   // match would keep passing while the report's own dependency went stale.
   const report = nightly.slice(nightly.indexOf('\n  report:\n'));
   assert.ok(report.startsWith('\n  report:\n'), 'the report job is missing from nightly.yml');
-  assert.match(report, /^    needs: \[guard, stamp, gate, st-external, publish-gitcode\]$/m);
+  assert.match(report, /^    needs: \[guard, stamp, gate, st-external, desktop-native, publish-gitcode\]$/m);
   assert.match(report, /EXTERNAL_ST_RESULT: \$\{\{ needs\.st-external\.result \}\}/);
   assert.match(report, /\[\[ "\$\{RESULT\}" == "success" && "\$\{EXTERNAL_ST_RESULT\}" == "success" \]\]/);
 });
