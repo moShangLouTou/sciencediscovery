@@ -2378,7 +2378,8 @@ async function executeAgentRun(
             () => evidenceConflict(versions, subagentWorkspaceRoot, references),
             // Turns of this leg, which is the budget the turn check below enforces.
             () => ({ used: subagent.turnCount - startingTurn, total: subagentProfile.budget.maxModelTurns,
-              elapsedMs: Date.now() - deadlineStarted, shareMs }));
+              elapsedMs: Date.now() - deadlineStarted, shareMs }),
+            () => workspaceOutputFiles(versions, subagentWorkspaceRoot));
           const subagentSnapshots = scopeRuntimeSkills(skillCatalog.resolve(subagentSkillIds), "subagent");
           const subagentSkillPackagesRoot = subagentSnapshots.length
             ? store.skillPackagesPath(sessionId, skillPackageSetHash(subagentSnapshots))

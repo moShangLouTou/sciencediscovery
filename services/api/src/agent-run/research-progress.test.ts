@@ -27,17 +27,17 @@ function leg(total: number, role: string) {
   return { async after(spent: number) { state.used = spent; progress.observe(tool("list_files")); return progress.take(); } };
 }
 
-test("the turn budget asks in turn for saved results, the output files and the final result, once each", async () => {
+test("each tool result renews the current delivery instruction until the leg ends", async () => {
   const run = leg(60, searcher);
   assert.equal(await run.after(28), undefined, "29 of 60 turns is still the first half");
   assert.match(await run.after(29) ?? "", /^Turn budget: 30 of 60 model turns used\. Check what is already saved/);
-  assert.equal(await run.after(40), undefined);
+  assert.match(await run.after(40) ?? "", /Check what is already saved/);
   assert.match(await run.after(41) ?? "", /^Turn budget: 42 of 60 model turns used\. Write the requested output files now/);
-  assert.equal(await run.after(49), undefined);
-  assert.match(await run.after(50) ?? "", /^Turn budget: 51 of 60 model turns used, 9 remaining\. Start no new searches or fetches\./);
-  assert.equal(await run.after(55), undefined);
-  assert.match(await run.after(56) ?? "", /^Turn budget: 57 of 60 model turns used, 3 remaining\. Finish with your final result/);
-  assert.equal(await run.after(59), undefined, "nothing is repeated once the last band was announced");
+  assert.match(await run.after(49) ?? "", /Write the requested output files now/);
+  assert.match(await run.after(50) ?? "", /^Turn budget: 51 of 60 model turns used\. Start no new searches or fetches\./);
+  assert.match(await run.after(55) ?? "", /Start no new searches/);
+  assert.match(await run.after(56) ?? "", /^Turn budget: 57 of 60 model turns used\. Finish with your final result/);
+  assert.match(await run.after(59) ?? "", /Do not call any more tools/);
 });
 
 test("a delivery resume gets the same steps on its own 20-turn budget", async () => {
@@ -47,24 +47,24 @@ test("a delivery resume gets the same steps on its own 20-turn budget", async ()
   assert.match(await run.after(13) ?? "", /14 of 20.*Write the requested output files now/);
   assert.match(await run.after(16) ?? "", /17 of 20.*Start no new searches or fetches/);
   assert.match(await run.after(18) ?? "", /19 of 20.*Finish with your final result/);
-  assert.equal(await run.after(19), undefined);
+  assert.match(await run.after(19) ?? "", /Do not call any more tools/);
 });
 
 test("a leg that crosses several bands between two tool results is told the latest step only", async () => {
   const run = leg(60, engineer);
   assert.match(await run.after(54) ?? "", /55 of 60.*Start no new analysis steps/, "an engineer is not told to stop searching");
-  assert.match(await run.after(59) ?? "", /60 of 60 model turns used, 0 remaining\./);
+  assert.match(await run.after(59) ?? "", /60 of 60 model turns used\. Finish with your final result/);
 });
 
-test("publication ends the budget hints, which precede a suggestion that was already waiting", async () => {
+test("publication ends persistent hints and the initial saving reminder preserves queued suggestions", async () => {
   let used = 0;
   const progress = researchProgress(contract, searcher, input, undefined, undefined, () => ({ used, total: 60 }));
   assert.ok(progress);
   progress.observe(tool("mcp__index__search", { records: Array.from({ length: 5 }, (_, i) => ({ identifier: String(i) })) }));
   used = 29;
   progress.observe(tool("read_file"));
-  assert.match(await progress.take() ?? "", /^Turn budget: 30 of 60/);
-  assert.match(await progress.take() ?? "", /Candidate count alone/);
+  assert.match(await progress.take() ?? "", /^Turn budget: 30 of 60.*Candidate count alone/);
+  assert.doesNotMatch(await progress.take() ?? "", /Candidate count alone/);
   progress.observe(tool("declare_artifact"));
   used = 56;
   progress.observe(tool("read_file"));
@@ -182,8 +182,70 @@ test("a slow stage starts delivery before its turn limit and keeps going after t
   assert.ok(progress);
   progress.observe(tool("declare_artifact", {}, { path: "code.py" }));
   assert.match(await progress.take() ?? "", /time allowance.*Write the requested output files/);
-  assert.equal(await progress.take(), undefined);
+  assert.match(await progress.take() ?? "", /time allowance.*Write the requested output files/);
   clock.elapsedMs = 900;
   progress.observe(tool("declare_artifact", {}, { path: "results.json" }));
   assert.equal(await progress.take(), undefined);
+});
+
+test("a slow search stays in closeout after a failed tool and cannot spend a fresh allowance on scripts", async () => {
+  const clock = { used: 46, total: 80, elapsedMs: 850, shareMs: 1000 };
+  const progress = researchProgress(contract, searcher, input, undefined, undefined, () => clock);
+  assert.ok(progress);
+  progress.observe(tool("execution_status"));
+  assert.match(await progress.take() ?? "", /Start no new searches.*sandbox network.*scripts/);
+  clock.elapsedMs = 960;
+  clock.used = 47;
+  progress.observe(tool("execution_logs"));
+  const first = await progress.take();
+  assert.match(first ?? "", /time allowance.*Finish with your final result.*at most 2/);
+  assert.doesNotMatch(first ?? "", /32 remaining|of 80/);
+  assert.equal(await progress.take(), first, "a gateway retry costs no extra repair turn");
+  clock.used++;
+  progress.observe({ ...tool("execution_logs"), status: "failed" });
+  assert.match(await progress.take() ?? "", /at most 1/);
+  for (const used of [49, 55, 67, 75]) {
+    clock.used = used;
+    progress.observe(tool("request_sandbox_network"));
+    assert.match(await progress.take() ?? "", /Do not call any more tools/);
+  }
+});
+
+test("extraction requires its declared package, not notes, an empty file or a successful script", async () => {
+  const outputs = new Map([[extractor, { "evidence.json": "observations" }]]);
+  const clock = { used: 55, total: 80 };
+  let snapshots = 0;
+  let bytes = 0;
+  const progress = researchProgress({ ...contract, outputs }, extractor, input, undefined, undefined, () => clock,
+    async () => { snapshots++; return new Map([["work/digest.txt", 500], ["evidence.json", bytes]]); });
+  assert.ok(progress);
+  progress.observe(tool("run_shell", { exitCode: 0, createdFiles: ["work/digest.txt"] }));
+  assert.match(await progress.take() ?? "", /Write the requested output files now.*Missing.*evidence.json/);
+  clock.used++;
+  progress.observe(tool("read_file"));
+  assert.match(await progress.take() ?? "", /Missing.*evidence.json/);
+  assert.equal(snapshots, 1);
+  bytes = 120;
+  clock.used++;
+  progress.observe(tool("run_shell", { exitCode: 0, modifiedFiles: ["evidence.json"] }));
+  assert.match(await progress.take() ?? "", /Start no new searches.*Required files are present/);
+  assert.equal(snapshots, 2);
+  clock.used = 75;
+  progress.observe(tool("write_file", {}, { path: "evidence.json", content: '{"observations":[]}' }));
+  assert.match(await progress.take() ?? "", /Do not call any more tools.*Required files are present/);
+});
+
+test("a nonempty search file prompts immediate handoff when time runs out, even after an MCP suggestion", async () => {
+  const outputs = new Map([[searcher, { "literature_sources.json": "sources" }]]);
+  const clock = { used: 47, total: 80, elapsedMs: 970, shareMs: 1000 };
+  const progress = researchProgress({ ...contract, outputs }, searcher, input, undefined, undefined, () => clock,
+    async () => new Map([["literature_sources.json", 1024]]));
+  assert.ok(progress);
+  progress.observe(tool("mcp__index__search", { records: Array.from({ length: 5 }, (_, i) => ({ identifier: String(i) })) }));
+  const result = await progress.take();
+  assert.match(result ?? "", /Do not call any more tools/);
+  assert.doesNotMatch(result ?? "", /Candidate count|remaining|more tool turns/);
+  clock.used = 55;
+  progress.observe(tool("request_sandbox_network"));
+  assert.match(await progress.take() ?? "", /Do not call any more tools/);
 });

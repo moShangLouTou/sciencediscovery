@@ -116,16 +116,10 @@ export async function assertPlanningEvidence(versions: VersionStore, handoff: Su
   }
 }
 
-/**
- * Share of a leg's model turns, in percent, at which the host asks for the next step toward delivery.
- * Each is said once. These are starting values: calibrate them on real runs.
- */
-const DELIVERY_BANDS: ReadonlyArray<{ at: number; hint: (turns: { used: number; left: number; total: number }, fresh: string) => string }> = [
-  { at: 50, hint: ({ used, total }) => `Turn budget: ${used} of ${total} model turns used. Check what is already saved in the workspace. Results that exist only in this conversation are lost if the task ends, so write them to the requested output files as you verify them.` },
-  { at: 70, hint: ({ used, total }) => `Turn budget: ${used} of ${total} model turns used. Write the requested output files now from the results at hand, then extend them only for a gap you can name.` },
-  { at: 85, hint: ({ used, left, total }, fresh) => `Turn budget: ${used} of ${total} model turns used, ${left} remaining. Start no new ${fresh}. Check that every requested output file exists and is complete enough to hand over.` },
-  { at: 95, hint: ({ used, left, total }) => `Turn budget: ${used} of ${total} model turns used, ${left} remaining. Finish with your final result: the files delivered, what is missing and the questions still open. Report an incomplete package as incomplete.` },
-];
+// Gateway hints live for one request. Recompute both budgets on every eligible request.
+function deliveryPhase(ratio: number) {
+  return ratio >= 0.95 ? 95 : ratio >= 0.85 ? 85 : ratio >= 0.70 ? 70 : ratio >= 0.50 ? 50 : 0;
+}
 
 /**
  * One execution-local state machine. Milestones are suggestions, never tool restrictions or proof of correctness.
@@ -133,7 +127,8 @@ const DELIVERY_BANDS: ReadonlyArray<{ at: number; hint: (turns: { used: number; 
  */
 export function researchProgress(contract: WorkflowContract | undefined, role: string | undefined,
   input: SubagentInput, check?: ReturnType<typeof evidenceIndex>, recheck?: () => Promise<string | undefined>,
-  budget?: () => { used: number; total: number; elapsedMs?: number; shareMs?: number }) {
+  budget?: () => { used: number; total: number; elapsedMs?: number; shareMs?: number },
+  outputFiles?: () => Promise<ReadonlyMap<string, number>>) {
   if (!role || !contract?.required.includes(role) || input.analysisPhase === "plan" || input.analysisPhase === "review-plan") return;
   const search = role === "builtin-literature-searcher";
   const extract = role === "builtin-evidence-extractor";
@@ -149,25 +144,55 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
   let changed = false;
   /** Turns spent when the latest tool result arrived. */
   let spent = 0;
-  /** The highest delivery band already announced. */
-  let announced = -1;
+  let finalTurn: number | undefined;
+  let checkedPhase = 0;
+  let saved: ReadonlyMap<string, number> | undefined;
   function suggest(key: string, message: string) {
     if (!sent.has(key) && !published) messages.set(key, message);
   }
-  /** The delivery step due for the turn the model is about to take. A leg that crossed several bands at once is told the latest. */
-  function deliveryBand() {
-    if (!budget || published) return;
+  async function deliveryBand(suggestion?: string) {
+    if (!budget || published) return suggestion;
     const { total, elapsedMs, shareMs } = budget();
-    if (!(total > 0)) return;
+    if (!(total > 0)) return suggestion;
     const used = spent + 1;
-    // A slow connector can consume a stage's share long before the turn cap. This is a soft
-    // allowance only. The workflow deadline, unlike a stage share, is a hard limit.
-    const timeRatio = shareMs && elapsedMs ? elapsedMs / shareMs : 0;
-    const index = DELIVERY_BANDS.findLastIndex(band => Math.max(used / total, timeRatio) * 100 >= band.at);
-    if (index <= announced) return;
-    announced = index;
-    const notice = timeRatio > used / total ? "The time allowance for this stage is running down. Reserve time for downstream work. " : "";
-    return notice + DELIVERY_BANDS[index]!.hint({ used, left: Math.max(0, total - used), total }, search || extract ? "searches or fetches" : "analysis steps");
+    const turns = deliveryPhase(used / total);
+    const time = deliveryPhase(shareMs && elapsedMs ? elapsedMs / shareMs : 0);
+    const phase = Math.max(turns, time);
+    if (!phase) return suggestion;
+    // A slow connector can use up the stage allowance with many turns still on the clock.
+    const notice = time > turns ? "The time allowance for this stage is running down. Reserve time for downstream work. "
+      : `Turn budget: ${used} of ${total} model turns used. `;
+    if (phase === 50) {
+      const save = "Check what is already saved. Save verified results incrementally in the requested files.";
+      return notice + save + (suggestion ? ` ${suggestion}` : "");
+    }
+
+    // Snapshot once per phase and after relevant writes, never on every read or model retry.
+    if (outputFiles && pendingPublications.size && checkedPhase !== phase) {
+      saved = await outputFiles().catch(() => undefined);
+      checkedPhase = phase;
+    }
+    const snapshot = saved;
+    const missing = snapshot && [...pendingPublications].filter(path => !snapshot.get(path));
+    const status = !missing ? "" : missing.length
+      ? ` Missing or empty required files: ${JSON.stringify(missing)}.`
+      : " Required files are present.";
+    const stop = search || extract
+      ? "Start no new searches or fetches. This includes MCP, web, sandbox network requests and scripts run through shell or Python."
+      : "Start no new analysis steps.";
+    if (phase === 70) {
+      if (missing?.length === 0) return notice + stop + status + " Report gaps and finish unless a concrete defect needs repair.";
+      return notice + "Write the requested output files now from verified results. Your next action must save the deliverables. Document gaps instead of expanding scope." + status;
+    }
+    if (phase === 85) return notice + stop + " Only save existing results or repair a specific delivery defect." + status;
+
+    finalTurn ??= used;
+    const repairs = Math.min(total - used, 2 - (used - finalTurn));
+    if (repairs > 0 && missing?.length !== 0) {
+      return notice + "Finish with your final result. " + stop + status
+        + ` Only if needed to save existing results, use at most ${repairs} more tool turns. Otherwise return the final result now.`;
+    }
+    return notice + "Finish with your final result now. Do not call any more tools. List delivered files and honestly report missing outputs and gaps." + status;
   }
   return {
     observe(step: SubagentStep) {
@@ -207,6 +232,8 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
         suggest("checkpoint", "Checkpoint saved. Confirm the required files, summary and validation agree. Publish remaining requested artifacts and finish unless a specific check fails.");
       }
       const modified = successful && Array.isArray(detail.modifiedFiles) ? detail.modifiedFiles : [];
+      const writes = name === "write_file" || name === "edit_file" ? [step.args?.path] : [...files, ...modified];
+      if (writes.some(path => typeof path === "string" && pendingPublications.has(path.replace(/^\.\//, "")))) checkedPhase = 0;
       if (extract && check && (name === "edit_file" && typeof step.args?.path === "string" && /\.json$/i.test(step.args.path)
         || [...files, ...modified].some(path => typeof path === "string" && /\.json$/i.test(path)))) changed = true;
       if ((search || extract) && name === "write_file" && typeof step.args?.path === "string") {
@@ -231,16 +258,14 @@ export function researchProgress(contract: WorkflowContract | undefined, role: s
         const conflict = await recheck();
         if (conflict) return conflict;
       }
-      // A reported conflict concerns correctness and stays ahead of the delivery schedule.
-      if (!messages.has("conflict")) {
-        const due = deliveryBand();
-        if (due) return due;
-      }
+      // Keep correctness warnings ahead of delivery. Never invite more exploration during closeout.
       const next = messages.entries().next().value;
-      if (!next) return;
-      messages.delete(next[0]);
-      sent.add(next[0]);
-      return next[1];
+      if (!next) return deliveryBand();
+      const [key, message] = next;
+      messages.delete(key);
+      sent.add(key);
+      if (key === "conflict" || key === "syntax") return message;
+      return deliveryBand(message);
     },
   };
 }
