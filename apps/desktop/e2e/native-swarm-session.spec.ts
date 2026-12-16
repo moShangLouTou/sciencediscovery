@@ -92,12 +92,12 @@ async function openSession(app: ElectronApplication, title: string) {
   return page;
 }
 
+// The sidebar marks the open session's row, whichever view the main area shows: a session without messages opens on the welcome view, which has no task header.
+const openSessionRow = (page: Page, title: string) => page.locator(".side-row.side-sub.is-active .side-session").filter({ hasText: title });
+
 async function selectSession(page: Page, title: string) {
   const heading = page.locator(".task-head-title");
-  // A session without messages opens on the welcome view, which has no task header: there the composer strip names the open session instead.
-  const strip = page.locator(".composer-strip-project .composer-strip-label");
-  const active = async () => (await heading.isVisible() && await heading.textContent() === title)
-    || (await strip.isVisible() && (await strip.textContent())?.trim() === title);
+  const active = async () => (await heading.isVisible() && await heading.textContent() === title) || await openSessionRow(page, title).isVisible();
   const row = page.locator(".side-session").filter({ hasText: title });
   await expect.poll(async () => await active() || await row.isVisible()).toBe(true);
   if (!await active()) await row.click();
@@ -177,6 +177,7 @@ test("Windows Electron reopens the live Swarm run after restarting and preserves
     await expect.poll(() => native.renderer(() => {
       const title = "Native reopened Swarm session";
       if (document.querySelector(".task-head-title")?.textContent === title) return true;
+      if (document.querySelector(".side-row.side-sub.is-active .side-session-name")?.textContent === title) return true;
       const row = [...document.querySelectorAll<HTMLElement>(".side-session")].find(item => item.textContent?.includes(title));
       row?.click();
       return false;
@@ -376,7 +377,7 @@ test("Windows keeps an in-flight Swarm research archive associated with its orig
     await expect.poll(() => exportHistory(native.app), { timeout: 30_000 }).toEqual([
       expect.objectContaining({ filename: "original-instrument-calibration.sdresearch", sessionId: id, sessionTitle: title }),
     ]);
-    await expect(page.locator(".task-head-title")).toHaveText(otherTitle);
+    await expect(openSessionRow(page, otherTitle)).toBeVisible();
     await restoredFromFile(product, await readFile(path), prompt);
   } finally {
     release();
@@ -459,7 +460,7 @@ test("switching Windows Desktop sessions keeps the in-flight Swarm result attach
     product.protocol.release();
     await expect.poll(async () => (await runs(product, left)).map(run => [run.id, run.status]), { timeout: 45_000 })
       .toEqual([[requireValue(original, "original").id, "completed"]]);
-    await expect(page.locator(".task-head-title")).toHaveText(rightTitle);
+    await expect(openSessionRow(page, rightTitle)).toBeVisible();
     await expect(page.getByText("Owned partial answer. Owned final answer.", { exact: true })).toHaveCount(0);
     const rightPrompt = "Run a separate calibration on the right instrument.";
     await send(page, rightPrompt);
@@ -607,12 +608,13 @@ test("a crashed Windows renderer records the failure and reloads the same in-fli
         (() => {
           const name = ${JSON.stringify(sessionTitle)};
           if (document.querySelector('.task-head-title')?.textContent === name) return;
+          if (document.querySelector('.side-row.side-sub.is-active .side-session-name')?.textContent === name) return;
           const row = [...document.querySelectorAll('.side-session')].find(item => item.querySelector('.side-session-name')?.textContent === name);
           if (row instanceof HTMLElement) row.click();
         })()
       `);
     }, title);
-    await expect.poll(() => native.renderer(() => document.querySelector(".task-head-title")?.textContent)).toBe(title);
+    await expect.poll(() => native.renderer(() => document.querySelector(".side-row.side-sub.is-active .side-session-name")?.textContent)).toBe(title);
     await expect.poll(() => native.renderer(() => [...document.querySelectorAll("button")].some(button => button.getAttribute("aria-label") === "Stop"))).toBe(true);
     expect(await native.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.id)).toBe(windowId);
     product.protocol.release();

@@ -113,6 +113,8 @@ const tag = ["@category:st", "@status:external", "@isolation:global", "@os:windo
 const composer = (page: Page) => page.locator("#composer-textarea");
 const banner = (page: Page) => page.locator(".jw-banner");
 const send = (page: Page) => page.getByRole("button", { name: "Send", exact: true });
+// The sidebar marks the open session's row, whichever view the main area shows: a session without messages opens on the welcome view, which has no task header.
+const openSessionRow = (page: Page, title: string) => page.locator(".side-row.side-sub.is-active .side-session").filter({ hasText: title });
 
 async function openSession(page: Page, product: Product, name: string) {
   const created = await product.api("/api/projects", { name });
@@ -125,11 +127,7 @@ async function openSession(page: Page, product: Product, name: string) {
   });
   await page.reload();
   await page.locator(".side-session-name").filter({ hasText: name }).click();
-  // A session without messages opens on the welcome view, which has no task header: there the composer strip names the open session instead.
-  const heading = page.locator(".task-head-title");
-  const strip = page.locator(".composer-strip-project .composer-strip-label");
-  await expect.poll(async () => (await heading.isVisible() && await heading.textContent() === name)
-    || (await strip.isVisible() && (await strip.textContent())?.trim() === name)).toBe(true);
+  await expect(openSessionRow(page, name)).toBeVisible();
   return id;
 }
 
@@ -168,7 +166,7 @@ test("Windows Electron keeps a reloaded renderer gated through invalid adapter J
   await expect(composer(page)).toBeDisabled();
   readinessRelay.mode = "offline";
   await page.reload();
-  await expect(page.locator(".task-head-title")).toHaveText("Renderer reload while Swarm starts");
+  await expect(openSessionRow(page, "Renderer reload while Swarm starts")).toBeVisible();
   await expect.poll(() => readinessRelay.probes.some(row => row.mode === "offline" && row.status === 200)).toBe(true);
   await expect(banner(page)).toBeVisible();
   await expect(composer(page)).toBeDisabled();
@@ -183,7 +181,7 @@ test("the Windows preload returns the last real Swarm verdict after a renderer r
   await sendOwned(page, product, id, "Complete the first turn after the readiness poll.");
   const attempts = readinessRelay.probes.length;
   await page.reload();
-  await expect(page.locator(".task-head-title")).toHaveText("Retained Electron readiness verdict");
+  await expect(openSessionRow(page, "Retained Electron readiness verdict")).toBeVisible();
   const latest = await page.evaluate(() => (window as unknown as { sdShell: { getJiuwenState: () => Promise<{ ready: boolean }> } }).sdShell.getJiuwenState());
   expect(latest).toEqual({ ready: true });
   await sendOwned(page, product, id, "Complete a second turn from the retained preload verdict.");

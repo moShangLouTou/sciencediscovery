@@ -122,45 +122,6 @@ jobs:
           node .e2e/node_modules/playwright/cli.js install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # The window-state journeys expect the shell's own sizes, such as a
-      # 1440x900 default. A hosted Windows session has a 1024x768 display and
-      # the shell clamps the window to it. The job asks for a larger mode
-      # first; the session may refuse, so the step reports what it got and
-      # never fails the job.
-      - name: Try to enlarge the session display
-        continue-on-error: true
-        run: |
-          Add-Type -AssemblyName System.Windows.Forms
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class Display {
-            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
-            public struct DEVMODE {
-              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
-              public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
-              public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
-              public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
-              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
-              public short dmLogPixels;
-              public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
-              public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
-            }
-            [DllImport("user32.dll", CharSet = CharSet.Ansi)]
-            public static extern int ChangeDisplaySettings(ref DEVMODE devMode, int flags);
-          }
-          '@
-          $mode = New-Object Display+DEVMODE
-          $mode.dmSize = [short][System.Runtime.InteropServices.Marshal]::SizeOf([type][Display+DEVMODE])
-          $mode.dmPelsWidth = 1920
-          $mode.dmPelsHeight = 1080
-          $mode.dmFields = 0x180000
-          $before = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          Write-Host "session display before: $($before.Width)x$($before.Height)"
-          $change = [Display]::ChangeDisplaySettings([ref]$mode, 0)
-          $after = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          Write-Host "ChangeDisplaySettings returned $change (0 means changed); session display after: $($after.Width)x$($after.Height)"
-
       - name: Run the native Windows Desktop journeys
         run: node .ci/run-desktop-e2e.mjs round2-native
 
