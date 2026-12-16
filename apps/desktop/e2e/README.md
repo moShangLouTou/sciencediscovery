@@ -65,6 +65,14 @@ and a JiuwenSwarm instance. Only the model protocol is a local stub. Each suite
 has its own Playwright configuration: `native.config.ts` runs on Windows and
 `macos.config.ts` on macOS.
 
+Both configurations run their whole selection in one worker, and the
+worker-scoped product stack in `system-fixture.ts` serves every journey in that
+worker until a journey fails or a spec file redefines `productEnvironment`. A
+journey that runs after another one therefore starts from the earlier one's
+leftover projects and sessions. Compare a listing with what the same API
+returned earlier in the journey, as `native-lifecycle.spec.ts` does, instead of
+expecting an empty workspace.
+
 Nightly runs both on GitHub-hosted runners through
 `.github/workflows/desktop-native-e2e.yml`: every Windows case, and the macOS
 cases that need no Accessibility permission. The two macOS journeys that click
