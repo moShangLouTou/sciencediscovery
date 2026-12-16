@@ -116,6 +116,55 @@ jobs:
       - name: Link the shared Playwright install for the Desktop specs
         run: New-Item -ItemType Junction -Path apps/desktop/e2e/node_modules -Target (Resolve-Path .e2e/node_modules) | Out-Null
 
+      # The sign-in recovery journeys open the loopback page in a real browser.
+      - name: Install the pinned Chromium
+        run: |
+          node .e2e/node_modules/playwright/cli.js install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The window-state journeys expect the shell's own sizes, such as a
+      # 1440x900 default. A hosted Windows session has a 1024x768 display and
+      # the shell clamps the window to it. The job asks for a larger mode
+      # first; the session may refuse, so the step reports what it got and
+      # never fails the job.
+      - name: Try to enlarge the session display
+        continue-on-error: true
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Display {
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+            public struct DEVMODE {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+              public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+              public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+              public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+              public short dmLogPixels;
+              public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+              public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+            }
+            [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+            public static extern int EnumDisplaySettings(string deviceName, int modeNum, ref DEVMODE devMode);
+            [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+            public static extern int ChangeDisplaySettings(ref DEVMODE devMode, int flags);
+          }
+          '@
+          $size = [short][System.Runtime.InteropServices.Marshal]::SizeOf([type][Display+DEVMODE])
+          $mode = New-Object Display+DEVMODE
+          $mode.dmSize = $size
+          [void][Display]::EnumDisplaySettings($null, -1, [ref]$mode)
+          Write-Host "session display before: $($mode.dmPelsWidth)x$($mode.dmPelsHeight)"
+          $mode.dmPelsWidth = 1920
+          $mode.dmPelsHeight = 1080
+          $mode.dmFields = 0x180000
+          $change = [Display]::ChangeDisplaySettings([ref]$mode, 0)
+          $after = New-Object Display+DEVMODE
+          $after.dmSize = $size
+          [void][Display]::EnumDisplaySettings($null, -1, [ref]$after)
+          Write-Host "ChangeDisplaySettings returned $change (0 means changed); session display after: $($after.dmPelsWidth)x$($after.dmPelsHeight)"
+
       - name: Run the native Windows Desktop journeys
         run: node .ci/run-desktop-e2e.mjs round2-native
 
