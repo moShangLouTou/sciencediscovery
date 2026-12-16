@@ -34,7 +34,8 @@ test("R2-APPC-017 an actual failed Mac Seatbelt process leaves the workspace usa
   expect(process.platform).toBe("darwin");
   await expect.poll(() => native.renderer(() => Boolean(document.querySelector(".app-shell")))).toBe(true);
   const status = await native.renderer(() => (window as any).sdShell.seatbeltStatus());
-  expect(status).toMatchObject({ kind: "failed", platform: "darwin", directActive: true, modeKnown: false });
+  // A failed verdict is this session's own probe, so the shell reports the stack's mode as known.
+  expect(status).toMatchObject({ kind: "failed", platform: "darwin", directActive: true, modeKnown: true });
   expect(status.detail.failCode).toBe("exit-code"); expect(status.detail.exitCode).toBeGreaterThan(0); expect(status.diagnostics.length).toBeGreaterThan(0);
   await native.renderer(() => { const button = document.querySelector<HTMLButtonElement>('button[data-guide="settings"]'); if (!button) { throw new Error("Expected renderer button " + 'button[data-guide="settings"]'); } button.click(); });
   await expect.poll(() => native.renderer(() => Boolean(document.querySelector('[role="dialog"]')))).toBe(true);
