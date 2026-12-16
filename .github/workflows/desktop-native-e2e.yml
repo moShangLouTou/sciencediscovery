@@ -101,8 +101,11 @@ jobs:
         run: |
           node test/sync-e2e.mjs --write
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm ci --prefix .e2e
+          # The .e2e postinstall links test/node_modules with ln and $PWD, which
+          # cmd.exe cannot run. The junction below is that link.
+          npm ci --prefix .e2e --ignore-scripts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Junction -Path test/node_modules -Target (Resolve-Path .e2e/node_modules) | Out-Null
 
       # The Desktop specs import @playwright/test through this link. Git Bash
       # would copy the tree instead of linking it, so this is a junction.
@@ -112,7 +115,7 @@ jobs:
       - name: Run the native Windows Desktop journeys
         run: node .ci/run-desktop-e2e.mjs round2-native
 
-      - name: Show why the JiuwenSwarm runtime was not ready
+      - name: Show the JiuwenSwarm runtime logs
         if: failure()
         shell: bash
         run: |
@@ -195,7 +198,7 @@ jobs:
       - name: Run the native macOS Desktop journeys
         run: node .ci/run-desktop-e2e.mjs round2-macos
 
-      - name: Show why the JiuwenSwarm runtime was not ready
+      - name: Show the JiuwenSwarm runtime logs
         if: failure()
         run: |
           for log in .ci-results/desktop-runs/round2-macos/swarm.log \
@@ -243,12 +246,19 @@ jobs:
       # Reconciles each summary with its plan and Playwright report. A mode
       # that did not pass, or did not report at all, fails this job and with it
       # the workflow; the cases a host left out are listed, not counted as run.
+      # The verdict is kept in a variable of its own: inside the group piped to
+      # tee, a failed reconciliation would not end the step.
       - name: Reconcile the Windows and macOS results
         run: |
+          verdict="$RUNNER_TEMP/reconciliation.txt"
+          status=0
+          node .ci/desktop-report.mjs .ci-results/desktop-evidence round2-native round2-macos > "$verdict" 2>&1 || status=$?
           {
             echo '### Native Desktop E2E'
             echo
             echo '```'
-            node .ci/desktop-report.mjs .ci-results/desktop-evidence round2-native round2-macos 2>&1
+            cat "$verdict"
             echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$verdict"
+          exit "$status"
