@@ -98,8 +98,7 @@ const openSessionRow = (page: Page, title: string) => page.locator(".side-row.si
 async function selectSession(page: Page, title: string) {
   // Each read answers at once: the main area can switch views between them, and a waiting read would fail the poll.
   const heading = page.locator(".task-head-title");
-  const active = async () => await heading.textContent({ timeout: 0 }).catch(() => null) === title
-    || await openSessionRow(page, title).isVisible();
+  const active = async () => (await heading.allTextContents())[0] === title || await openSessionRow(page, title).isVisible();
   const row = page.locator(".side-session").filter({ hasText: title });
   await expect.poll(async () => await active() || await row.isVisible()).toBe(true);
   if (!await active()) await row.click();
