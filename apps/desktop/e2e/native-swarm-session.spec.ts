@@ -94,11 +94,14 @@ async function openSession(app: ElectronApplication, title: string) {
 
 async function selectSession(page: Page, title: string) {
   const heading = page.locator(".task-head-title");
+  // A session without messages opens on the welcome view, which has no task header: there the composer strip names the open session instead.
+  const strip = page.locator(".composer-strip-project .composer-strip-label");
+  const active = async () => (await heading.isVisible() && await heading.textContent() === title)
+    || (await strip.isVisible() && (await strip.textContent())?.trim() === title);
   const row = page.locator(".side-session").filter({ hasText: title });
-  const active = async () => await heading.isVisible() && await heading.textContent() === title;
   await expect.poll(async () => await active() || await row.isVisible()).toBe(true);
   if (!await active()) await row.click();
-  await expect(heading).toHaveText(title);
+  await expect.poll(active).toBe(true);
   await expect(composer(page)).toBeVisible();
 }
 

@@ -130,6 +130,7 @@ jobs:
       - name: Try to enlarge the session display
         continue-on-error: true
         run: |
+          Add-Type -AssemblyName System.Windows.Forms
           Add-Type -TypeDefinition @'
           using System;
           using System.Runtime.InteropServices;
@@ -146,24 +147,19 @@ jobs:
               public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
             }
             [DllImport("user32.dll", CharSet = CharSet.Ansi)]
-            public static extern int EnumDisplaySettings(string deviceName, int modeNum, ref DEVMODE devMode);
-            [DllImport("user32.dll", CharSet = CharSet.Ansi)]
             public static extern int ChangeDisplaySettings(ref DEVMODE devMode, int flags);
           }
           '@
-          $size = [short][System.Runtime.InteropServices.Marshal]::SizeOf([type][Display+DEVMODE])
           $mode = New-Object Display+DEVMODE
-          $mode.dmSize = $size
-          [void][Display]::EnumDisplaySettings($null, -1, [ref]$mode)
-          Write-Host "session display before: $($mode.dmPelsWidth)x$($mode.dmPelsHeight)"
+          $mode.dmSize = [short][System.Runtime.InteropServices.Marshal]::SizeOf([type][Display+DEVMODE])
           $mode.dmPelsWidth = 1920
           $mode.dmPelsHeight = 1080
           $mode.dmFields = 0x180000
+          $before = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Write-Host "session display before: $($before.Width)x$($before.Height)"
           $change = [Display]::ChangeDisplaySettings([ref]$mode, 0)
-          $after = New-Object Display+DEVMODE
-          $after.dmSize = $size
-          [void][Display]::EnumDisplaySettings($null, -1, [ref]$after)
-          Write-Host "ChangeDisplaySettings returned $change (0 means changed); session display after: $($after.dmPelsWidth)x$($after.dmPelsHeight)"
+          $after = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          Write-Host "ChangeDisplaySettings returned $change (0 means changed); session display after: $($after.Width)x$($after.Height)"
 
       - name: Run the native Windows Desktop journeys
         run: node .ci/run-desktop-e2e.mjs round2-native

@@ -118,13 +118,18 @@ async function openSession(page: Page, product: Product, name: string) {
   const created = await product.api("/api/projects", { name });
   const id = created.firstSession.id as string;
   await product.api(`/api/sessions/${id}`, { title: name, modelId: product.model.id, enabledSkillIds: [], skillSelectionMode: "selected" }, "PATCH");
-  await page.evaluate(() => {
+  // Set before every load, not once from inside the page: the shell can navigate while a direct evaluate runs.
+  await page.addInitScript(() => {
     localStorage.setItem("sciencediscovery-desktop:locale", "en");
     localStorage.setItem("sciencediscovery-desktop:guide", "1");
   });
   await page.reload();
   await page.locator(".side-session-name").filter({ hasText: name }).click();
-  await expect(page.locator(".task-head-title")).toHaveText(name);
+  // A session without messages opens on the welcome view, which has no task header: there the composer strip names the open session instead.
+  const heading = page.locator(".task-head-title");
+  const strip = page.locator(".composer-strip-project .composer-strip-label");
+  await expect.poll(async () => (await heading.isVisible() && await heading.textContent() === name)
+    || (await strip.isVisible() && (await strip.textContent())?.trim() === name)).toBe(true);
   return id;
 }
 
