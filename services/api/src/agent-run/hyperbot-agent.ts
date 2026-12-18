@@ -26,6 +26,7 @@ import { formatRunContract, modelEndpointFor, type NativeAgentHandle, type Nativ
 import { measureModelInput } from "./capability-observations.js";
 import { ExternalAgentTrajectory } from "./external-agent-trajectory.js";
 import { registerHyperbotModelGateway } from "./hyperbot-model-gateway.js";
+import { disabledMcpToolResultFeedback } from "./jiuwenswarm-model-gateway.js";
 import { trackHyperbotRun } from "./hyperbot-run-recovery.js";
 import { prepareHyperbotTools } from "./hyperbot-tools.js";
 import { waitForRecording } from "./recording-wait.js";
@@ -80,29 +81,48 @@ function truncatedJsonString(fragment: string, container: string, field: string)
   return text.trim() ? text : undefined;
 }
 
-/** The page body inside one Hyperbot page receipt, read raw or truncated. */
+const OFFLOAD_FOOTER_RE = /\n\[Hyperbot offloaded the remainder of this read-only[\s\S]*$/u;
+const NON_RECORDABLE_FETCH_STATUS_RE = /^\{\s*"status"\s*:\s*"(?:unavailable|error|failed|invalid_url|invalid_request|retrieval_budget_exhausted)"/u;
+
+/** The page body inside one Hyperbot page receipt, read raw, wrapped, or offloaded. */
 function pageReceiptText(output: string): string | undefined {
   let value: unknown;
-  try { value = JSON.parse(output); } catch { return undefined; }
-  if (!value || typeof value !== "object") return undefined;
-  const receipt = value as { status?: unknown; text?: unknown; untrustedPage?: unknown };
-  const page = receipt.untrustedPage;
-  if (page && typeof page === "object") {
-    const text = (page as { text?: unknown }).text;
-    return typeof text === "string" && text.trim() ? text : undefined;
+  try { value = JSON.parse(output); } catch { value = undefined; }
+  if (value && typeof value === "object") {
+    const receipt = value as { status?: unknown; text?: unknown; preview?: unknown; untrustedPage?: unknown };
+    if (receipt.status === "offloaded" && typeof receipt.preview === "string" && receipt.preview.trim()) {
+      return pageReceiptText(receipt.preview);
+    }
+    const page = receipt.untrustedPage;
+    if (page && typeof page === "object") {
+      const text = (page as { text?: unknown }).text;
+      return typeof text === "string" && text.trim() ? text : undefined;
+    }
+    // Hyperbot wraps a reply longer than 3000 characters in
+    // `{status:"partial", result_id, text:<receipt>, next_offset}`. `text` may be
+    // cut before the receipt's JSON closes, so read the page field tolerantly.
+    if (typeof receipt.text !== "string" || !receipt.text.trim()) return undefined;
+    if (receipt.status === "error" || receipt.status === "failed") return undefined;
+    let inner: unknown;
+    try { inner = JSON.parse(receipt.text); } catch { inner = undefined; }
+    if (inner && typeof inner === "object") {
+      const body = ((inner as { untrustedPage?: unknown }).untrustedPage as { text?: unknown } | undefined)?.text;
+      if (typeof body === "string" && body.trim()) return body;
+    }
+    return truncatedJsonString(receipt.text, "untrustedPage", "text");
   }
-  // Hyperbot wraps a reply longer than 3000 characters in
-  // `{status:"partial", result_id, text:<receipt>, next_offset}`. `text` may be
-  // cut before the receipt's JSON closes, so read the page field tolerantly.
-  if (typeof receipt.text !== "string" || !receipt.text.trim()) return undefined;
-  if (receipt.status === "error" || receipt.status === "failed") return undefined;
-  let inner: unknown;
-  try { inner = JSON.parse(receipt.text); } catch { inner = undefined; }
-  if (inner && typeof inner === "object") {
-    const body = ((inner as { untrustedPage?: unknown }).untrustedPage as { text?: unknown } | undefined)?.text;
-    if (typeof body === "string" && body.trim()) return body;
-  }
-  return truncatedJsonString(receipt.text, "untrustedPage", "text");
+  // Hyperbot's window-pressure stub can prune the middle and append an offload
+  // footer to an oversized read-only `fetch_webpage` reply, making it non-JSON.
+  const stripped = output.replace(OFFLOAD_FOOTER_RE, "");
+  if (stripped === output) return undefined;
+  const trimmed = stripped.trimStart();
+  if (!trimmed.startsWith("{") || NON_RECORDABLE_FETCH_STATUS_RE.test(trimmed)) return undefined;
+  const direct = truncatedJsonString(stripped, "untrustedPage", "text");
+  if (direct) return direct;
+  const wrapped = truncatedJsonString(stripped, "status", "text");
+  return wrapped && !NON_RECORDABLE_FETCH_STATUS_RE.test(wrapped.trimStart())
+    ? truncatedJsonString(wrapped, "untrustedPage", "text")
+    : undefined;
 }
 
 /**
@@ -562,7 +582,17 @@ class HyperbotAgent implements NativeAgentHandle {
     };
     const publishNativeTool = (event: JsonObject) => {
       const { name, callId, modelToolCallId, status } = event;
-      if (typeof name !== "string" || typeof callId !== "string" || typeof status !== "string" || hostedTools.has(name)) return;
+      if (typeof name !== "string" || typeof callId !== "string" || typeof status !== "string") return;
+      // A Deny of a *catalog* tool is decided by the Worker before the bridge,
+      // so this is the only place its disposition can be recorded (#2468 F1).
+      if (status === "denied") {
+        tools?.recordNativeCall({ callId, status, tool: name });
+        const denied = typeof modelToolCallId === "string" ? nativeCalls.get(modelToolCallId) : undefined;
+        if (denied && typeof denied.args === "object" && denied.args !== null) {
+          tools?.recordNativeRejection({ name, parameters: denied.args as Record<string, unknown> });
+        }
+      }
+      if (hostedTools.has(name)) return;
       const terminal = ["complete", "failed", "denied", "unknown"].includes(status);
       if (status !== "executing" && !terminal || projectedTools.get(callId) === "terminal") return;
       const call = typeof modelToolCallId === "string" ? nativeCalls.get(modelToolCallId) : undefined;
@@ -572,6 +602,9 @@ class HyperbotAgent implements NativeAgentHandle {
       }
       if (terminal) {
         projectedTools.set(callId, "terminal");
+        // Hyperbot runs some tools itself, so this is the only place their
+        // disposition can be recorded (#2468 F1).
+        tools?.recordNativeCall({ callId, tool: name, status });
         const completion = { callId, name, status };
         // Hyperbot's SSE carries status only. The Worker sends the actual tool
         // reply in its next model request, which can arrive before or after SSE.
@@ -651,6 +684,9 @@ class HyperbotAgent implements NativeAgentHandle {
             toolPolicy: this.options.toolPolicy,
             recoverTruncatedTurns: true,
             takeResearchGuidance: this.options.takeResearchGuidance,
+            ...(this.options.disabledMcpSources?.length
+              ? { toolResultFeedback: disabledMcpToolResultFeedback(this.options.disabledMcpSources) }
+              : {}),
             exposeTools: (visible, systemPrompt, history) => {
               // Consume the current replies before choosing this request's tool
               // set, so a final page immediately reopens normal execution.

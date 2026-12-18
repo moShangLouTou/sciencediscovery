@@ -104,16 +104,16 @@ test("a role the build does not know still renders as itself, but a template ass
   card.unmount();
 });
 
-test("a live research shows the working state, a finished one its own status", async () => {
+test("a live research shows the processing state, a finished one its own status", async () => {
   let liveCard!: ReactTestRenderer;
   let doneCard!: ReactTestRenderer;
   await act(async () => { liveCard = create(React.createElement(IdeaResearchCard, { onOpen: () => undefined, view: view() })); });
   await act(async () => { doneCard = create(React.createElement(IdeaResearchCard, { onOpen: () => undefined, view: view({ status: "completed", usageKnown: true, tokens: 268290 }) })); });
   const live = JSON.stringify(liveCard.toJSON());
-  assert.ok(live.includes(TEXT.evolve.working));
+  assert.ok(live.includes(t.cardStatus.running));
   const done = JSON.stringify(doneCard.toJSON());
   assert.ok(done.includes(t.status.completed));
-  assert.equal(done.includes(TEXT.evolve.working), false);
+  assert.equal(done.includes(t.cardStatus.running), false);
   assert.ok(done.includes(t.tokens(268290)));
 });
 
@@ -150,6 +150,49 @@ test("the card shortens its visible label but its tooltip keeps the whole object
   card.unmount();
 });
 
+test("a failed card shows the reason and disables its retry action while the retry is in flight", async () => {
+  const calls: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let card!: ReactTestRenderer;
+  await act(async () => {
+    card = create(React.createElement(IdeaResearchCard, {
+      onOpen: () => undefined,
+      onRetry: async (id) => { calls.push(id); await pending; },
+      view: view({ status: "interrupted", reason: "model timed out" }),
+    }));
+  });
+  const retryButton = () => card.root.findAll((node) => node.type === "button")
+    .find((node) => String(node.props.className ?? "").includes("idea-run-retry-link"))!;
+  const rendered = JSON.stringify(card.toJSON());
+  assert.ok(rendered.includes("is-idea-failed"), "the failed card carries its failure style");
+  assert.ok(rendered.includes(t.cardStatus.failed), "the status pill says generation failed");
+  assert.ok(rendered.includes("model timed out"), "the failure reason is shown on the card");
+  assert.ok(retryButton(), "a retry action is offered for an interrupted research");
+
+  await act(async () => { retryButton().props.onClick(); });
+  assert.deepEqual(calls, ["research-1"]);
+  assert.equal(retryButton().props.disabled, true, "retry is disabled while the request is pending");
+
+  await act(async () => { release(); await pending; });
+  assert.equal(retryButton().props.disabled, false, "retry becomes available again after the request settles");
+  card.unmount();
+});
+
+test("an interrupted card without an explicit reason still renders the failure line", async () => {
+  let card!: ReactTestRenderer;
+  await act(async () => {
+    card = create(React.createElement(IdeaResearchCard, {
+      onOpen: () => undefined,
+      view: view({ status: "interrupted", reason: null }),
+    }));
+  });
+  const failureLines = card.root.findAll((node) => String(node.props.className ?? "").includes("idea-run-failure-line"));
+  assert.equal(failureLines.length, 1, "a failed card always displays the failure row");
+  assert.ok(JSON.stringify(card.toJSON()).includes(t.cardStatus.failed));
+  card.unmount();
+});
+
 test("a queued stop names the action instead of hiding it behind the working chip", async () => {
   // #1625: the live card replaced every active status with a generic "Working"
   // chip, so even "Pausing" was invisible, and a queued "end" looked lost.
@@ -167,7 +210,7 @@ test("a queued stop names the action instead of hiding it behind the working chi
     const text = JSON.stringify(card.toJSON());
     assert.ok(text.includes(expected), `the ${pendingStop} chip is shown`);
     assert.equal(text.includes(unexpected), false, `the ${pendingStop} chip is not replaced by the other action`);
-    assert.equal(text.includes(TEXT.evolve.working), false, "the queued stop is not swallowed by the working chip");
+    assert.equal(text.includes(t.cardStatus.running), false, "the queued stop is not swallowed by the processing chip");
     card.unmount();
   }
 });

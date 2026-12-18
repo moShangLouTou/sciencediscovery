@@ -33,14 +33,14 @@ async function selectSession(page: Page, title: string) {
 
 async function openParameters(page: Page) {
   await page.getByRole("button", { name: "Session settings", exact: true }).click();
-  await page.getByRole("button", { name: "idea-tree", exact: true }).click();
+  await page.getByRole("button", { name: "Idea Tree", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Idea Tree parameters", exact: true });
   await expect(dialog.getByRole("spinbutton", { name: "Maximum depth" })).toBeEditable();
   return dialog;
 }
 
 test.describe("Idea Tree session parameters in Desktop", {
-  tag: ["@category:st", "@status:reviewed", "@isolation:global", "@os:linux", "@arch:amd64", "@model:mock", "@mocked"],
+  tag: ["@category:st", "@status:reviewed", "@isolation:global", "@os:linux", "@arch:amd64", "@arch:arm64", "@model:mock", "@mocked"],
 }, () => {
   test("a conversation override persists across restart and clearing it restores live inheritance", async ({ page, product, workspace }) => {
     const global = await product.api(globalPath, { maxDepth: 4 }, "PUT");
@@ -89,7 +89,7 @@ test.describe("Idea Tree session parameters in Desktop", {
     const dialog = await openParameters(page);
     const depth = dialog.getByRole("spinbutton", { name: "Maximum depth" });
     const nodes = dialog.getByRole("spinbutton", { name: "Maximum nodes" });
-    const save = dialog.getByRole("button", { name: "Overwrite the global settings", exact: true });
+    const save = dialog.getByRole("button", { name: "Overwrite global settings", exact: true });
     await expect(depth).toHaveValue("7");
     await expect(nodes).toHaveValue("20");
 

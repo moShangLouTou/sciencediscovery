@@ -10,6 +10,8 @@ import { workspaceRulesForTool } from "@sciencediscovery/workspace";
 import { composeSystemPrompt, formatRunContract, createToolRegistry, startPluginScope, type NativeAgentOptions } from "../native-agent/index.js";
 import { stateProvider, type ExternalAgentTrajectory } from "./external-agent-trajectory.js";
 import { waitForRecording } from "./recording-wait.js";
+import { RejectedCreationHints } from "./rejected-creation-hints.js";
+import { ToolDispositionLedger, classifyNativeDisposition, classifyToolDisposition } from "./tool-disposition.js";
 
 /** Hyperbot rejects a description over this length. */
 const DESCRIPTION_LIMIT = 5_000;
@@ -81,7 +83,13 @@ export class NativeSkillReads {
 
   continuation(): string | undefined {
     if (!this.pages.size && !this.roots.size) return undefined;
-    const requests = [...this.pages].map(([result_id, page]) => ({ name: page.name, result_id, offset: page.offset }));
+    // A first page still awaiting its read_skill reply has no result_id to
+    // continue with. Left out, the list reads as "nothing pending" while other
+    // work is being refused.
+    const requests = [
+      ...[...this.roots].map(([, name]) => ({ name, waiting_for: "read_skill" })),
+      ...[...this.pages].map(([result_id, page]) => ({ name: page.name, result_id, offset: page.offset })),
+    ];
     return `Skill instructions are incomplete. Wait for any pending read_skill reply, then continue with native read_tool_result until next_offset is null before other work. Do not reload the first page. Pending reads: ${JSON.stringify(requests)}`;
   }
 }
@@ -183,6 +191,10 @@ export async function prepareHyperbotTools(
   // and the skill plugin; mark a load only after its native pages are complete.
   const loadedSkillIds = options.loadedSkillIds ?? new Set<string>();
   const plugins = await startPluginScope({ ...options, loadedSkillIds }, durable, signal);
+  /** One disposition per proposed model call for this run (#2468 A10-01). */
+  const dispositions = new ToolDispositionLedger();
+  /** Creation targets refused before dispatch, for a narrow later hint (#2468 A9-04). */
+  const rejectedCreations = new RejectedCreationHints();
   try {
     const nativePageReader = Boolean(options.webFetch && nativeWebTools?.has("fetch_webpage"));
     const nativeSearch = nativeWebTools?.has("web_search");
@@ -260,6 +272,9 @@ export async function prepareHyperbotTools(
       providers: [
         stateProvider("context.durable", () => durable.snapshot()),
         stateProvider("tools", () => ({ snapshot: registry.snapshot(), promptSections, specs: submitted })),
+        // The ledger leaves memory with the run's own state (#2468 F1): a
+        // proposed call's disposition is part of what the export carries.
+        stateProvider("tools.dispositions", () => ({ counts: dispositions.counts(), records: dispositions.snapshot() })),
         ...plugins.contributions.flatMap((item) => item.stateProviders),
       ], scope: options.sessionId, signal,
     });
@@ -315,6 +330,17 @@ export async function prepareHyperbotTools(
       /** Deferred tools a rejection already handed to the model. They execute
        *  without ever entering `tools`, so the metrics count them apart. */
       disclosedNames: () => new Set(disclosed),
+      /** Every proposed call this run answered, with where it stopped. */
+      dispositions: () => dispositions.snapshot(),
+      dispositionCounts: () => dispositions.counts(),
+      /** Record a call Hyperbot ran natively (tool_search, read_skill, a Worker
+       *  denial), which never reaches this bridge (#2468 F1). */
+      recordNativeCall: (entry: { callId: string; tool: string; status: string }) =>
+        dispositions.record(classifyNativeDisposition(entry)),
+      /** A Worker-side Deny of a creation call carries its arguments here, so a
+       *  later ENOENT of that path can still cite the refusal (#2468 F4). */
+      recordNativeRejection: (entry: { name: string; parameters: Record<string, unknown> }) =>
+        rejectedCreations.noteRejection(entry),
       skillCount: options.skills?.length ?? 0,
       async execute(call: { callId: string; modelToolCallId: string; name: string; parameters: Record<string, unknown> }) {
         signal.throwIfAborted();
@@ -334,12 +360,18 @@ export async function prepareHyperbotTools(
           // The connector is discoverable but not authorized: answer with the step
           // that authorizes it instead of running anything or failing opaquely.
           const content = unconnectedConnectorNotice(unconnected, call.name);
+          // A connector the user never authorized is a permission refusal that
+          // never dispatched; the ledger keeps it apart from a tool failure.
+          const refusal = classifyToolDisposition({ callId: call.modelToolCallId, tool: call.name, isError: true,
+            details: { error: { code: "PERMISSION_DENIED", dispatched: false, message: content, phase: "permission" } } });
+          dispositions.record(refusal);
           emit({ type: "tool_execution_start", toolCallId: call.callId, toolName: call.name, args: call.parameters });
           transcript.push({ role: "assistant", content: "", tool_calls: [{
             id: call.callId, type: "function", function: { name: call.name, arguments: JSON.stringify(call.parameters) },
           }] }, { role: "tool", tool_call_id: call.callId, name: call.name, content });
           emit({ type: "tool_execution_end", toolCallId: call.callId, toolName: call.name, isError: true,
-            result: { content: [{ type: "text", text: content }], details: { connector: unconnected, connected: false } } });
+            result: { content: [{ type: "text", text: content }],
+              details: { connector: unconnected, connected: false, disposition: refusal.disposition } } });
           return { ok: false, content };
         }
         // A deferred tool the model was never offered: reject once, with the schema
@@ -350,13 +382,16 @@ export async function prepareHyperbotTools(
           options.toolDisclosure?.record(agentId, call.name);
           const { content, schemaBytes } = deferredSchemaDisclosure(submitted.find((item) => item.name === call.name)
             ?? { description: "", name: call.name, parameters: {} });
+          const disclosure = classifyToolDisposition({ callId: call.modelToolCallId, tool: call.name, isError: true,
+            details: { error: { code: "DEFERRED_TOOL_NOT_PROMOTED", dispatched: false, message: content, phase: "validation" } } });
+          dispositions.record(disclosure);
           emit({ type: "tool_schema_disclosed", toolCallId: call.callId, toolName: call.name, schemaBytes });
           emit({ type: "tool_execution_start", toolCallId: call.callId, toolName: call.name, args: call.parameters });
           transcript.push({ role: "assistant", content: "", tool_calls: [{
             id: call.callId, type: "function", function: { name: call.name, arguments: JSON.stringify(call.parameters) },
           }] }, { role: "tool", tool_call_id: call.callId, name: call.name, content });
           emit({ type: "tool_execution_end", toolCallId: call.callId, toolName: call.name, isError: true,
-            result: { content: [{ type: "text", text: content }], details: { deferred: true } } });
+            result: { content: [{ type: "text", text: content }], details: { deferred: true, disposition: disclosure.disposition } } });
           return { ok: false, content };
         }
         if (!deferredNames.has(call.name) || !isModelVisible || isModelVisible(call.name) || disclosed.has(call.name)) {
@@ -364,18 +399,45 @@ export async function prepareHyperbotTools(
         }
         emit({ type: "tool_execution_start", toolCallId: call.callId, toolName: call.name, args: call.parameters });
         const result = await registry.execute({ id: call.callId, name: call.name, args: call.parameters }, signal);
+        // One disposition per proposed call, keyed by the model's call ID. It
+        // rides along with the tool's own details, so the ordinary trace gains
+        // the admission fact without a second tool record or a second usage
+        // event (#2468 A10-01).
+        const disposition = classifyToolDisposition({
+          callId: call.modelToolCallId, tool: call.name, isError: result.isError, details: result.details,
+        });
+        dispositions.record(disposition);
+        // A creation refused before dispatch — by validation or by a human/policy
+        // denial — is exactly what a later ENOENT may cite (#2468 A9-04, F4).
+        if (disposition.disposition === "validation_rejected" || disposition.disposition === "permission_rejected") {
+          rejectedCreations.noteRejection({ name: call.name, parameters: call.parameters });
+        }
+        // A later read of a creation target this request already refused keeps
+        // the true ENOENT and adds only the known admission fact (#2468 A9-04).
+        const causalHint = result.isError
+          ? rejectedCreations.explain({ name: call.name, parameters: call.parameters }, result.content)
+          : undefined;
+        const resultContent = causalHint ? `${result.content}\n${causalHint}` : result.content;
+        const observedDetails = result.details !== null && typeof result.details === "object" && !Array.isArray(result.details)
+          ? { ...(result.details as Record<string, unknown>), disposition: disposition.disposition,
+            ...(causalHint ? { causalHint: "prior_creation_rejected_before_dispatch" } : {}) }
+          : (result.details === undefined ? { disposition: disposition.disposition }
+            : { disposition: disposition.disposition, result: result.details });
         if (trajectory) {
           const recorded = trajectory.observe({ call: { id: call.modelToolCallId, name: call.name, args: call.parameters },
-            content: result.content, details: result.details, isError: result.isError })
+            content: resultContent, details: observedDetails, isError: result.isError })
             .catch(() => console.warn("[hyperbot-agent] could not record the tool observation"));
           await waitForRecording(recorded, signal).catch(() => undefined);
         }
+        const message = causalHint
+          ? { ...result.message, content: `${String(result.message.content ?? result.content)}\n${causalHint}` }
+          : result.message;
         transcript.push({ role: "assistant", content: "", tool_calls: [{
           id: call.callId, type: "function", function: { name: call.name, arguments: JSON.stringify(call.parameters) },
-        }] }, result.message);
+        }] }, message);
         emit({ type: "tool_execution_end", toolCallId: call.callId, toolName: call.name, isError: result.isError,
-          result: { content: [{ type: "text", text: result.content }], details: result.details } });
-        return { ok: !result.isError, content: result.content };
+          result: { content: [{ type: "text", text: resultContent }], details: observedDetails } });
+        return { ok: !result.isError, content: resultContent };
       },
       dispose: () => plugins.dispose(),
     };

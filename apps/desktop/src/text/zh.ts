@@ -725,7 +725,7 @@ export const ZH = {
 
   ideaTreeOverride: {
     title: "研究思路树参数",
-    hint: "确认后把这套参数用于当前会话，并在输入框放好研究思路树命令；补全研究任务后发送即可。单次修改只用于当前会话，不影响全局默认；只有点「覆盖全局设置」才会改全局默认。",
+    hint: "本次修改仅对后续发起的研究生效，不影响全局设置。如需同步到全局，请点击「覆盖全局设置」",
     template: "研究模板",
     templateGeneral: "通用科学假设",
     templateWater: "水处理材料",
@@ -735,10 +735,12 @@ export const ZH = {
     deep: "深入",
     direction: "评分方向",
     maximize: "最大化",
+    maximizeDesc: "最大化表示分数越高越好",
     minimize: "最小化",
+    minimizeDesc: "最小化表示分数越低越好",
     maxDepth: "最大深度",
     maxNodes: "最大节点数",
-    saveSession: "确认",
+    saveSession: "确定",
     /** Beside a field: the deployment value it inherits, so the reader can see
      *  what 确认 would write and what releasing a pin means. */
     globalValue: (value: string) => `全局：${value}`,
@@ -749,7 +751,7 @@ export const ZH = {
     cancel: "取消",
     loading: "正在读取…",
     savedSession: "已用于本次会话，之后发起的研究会用这套参数",
-    confirmSend: "确认",
+    confirmSend: "确定",
     savedGlobal: "已写入全局设置",
     unchanged: "没有需要写入全局的改动。",
     noSession: "打开一个会话后，才能只给本次会话改参数。",
@@ -1417,6 +1419,7 @@ export const ZH = {
 
   permission: {
     required: "需要权限",
+    authorizationTitle: "操作授权",
     allowOnce: "仅允许一次",
     allowMatching: "允许同类操作",
     deny: "拒绝",
@@ -2353,7 +2356,7 @@ export const ZH = {
         timeouts: { label: "超时", description: "墙钟限制与不限模式" },
         "session-management": { label: "会话管理", description: "已归档的会话，可恢复或彻底删除" },
         "export-history": { label: "导出记录", description: "本机保存过的研究包" },
-        "idea-tree": { label: "研究思路树", description: "假设树的研究范围与阶段提示词" },
+        "idea-tree": { label: "研究思路树", description: "配置研究树的研究范围与阶段提示词" },
         hyperbot: { label: "Hyperbot 连接", description: "当前版本连接的 Hyperbot 服务" },
       },
       global: {
@@ -2391,6 +2394,7 @@ export const ZH = {
         importProgress: (added: number, total: number) => `已添加 ${added}/${total} 台，仅重试尚未添加的配置。`,
         addedCount: (count: number) => `已添加 ${count} 台 MCP 服务器`,
         savedCheckFailed: (reason: string) => `配置已保存。连接检查：${reason}`,
+        saving: "保存中…",
         importFieldInvalid: (name: string, field: string) => `「${name}」的 ${field} 无效，请修改 JSON 后重试。`,
         configured: "已配置的服务器",
         details: "服务器详情",
@@ -2524,24 +2528,24 @@ export const ZH = {
       ideaTree: {
         scopeHeading: "研究范围",
         template: "研究模板",
-        templateHint: "决定假设与设计的提问方式。",
+        templateHint: "决定假设与设计的提问方式",
         templateGeneral: "通用科学假设",
         templateWater: "水处理材料",
         intensity: "探索强度",
-        intensityHint: "越高越愿意展开更多方向，耗时与 token 也更多。",
+        intensityHint: "探索强度越高，探索方向越多，消耗的时间和 token 也越多",
         quick: "快速",
         standard: "标准",
         deep: "深入",
         direction: "评分方向",
-        directionHint: "最大化表示分数越高越好；最小化反之。",
+        directionHint: "最大化表示分数越高越好，最小化反之",
         maximize: "最大化",
         minimize: "最小化",
         maxDepth: "最大深度",
-        maxDepthHint: "树的层数上限（1 到 20）。",
+        maxDepthHint: "树的层数上限",
         maxNodes: "最大节点数",
-        maxNodesHint: "整棵树的节点上限（2 到 10000）。",
+        maxNodesHint: "整棵树的节点上限",
         tokens: "token 上限",
-        tokensHint: "单次研究可用的总 token；留空表示不额外限制。",
+        tokensHint: "单次研究可用的总token；留空表示不额外限制",
         noCap: "不额外限制",
         invalidDepth: "请输入 1 到 20 的整数。",
         invalidNodes: "请输入 2 到 10000 的整数。",
@@ -2550,13 +2554,16 @@ export const ZH = {
         designPrompt: "设计阶段",
         aggregatorPrompt: "汇总阶段",
         propagatePrompt: "洞见传播",
-        promptHint: "留空即使用模板自带的提示词。",
-        promptPlaceholder: "留空使用模板默认",
+        promptHint: "留空即使用模板自带的提示词",
+        promptPlaceholder: "请输入",
+        promptModeDefault: "默认",
+        promptModeCustom: "自定义",
+        promptTooLong: "提示词不能超过 1000 个字符，请删减后再保存该提示词。",
         save: "保存",
         saving: "保存中…",
         saved: "已保存，对后续研究生效。",
         failed: "保存失败。",
-        unavailable: "研究思路树服务尚未就绪：请先启动 Evolve 服务，再回到这里重试。",
+        unavailable: "研究思路树服务尚未就绪，请稍候片刻再试。",
       },
       specialists: {
         all: "全部专家", mine: "我的专家", official: "官方专家", external: "外部",
@@ -2625,7 +2632,7 @@ export const ZH = {
         deleteBody: (name: string) => `删除「${name}」后不能再把任务指派给它，已经跑完的结果不受影响。`,
       },
       proxies: {
-        defaultHeading: "全局默认",
+        defaultHeading: "全局设置",
         default: "默认策略",
         defaultHint: "未单独设置代理的模块使用此策略。",
         serversHeading: "代理服务器",
@@ -2640,6 +2647,7 @@ export const ZH = {
         // "name · kind" caption only while these two strings agree.
         environmentName: "环境变量",
         url: "代理地址",
+        credentialsSet: "已配置凭据",
         urlHint: "例如 http://proxy.example.test:8080",
         urlStored: "已保存，留空不更改",
         noUrl: "没有地址",
@@ -2651,6 +2659,12 @@ export const ZH = {
         mcpEmpty: "还没有 MCP 服务器。",
         inherit: "继承全局默认",
         none: "不使用代理",
+        // The design marks the built-in routes in the policy list and names the
+        // four connection states on each row (issue #2425, PX-V3/PT-T1).
+        builtIn: "内置",
+        statusUntested: "未测试",
+        statusTesting: "连接测试中",
+        statusFailed: "连接失败",
         environmentConfigured: "已配置",
         environmentUnconfigured: "未配置",
         environmentInvalid: "配置无效",
@@ -2860,6 +2874,7 @@ export const ZH = {
         },
         proxy: {
           noProxy: "绕过代理",
+          addBypass: "新增网站",
           noProxyHint: "主机或域名用逗号分隔，如 localhost,.example.com；留空使用后端的 NO_PROXY。",
           scope: "代理配置在后端机器上生效。",
           swarmNote: "JiuwenSwarm 的搜索与网页读取使用独立的网络配置，不受此处设置影响。",
@@ -3354,8 +3369,9 @@ export const ZH = {
     fullscreen: "全屏",
     exitFullscreen: "退出全屏",
     heading: "研究思路树",
+    researchType: "研究思路树研究",
     empty: "这个会话还没有研究思路树。",
-    unavailable: "研究思路树服务尚未就绪：请先启动 Evolve 服务，再回来查看。",
+    unavailable: "研究思路树服务尚未就绪，请稍候片刻再试。",
     objective: "研究目标",
     legacyCard: "旧版假设树",
     legacyHint: "这条会话的树来自旧版本，只提供查看，不能在桌面端继续推进。",
@@ -3363,6 +3379,7 @@ export const ZH = {
     objectiveExpand: "展开全文",
     objectiveCollapse: "收起",
     retry: "重试",
+    clickRetry: "点击重试",
     endConfirm: "结束后不可恢复；树里已有的节点会保留。",
     status: {
       running: "进行中",
@@ -3372,6 +3389,57 @@ export const ZH = {
       completed: "已完成",
       ended: "已结束",
       budget_exhausted: "已结束（预算用尽）",
+    },
+    cardStatus: {
+      running: "处理中",
+      completed: "已完成",
+      failed: "生成失败",
+    },
+    panelStatus: {
+      running: "研究进行中",
+      pausing: "研究暂停中",
+      paused: "研究已暂停",
+      interrupted: "研究已中断",
+      completed: "研究已完成",
+      ended: "研究已结束",
+      budget_exhausted: "研究已结束（预算用尽）",
+    },
+    elapsed: (seconds: number, completed: boolean) => {
+      const whole = Math.max(0, Math.floor(seconds));
+      const prefix = completed ? "共耗时" : "已耗时";
+      if (whole < 60) return `${prefix} ${whole} 秒`;
+      const minutes = Math.floor(whole / 60);
+      const secs = whole % 60;
+      if (minutes < 60) {
+        if (completed || secs === 0) return `${prefix} ${minutes} 分钟`;
+        return `${prefix} ${minutes} 分钟 ${secs} 秒`;
+      }
+      const hours = Math.floor(minutes / 60);
+      const remMins = minutes % 60;
+      return remMins === 0 ? `${prefix} ${hours}小时` : `${prefix} ${hours}小时${remMins}分钟`;
+    },
+    tabs: {
+      tree: "优化树",
+      overview: "任务概述",
+    },
+    overview: {
+      title: "研究任务概述",
+      taskHeading: "研究任务",
+    },
+    metrics: {
+      bestScore: "最优结果分数",
+      recommendedCount: "推荐方案数",
+      validNodes: "有效节点数/总数",
+      depth: "层数",
+      tokens: "Token",
+    },
+    legend: {
+      direction: "方向节点",
+      candidate: "候选方案",
+      recommended: "推荐",
+      normal: "正常",
+      error: "异常",
+      pending: "未执行",
     },
     /** 已排队结束：引擎正在丢弃在途模型调用，结算后的状态是“已结束”。 */
     ending: "正在结束",
@@ -3421,14 +3489,21 @@ export const ZH = {
       starting: "正在启动…",
       cancel: "取消",
       failed: "启动失败。",
-      unavailable: "研究思路树服务尚未就绪：请先启动 Evolve 服务，再回来重试。",
+      unavailable: "研究思路树服务尚未就绪，请稍候片刻再试。",
     },
     detail: {
       title: "节点详情",
+      close: "关闭节点详情",
       tree: "假设树",
       empty: "这棵研究树还没有节点。",
       unavailable: "不可用",
+      none: "暂无",
       notPruned: "未被剪枝",
+      recommended: "推荐",
+      retryTag: "重试",
+      pendingHint: "待处理，排队中...",
+      runningHint: "处理中，正在生成候选方案...",
+      failedBanner: (reason?: string | null) => reason ? `生成失败，${reason}` : "生成失败",
       zoom: {
         aria: "画布缩放",
         in: "放大画布",
@@ -3436,7 +3511,8 @@ export const ZH = {
         fit: "适应宽度",
       },
       statusLabel: "状态",
-      searchLabel: "检索",
+      nodeTypeLabel: "节点类型",
+      searchLabel: "探索状态",
       score: "评分",
       priority: "优先级",
       design: "设计",
@@ -3445,16 +3521,25 @@ export const ZH = {
       insight: "洞见",
       pruneReason: "剪枝原因",
       artifacts: "产物",
-      status: {
-        pending: "待执行",
-        running: "执行中",
+      stageStatus: {
         done: "已完成",
-        needs_retry: "需要重试",
-        failed: "失败",
+        none: "暂无",
+        running: "处理中",
+        artifactsRunning: "产物生成中",
+        insightRunning: "洞见生成中",
+      },
+      status: {
+        pending: "未执行",
+        running: "处理中",
+        done: "已完成",
+        needs_retry: "生成失败",
+        failed: "生成失败",
       },
       search: {
-        active: "仍在检索",
-        pruned: "已剪枝",
+        active: "该节点可继续探索",
+        pruned: "已被剪枝",
+        queued: "排队中",
+        evaluating: "评估中...",
       },
       kind: {
         direction: "方向",

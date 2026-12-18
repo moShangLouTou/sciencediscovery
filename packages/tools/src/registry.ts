@@ -26,7 +26,7 @@ import {
   TOOL_SEARCH_SPEC,
   type DeferredToolState,
 } from "./deferred-tools.js";
-import { ToolLoopGuard } from "./loop-guard.js";
+import { ToolLoopGuard, ValidationConvergenceGuard, validationFailure } from "./loop-guard.js";
 import { isRemoteContentTool, neutralizeUntrustedTags } from "./sanitize.js";
 import { retiredToolGuidance } from "./retired-tools.js";
 import { isFatalToolError, type McpError } from "@sciencediscovery/schema";
@@ -396,6 +396,9 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
     this.loopGuard = options.loopGuard ?? new ToolLoopGuard();
   }
 
+  /** Deterministic validation failures that have repeated in this run (#2468 A9-01). */
+  private readonly validationConvergence = new ValidationConvergenceGuard();
+
   private readonly externalDiscovery = new Map<string, ToolSpec>();
   private executorVisibleNames: ReadonlySet<string> = new Set();
 
@@ -541,7 +544,10 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
     let outputRecord: ToolOutputRecord | undefined;
     const availableDeferred = this.availableDeferredState();
     if (call.argsParseError) {
-      details = { ok: false, error: { attempts: 1, code: "INVALID_TOOL_ARGUMENTS", retryable: true,
+      // A call whose JSON never parsed never reached a tool: say where it
+      // stopped so the model cannot read it as an execution failure (#2468 A8).
+      details = { ok: false, error: { attempts: 1, code: "INVALID_TOOL_ARGUMENTS",
+        phase: "validation", dispatched: false, retryable: true,
         message: `Invalid tool arguments: ${call.argsParseError}`.slice(0, 1_000) } };
       content = JSON.stringify(details);
       isError = true;
@@ -576,6 +582,46 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
       isError = true;
     } else {
       ({ content, details, isError, selfBounded, retainedContent } = await this.executeRegistered(call, signal));
+    }
+    // #2468 A9-01: the argument hash cannot see that a changed script name
+    // still violates the same wait bound. Two equivalent validation failures
+    // are answered normally (the second says one more will be blocked); the
+    // third equivalent attempt is refused without pretending it ran. Only
+    // deterministic validation failures are counted, so a 503/EOF observation
+    // failure or a legitimate retry of one execution is never blocked.
+    if (isError) {
+      const failure = validationFailure(call.name, details);
+      if (failure) {
+        const attempt = this.validationConvergence.observe(failure);
+        const bound = [failure.field, failure.constraint].filter(Boolean).join(" ");
+        if (attempt >= 3) {
+          const blocked = { ok: false, error: {
+            attempts: attempt, code: "VALIDATION_RETRY_BLOCKED", phase: "validation",
+            dispatched: false, retryable: false,
+            ...(failure.field ? { field: failure.field } : {}),
+            ...(failure.constraint ? { constraint: failure.constraint } : {}),
+            message: `${call.name} has been rejected ${attempt} times for the same argument contract`
+              + `${bound ? ` (${bound})` : ""}. Nothing was dispatched by any of them. `
+              + "Correct that value within the stated constraint, or stop retrying and report the limit; "
+              + "repeating the same invalid call will not run.",
+          } };
+          content = JSON.stringify(blocked);
+          details = blocked;
+          selfBounded = true;
+        } else if (attempt === 2) {
+          const warning = { warning: { code: "VALIDATION_RETRY_WARNING", attempts: attempt, retryable: true,
+            ...(failure.field ? { field: failure.field } : {}),
+            ...(failure.constraint ? { constraint: failure.constraint } : {}),
+            message: `This is the second identical validation failure${bound ? ` for ${bound}` : ""}. `
+              + "One more equivalent attempt will be refused without dispatch; correct the value now." } };
+          content = `${content}\n${JSON.stringify(warning)}`;
+          const base = details as { ok?: boolean; error?: Record<string, unknown> } | undefined;
+          // Keep the rejection's own code: this attempt was still an invalid
+          // call, and the warning is what the next one will cost.
+          details = { ...(base ?? { ok: false }),
+            ...(base?.error ? { error: { ...base.error, warning: { ...warning.warning } } } : warning) };
+        }
+      }
     }
     if (this.options.errorGuidance && !this.errorGuidanceShown && !signal.aborted
       && call.name !== "configuration" && this.tools.has(call.name)) {

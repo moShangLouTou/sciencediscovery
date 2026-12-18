@@ -34,6 +34,7 @@ import { sendWithFreshSession } from "./auth/run-session.js";
 import { LoginPage, hasAuthCallback, settleAuthCallback, settleAuthTicket } from "./views/LoginPage.js";
 import { AccountPage, SignedOutAccount } from "./views/AccountPage.js";
 import { cancelRun, createSession, ensureInbox, getSubagent } from "./api/sessions.js";
+import { controlIdeaResearch } from "./api/idea-tree.js";
 import { listSpecialists } from "./api/settings.js";
 import { newSessionRequest } from "./app/approval-mode-preference.js";
 import type {
@@ -233,6 +234,7 @@ export function App({ initialToken }: Props) {
   /** Which view fills the session area. The trajectory board reads the
    *  Session it was opened for, so switching Sessions returns to the chat. */
   const [sessionView, setSessionView] = useState<"conversation" | "trajectory">("conversation");
+  const [permissionHost, setPermissionHost] = useState<HTMLDivElement | null>(null);
   /** One input or result block of a tool call, shown in the panel. Like the
    *  subagent, it is a mode of the panel rather than a tab, and the two are
    *  mutually exclusive: one panel can only show one record. */
@@ -395,12 +397,16 @@ export function App({ initialToken }: Props) {
    *  than inside the panel: the searches must stay reachable while the panel is
    *  closed. */
   const evolve = useEvolve(client, state.sessionId);
+  /** The sidecar's readiness is the existing startup signal: when it turns
+   *  ready, an Idea Tree surface that hit the startup 503 re-reads instead of
+   *  leaving its notice latched. */
+  const evolveReady = evolve.status.state === "ready";
   /** The session's Idea Tree researches. Read at this level for the same reason
    *  as the searches: a card stays reachable while the task panel is closed. */
-  const idea = useIdeaResearches(client, state.sessionId);
+  const idea = useIdeaResearches(client, state.sessionId, evolveReady);
   /** Sessions written before the research API still carry a legacy tree; it is
    *  only asked for when the session has no research to describe it. */
-  const legacy = useLegacyIdeaTree(client, state.sessionId, idea.views.length === 0 && !idea.unavailable);
+  const legacy = useLegacyIdeaTree(client, state.sessionId, idea.views.length === 0 && !idea.unavailable, evolveReady);
   /** Which research the task panel shows, by id. */
   const [ideaResearchId, setIdeaResearchId] = useState<string>();
   /** True from the moment `/idea-tree <task>` is sent until the research it
@@ -1758,6 +1764,18 @@ export function App({ initialToken }: Props) {
     setWorkspaceOpen(true);
   };
 
+  /** Resume an interrupted Idea Tree research directly from its transcript card. */
+  const retryIdeaResearch = async (id: string) => {
+    const sid = state.sessionId;
+    if (!sid) return;
+    try {
+      const next = await controlIdeaResearch(client, sid, id, "continue");
+      idea.apply(next, sid);
+    } catch (reason: unknown) {
+      actions.toast(reason instanceof Error ? reason.message : String(reason), "error");
+    }
+  };
+
   /** 会话设置's row always starts a new design. A search already in the
    *  session stays reachable through its card in the transcript, so opening
    *  the newest one here would only hide the create dialog behind a run that
@@ -2307,7 +2325,7 @@ export function App({ initialToken }: Props) {
                   // predates them, and a list that could not be read. An empty
                   // column would otherwise read as "nothing was ever started"
                   // when the sidecar is down.
-                  ideaCards={idea.views.length ? <IdeaResearchCards onOpen={showIdeaResearch} views={idea.views} /> : null}
+                  ideaCards={idea.views.length ? <IdeaResearchCards onOpen={showIdeaResearch} onRetry={retryIdeaResearch} views={idea.views} /> : null}
                   ideaLegacy={legacy.graph ? (
                     <LegacyIdeaCard
                       graph={legacy.graph}
@@ -2340,6 +2358,7 @@ export function App({ initialToken }: Props) {
                   </>}
                   loading={state.loadingSession}
                   onDecidePermission={decidePermission}
+                  permissionHost={permissionHost}
                   onOpenArtifactPanel={openArtifactPanel}
                   onOpenSubagent={openSubagentDetails}
                   onOpenWorkspaceFile={openWorkspaceFile}
@@ -2374,6 +2393,7 @@ export function App({ initialToken }: Props) {
                 and the draft it holds, the caret and the palette survive the
                 queue emptying or filling mid-sentence. */
             <div className={state.queuedRuns.length > 0 ? "queue-seat" : "composer-seat"}>
+              <div className="permission-seat" ref={setPermissionHost} />
               {state.queuedRuns.length > 0 ? (
                 <QueueCard
                   onCancel={sessionReadOnly(state.detail) === undefined ? actions.cancelQueuedRun : undefined}
@@ -2417,6 +2437,7 @@ export function App({ initialToken }: Props) {
             : ideaResearch !== undefined
               ? <IdeaResearchPanel
                 client={client}
+                evolveReady={evolveReady}
                 key={ideaResearch.research.id}
                 onClose={() => setIdeaResearchId(undefined)}
                 onResearchChanged={idea.apply}

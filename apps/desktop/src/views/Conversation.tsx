@@ -56,6 +56,7 @@ import { coalesceTimeoutNotices, type RunFailureSettings } from "../run-failure.
 import { RunFailureCard } from "./RunFailureCard.js";
 import { retryAnchorContent } from "./retry-prompt.js";
 import { AnswerBlock, AssistantAvatar, AssistantTurns, StopDivider } from "./AssistantTurn.js";
+import { ToolCardStoreProvider } from "./ToolCardState.js";
 import { CopyButton } from "./CopyButton.js";
 import { UploadCards } from "./UploadCards.js";
 import { useTurnUsage } from "../app/use-turn-usage.js";
@@ -80,6 +81,7 @@ interface Props {
   detail?: SessionDetail;
   loading: boolean;
   onDecidePermission: (request: PermissionRequest, decision: PermissionDecision) => Promise<void>;
+  permissionHost?: HTMLDivElement | null;
   /** Open one subagent's execution in the workspace panel. The transcript
    *  itself only ever draws its line. */
   onOpenSubagent?: (id: string) => void;
@@ -598,6 +600,7 @@ export function Conversation({
   detail,
   loading,
   onDecidePermission,
+  permissionHost,
   onOpenSubagent,
   onOpenTool,
   onOpenArtifactPanel,
@@ -1012,8 +1015,9 @@ export function Conversation({
   };
 
   return (
-    <section className="conversation" onScroll={onScroll} ref={scroller}>
-      <div className="messages" ref={content}>
+    <ToolCardStoreProvider sessionId={sessionId}>
+      <section className="conversation" onScroll={onScroll} ref={scroller}>
+        <div className="messages" ref={content}>
         {placed.map(({ index, message }) => {
           if (failures.hiddenNoticeIds.has(message.id) || presentation.suppressedNoticeIds.has(message.id)
             || legacyPresentation.suppressedNoticeIds.has(message.id)) return null;
@@ -1171,6 +1175,7 @@ export function Conversation({
         {liveRun && leadingQuestion !== undefined ? <UserRow content={leadingQuestion} /> : null}
         {liveRun ? (
           <AssistantTurns
+            permissionHost={permissionHost}
             usage={usageFor(visibleRun.runId)}
             artifacts={artifactsByRun.get(visibleRun.runId ?? "")}
             files={filesByRun.get(visibleRun.runId ?? "")}
@@ -1243,8 +1248,9 @@ export function Conversation({
         ) : null}
         {evolve}
         {loading ? <div className="status-strip">{TEXT.boot.checking}</div> : null}
-      </div>
-    </section>
+        </div>
+      </section>
+    </ToolCardStoreProvider>
   );
 }
 

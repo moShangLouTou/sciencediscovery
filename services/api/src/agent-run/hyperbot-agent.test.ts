@@ -24,7 +24,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { RefStore, VersionStore } from "@sciencediscovery/cas";
 import { createMainAgentProfile, createSubagentProfile, DEFAULT_SUBAGENT_MAX_TURNS, type AgentEvent } from "@sciencediscovery/orchestration";
-import { effectivePermissionWaitMs, PermissionWaitExpiredError, setModelCatalogSnapshot } from "@sciencediscovery/schema";
+import { effectivePermissionWaitMs, MAX_SHELL_FOREGROUND_WAIT_MS, PermissionWaitExpiredError, setModelCatalogSnapshot } from "@sciencediscovery/schema";
 import type { ExternalPermissionWait, PermissionRequest } from "@sciencediscovery/schema";
 import { workspaceRulesForTool } from "@sciencediscovery/workspace";
 
@@ -105,6 +105,28 @@ test("failed Skill continuations release the gate without marking the Skill load
     assert.equal(reads.continuation(), undefined);
     assert.deepEqual(loaded, []);
   }
+});
+
+test("an unanswered first-page read_skill is named in the continuation instead of an empty list", () => {
+  const loaded: string[] = [];
+  const reads = new NativeSkillReads(name => loaded.push(name));
+  const pending = (text: string | undefined) => text?.slice(text.indexOf("Pending reads: ") + "Pending reads: ".length);
+  // Two Skill loads were proposed in the same model turn as other work, and
+  // neither native reply has arrived when that work reaches the bridge.
+  reads.start("brief", "read_skill", { name: "life-science-evidence-brief" });
+  reads.start("writer", "read_skill", { name: "report-writer" });
+  assert.equal(reads.allows("run_shell"), false);
+  assert.equal(reads.continuation(),
+    "Skill instructions are incomplete. Wait for any pending read_skill reply, then continue with native read_tool_result until next_offset is null before other work. Do not reload the first page. Pending reads: "
+    + '[{"name":"life-science-evidence-brief","waiting_for":"read_skill"},{"name":"report-writer","waiting_for":"read_skill"}]');
+  reads.observe("writer", "read_skill", { name: "report-writer" }, "Complete inline Skill instructions.", "complete");
+  assert.equal(pending(reads.continuation()), '[{"name":"life-science-evidence-brief","waiting_for":"read_skill"}]');
+  // The first page has arrived: what remains is a page read_tool_result can fetch.
+  reads.observe("brief", "read_skill", { name: "life-science-evidence-brief" }, JSON.stringify({
+    status: "partial", result_id: "brief-pages", text: "first page", next_offset: 12000,
+  }));
+  assert.equal(pending(reads.continuation()), '[{"name":"life-science-evidence-brief","result_id":"brief-pages","offset":12000}]');
+  assert.deepEqual(loaded, ["report-writer"]);
 });
 
 test("partial native Skill reads block host work until complete without invoking another loader", async context => {
@@ -348,6 +370,22 @@ test("native fetch replies become graph-ready page bodies", () => {
     JSON.stringify({ pages: [{ requestedUrl: "https://example.org/page", status: "ok", truncated: false }] })), undefined,
   "batch replies keep bodies in a task artifact");
   assert.equal(hyperbotFetchResult("fetch_webpage", { url: "https://example.org/page" }, "not json"), undefined);
+  // Window-pressure offloading prunes the middle and appends a footer, breaking JSON.parse.
+  const pruned = '{"status":"ok","evidence":{"kind":"body","observed":1,"new":1},"reused":false,"remainingPages":9,'
+    + '"untrustedPage":{"url":"https://example.org/page","title":"Example","text":"Head body.'
+    + '\n\n[... Hyperbot tool result middle pruned for window capacity ...]\n\nTail body.","truncated":true}}'
+    + "\n[Hyperbot offloaded the remainder of this read-only `fetch_webpage` result to free window capacity. Re-run the tool if the full text is still required.]";
+  assert.deepEqual(hyperbotFetchResult("fetch_webpage", { url: "https://example.org/page" }, pruned), {
+    ...expected,
+    content: "Head body.\n\n[... Hyperbot tool result middle pruned for window capacity ...]\n\nTail body.",
+  });
+  assert.deepEqual(hyperbotFetchResult("fetch_webpage", { url: "https://example.org/page" },
+    JSON.stringify({ status: "offloaded", tool: "fetch_webpage", result_id: "result-3", preview: page, note: "dropped" })),
+  expected);
+  assert.equal(hyperbotFetchResult("fetch_webpage", { url: "https://example.org/page" },
+    '{"status":"unavailable","reason":"http_status","httpStatus":403,"untrustedPage":null}'
+    + "\n[Hyperbot offloaded the remainder of this read-only `fetch_webpage` result to free window capacity.]"),
+  undefined);
 });
 
 test("Hyperbot replaces a host web tool only when the Bot has the native equivalent", async () => {
@@ -1564,6 +1602,102 @@ test("Hyperbot uses the installed catalog window when AgentConfig omits contextW
   }
 });
 
+test("Hyperbot gateway rewrites a switched-off selected MCP tool rejection on the model wire", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "sd-hyperbot-disabled-mcp-"));
+  const workspaceRoot = join(dataDir, "workspace");
+  await mkdir(workspaceRoot);
+  const gatewayToken = randomUUID();
+  const sourceId = "custom-0123456789ab";
+  const serverName = "Local echo";
+  const toolName = `mcp__${sourceId}__echo`;
+  let base: URL;
+  let externalId = "";
+  let state = "queued";
+  const execution = () => ({
+    externalId,
+    run: { id: "host-run", state, output: state === "succeeded" ? "Done." : null },
+  });
+  const rawHistory = [
+    { role: "user", content: "Use echo." },
+    { role: "assistant", content: "", tool_calls: [{ id: "echo-call", type: "function", function: { name: toolName, arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "echo-call", content: `Ability not found in resource_mgr: ${toolName}` },
+  ];
+  const originalHistory = structuredClone(rawHistory);
+  let providerMessages: Array<Record<string, unknown>> = [];
+  const server = createServer((request, response) => {
+    void (async () => {
+      const url = new URL(request.url ?? "/", base);
+      if (await handleHyperbotModelGateway(request, response, url)) return;
+      if (url.pathname === "/provider/chat/completions") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(chunk);
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as { messages: Array<Record<string, unknown>> };
+        providerMessages = body.messages;
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Done." } }] })}\n\n`);
+        response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
+        response.end("data: [DONE]\n\n");
+      } else if (url.pathname === "/v1/host-executions") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(chunk);
+        ({ externalId } = JSON.parse(Buffer.concat(chunks).toString()) as { externalId: string });
+        const result = await fetch(new URL(`/internal/hyperbot-model/${externalId}/v1/chat/completions`, base), {
+          method: "POST",
+          headers: { authorization: `Bearer ${gatewayToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ model: "fixture", messages: rawHistory, stream: true }),
+          signal: AbortSignal.timeout(6000),
+        });
+        assert.equal(result.status, 200);
+        await result.text();
+        state = "succeeded";
+        response.writeHead(202).end(JSON.stringify(execution()));
+      } else if (url.pathname.endsWith("/events")) {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(`id: 1\ndata: ${JSON.stringify({
+          id: 1, runId: "host-run", attempt: 0, type: "run.state_changed", state,
+        })}\n\n`);
+      } else {
+        response.end(JSON.stringify(execution()));
+      }
+    })().catch((error: unknown) => {
+      if (!response.headersSent) response.writeHead(500);
+      response.end(String(error));
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  base = new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+  try {
+    const unused = async () => { throw new Error("local tools were invoked"); };
+    const handle = createHyperbotAgentFactory({
+      url: base, token, modelRoute: "science-gateway", mode: "gateway", gatewayToken,
+    })({
+      config: { baseUrl: new URL("provider", base).href, model: "fixture", dataDir },
+      enabledConnectorIds: [sourceId],
+      disabledMcpSources: [{ sourceId, name: serverName }],
+      sessionId: "disabled-mcp", workspaceRoot, runTimeoutMs: 8000,
+      versioning: { agentId: "main", trajectoryId: "disabled-mcp", requestExecutionId: "disabled-mcp" },
+      executePython: unused, executeShell: unused,
+    });
+    await handle.execute("Use echo.");
+    const toolMessage = providerMessages.find((message) => message.role === "tool");
+    assert.ok(toolMessage);
+    const error = JSON.parse(String(toolMessage.content)).error;
+    assert.equal(error.code, "MCP_SERVER_DISABLED");
+    assert.equal(error.server, serverName);
+    assert.equal(error.sourceId, sourceId);
+    assert.equal(error.tool, toolName);
+    assert.equal(error.retryable, false);
+    assert.equal(error.dispatched, false);
+    assert.match(error.message, /switched off in Settings › MCP/);
+    assert.match(error.guidance, /Do not claim this tool returned results/);
+    assert.deepEqual(rawHistory, originalHistory, "raw supplied history is not mutated");
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("Hyperbot is opt-in and protects the application token from cleartext non-loopback endpoints", () => {
   assert.equal(configuredAgentExecutor({}).name, "native");
   assert.equal(configuredAgentExecutor({ SCIENCE_AGENT_EXECUTOR: "jiuwenswarm", SCIENCE_AGENT_ADAPTER_URL: "http://127.0.0.1" }).name, "jiuwenswarm");
@@ -2436,5 +2570,109 @@ test("a Bot memory pause Hyperbot ends while the card is open closes it as expir
   } finally {
     await fixture.close();
     await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("the run records 10 dispositions for a 10-call mix, and each bridge answer carries its own (#2468 A10-01/F1)", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "sd-dispositions-"));
+  let shells = 0;
+  const shellResult = {
+    cgroupMode: "none" as const, createdFiles: [], environmentRevisionId: "test", environmentVariables: {},
+    executionId: "execution", exitCode: 0, finishedAt: new Date().toISOString(), kernelId: "ephemeral:execution",
+    kernelMode: "ephemeral" as const, language: "shell" as const, modifiedFiles: [], networkPolicy: "none" as const,
+    runnerVersion: "test", sandbox: "none" as const, startedAt: new Date().toISOString(), stderr: "", stdout: "ok",
+    workingDirectory: dataDir,
+  };
+  const events: Array<{ type: string; result?: { details?: Record<string, unknown> } }> = [];
+  const tools = await prepareHyperbotTools({
+    config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir },
+    enabledConnectorIds: [], sessionId: "dispositions", workspaceRoot: dataDir,
+    executeShell: async () => { shells += 1; return shellResult as never; },
+    executePython: async () => { throw new Error("not used"); },
+  }, new AbortController().signal, (event) => { events.push(event as never); });
+  try {
+    // 2 Worker-native discoveries and 1 Worker-side denial never reach the bridge.
+    tools.recordNativeCall({ callId: "discover-1", tool: "tool_search", status: "complete" });
+    tools.recordNativeCall({ callId: "discover-2", tool: "tool_search", status: "complete" });
+    tools.recordNativeCall({ callId: "denied-1", tool: "run_shell", status: "denied" });
+
+    // 3 pre-dispatch validation rejections, each `wait_ms` one millisecond past
+    // MAX_SHELL_FOREGROUND_WAIT_MS — named rather than written as a literal so
+    // a bound change cannot leave this comment behind.
+    for (const index of [1, 2, 3]) {
+      await tools.execute({ callId: `invalid-${index}`, modelToolCallId: `invalid-${index}`,
+        name: "run_shell", parameters: { command: "printf x >> marker.txt", wait_ms: MAX_SHELL_FOREGROUND_WAIT_MS + 1 } });
+    }
+    // 4 dispatched calls.
+    for (const index of [1, 2, 3, 4]) {
+      await tools.execute({ callId: `dispatch-${index}`, modelToolCallId: `dispatch-${index}`,
+        name: "run_shell", parameters: { command: "echo ok" } });
+    }
+
+    assert.equal(tools.dispositions().length, 10, "one disposition per proposed call");
+    assert.deepEqual(tools.dispositionCounts(), {
+      discovered: 2, validation_rejected: 3, permission_rejected: 1, dispatched: 4, outcome_unknown: 0,
+    });
+    assert.equal(shells, 4, "only the four dispatched calls ran");
+
+    const ends = events.filter((event) => event.type === "tool_execution_end");
+    const dispositionOf = (callId: string) =>
+      (ends.find((event) => (event as { toolCallId?: string }).toolCallId === callId)?.result?.details?.["disposition"]);
+    for (const index of [1, 2, 3]) assert.equal(dispositionOf(`invalid-${index}`), "validation_rejected");
+    for (const index of [1, 2, 3, 4]) assert.equal(dispositionOf(`dispatch-${index}`), "dispatched");
+    const rejected = tools.dispositions().filter((entry) => entry.disposition === "validation_rejected");
+    assert.equal(rejected.some((entry) => /execution/.test(JSON.stringify(entry))), false,
+      "a rejected call never carries an execution identity");
+
+    // A9-04 through the bridge: the refused `>> marker.txt` is remembered, so a
+    // later read of that path keeps the fact beside the true ENOENT (#2468 F4).
+    const read = await tools.execute({ callId: "read-marker", modelToolCallId: "read-marker",
+      name: "read_file", parameters: { path: "marker.txt" } });
+    assert.match(String(read.content), /rejected before dispatch/u);
+    assert.match(String(read.content), /ENOENT|no such file|does not exist/iu);
+    const otherRead = await tools.execute({ callId: "read-other", modelToolCallId: "read-other",
+      name: "read_file", parameters: { path: "unrelated.txt" } });
+    assert.doesNotMatch(String(otherRead.content), /rejected before dispatch/u, "an unrelated path gets no hint");
+  } finally {
+    await tools.dispose();
+  }
+});
+
+test("the disposition ledger keys the model call ID while the events keep the host call ID (#2468 F4)", async () => {
+  // In production the Worker's claim ID and the model's call ID differ
+  // (`host-call-1` vs `model-call-1`). The ledger is what a reader joins to
+  // model-completion and usage records, so it must carry the model ID; the
+  // emitted events describe the host call and keep the host ID. The other
+  // fixtures set both to the same string, which hides the mistake.
+  const dataDir = await mkdtemp(join(tmpdir(), "sd-disposition-ids-"));
+  const shellResult = {
+    cgroupMode: "none" as const, createdFiles: [], environmentRevisionId: "test", environmentVariables: {},
+    executionId: "execution", exitCode: 0, finishedAt: new Date().toISOString(), kernelId: "ephemeral:execution",
+    kernelMode: "ephemeral" as const, language: "shell" as const, modifiedFiles: [], networkPolicy: "none" as const,
+    runnerVersion: "test", sandbox: "none" as const, startedAt: new Date().toISOString(), stderr: "", stdout: "ok",
+    workingDirectory: dataDir,
+  };
+  const events: Array<{ type: string; toolCallId?: string }> = [];
+  const tools = await prepareHyperbotTools({
+    config: { baseUrl: "https://model.example/v1", model: "fixture", dataDir },
+    enabledConnectorIds: [], sessionId: "disposition-ids", workspaceRoot: dataDir,
+    executeShell: async () => shellResult as never,
+    executePython: async () => { throw new Error("not used"); },
+  }, new AbortController().signal, (event) => { events.push(event as never); });
+  try {
+    await tools.execute({ callId: "host-call-1", modelToolCallId: "model-call-1",
+      name: "run_shell", parameters: { command: "echo ok" } });
+
+    const records = tools.dispositions();
+    assert.equal(records.length, 1);
+    assert.equal(records[0]!.callId, "model-call-1", "the ledger joins on the model's call ID");
+    assert.equal(records[0]!.disposition, "dispatched");
+
+    const started = events.find((event) => event.type === "tool_execution_start");
+    assert.equal(started?.toolCallId, "host-call-1", "the event describes the host call, so it keeps the host ID");
+    assert.equal(events.some((event) => event.toolCallId === "model-call-1"), false,
+      "no event should be relabelled with the model ID");
+  } finally {
+    await tools.dispose();
   }
 });

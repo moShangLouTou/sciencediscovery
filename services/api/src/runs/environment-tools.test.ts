@@ -49,6 +49,11 @@ test("the shared prompt composer gives a subagent the external-only branch", () 
   } as unknown as NativeAgentOptions;
   const prompt = composeSystemPrompt(options, new Set(["environment_list"]), []).systemPrompt;
   assert.match(prompt, /External scientific environments are available/u);
+  // Same contract as the managed branch and as run_shell's parameter description.
+  assert.match(prompt, /To run in one, pass run_shell an environment ID copied from that list/u);
+  assert.match(prompt, /run_shell without environment_id uses an active external Session selection or global-default external environment on the local Runner, and otherwise uses the system Shell sandbox \(a Managed Session selection on the local Runner resolves to no environment id, i\.e\., the system Shell sandbox\)/u);
+  assert.match(prompt, /on the local Runner, an active external Session selection, global-default external environment, or Managed Session selection suppresses an explicit environment_id/u);
+  assert.doesNotMatch(prompt, /Select an [Ee]nvironment ID/u);
   assert.doesNotMatch(prompt, /Managed scientific environments can contain/u);
 });
 

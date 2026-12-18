@@ -48,6 +48,7 @@
 import { expect, test } from "@playwright/test";
 
 import { CREATED_AT, TOKEN, TOKEN_STORAGE_KEY, installMockApi, makeSession } from "./fixtures.js";
+import { sessionSettingsDetails } from "./session-settings-fixture.js";
 
 const SESSION_ID = "session-1";
 const RESEARCH_ID = "research-1";
@@ -188,7 +189,7 @@ test("the Idea Tree journey runs from 设置 to a reloaded tree", async ({ page 
   await page.route("**/api/settings/idea-tree", (route) => route.fulfill({ json: SETTINGS }));
   // The parameters card opens on the values in force, which is the deployment's plus
   // whatever this conversation pinned. Nothing is pinned here, so the two agree.
-  await page.route("**/api/sessions/session-1/settings", (route) => route.fulfill({ json: { overrides: {}, sources: {} } }));
+  await page.route("**/api/sessions/session-1/settings", (route) => route.fulfill({ json: sessionSettingsDetails() }));
   await page.route("**/api/sessions/session-1/messages", async (route) => {
     if (route.request().method() === "POST") {
       started = true;
@@ -242,7 +243,7 @@ test("the Idea Tree journey runs from 设置 to a reloaded tree", async ({ page 
 
   // 3. Confirming writes this conversation's parameters and seeds the token; the
   // reader's send is the one that leaves, and it carries the command and the task.
-  await parameters.getByRole("button", { name: "确认", exact: true }).click();
+  await parameters.getByRole("button", { name: "确定", exact: true }).click();
   await expect(parameters).toBeHidden();
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await expect.poll(() => sentPrompt).toContain("/idea-tree");

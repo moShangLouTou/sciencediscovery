@@ -2722,6 +2722,28 @@
       ]
     },
     {
+      "source": "apps/desktop/src/views/idea/glyphs.tsx",
+      "risk": "P2",
+      "owner": "desktop",
+      "tests": [
+        {
+          "source": "apps/desktop/tests/idea-tree-view.test.tsx",
+          "layer": "ut",
+          "complexity": "C1"
+        },
+        {
+          "source": "apps/desktop/tests/idea-tree-card.test.tsx",
+          "layer": "ut",
+          "complexity": "C1"
+        },
+        {
+          "source": "apps/desktop/tests/idea-tree-override.test.tsx",
+          "layer": "ut",
+          "complexity": "C1"
+        }
+      ]
+    },
+    {
       "source": "apps/desktop/src/views/idea/IdeaTree.tsx",
       "risk": "P1",
       "owner": "desktop",
@@ -5443,6 +5465,23 @@
     },
     {
       "owner": "desktop",
+      "risk": "P2",
+      "source": "apps/desktop/src/app/chat-timing.ts",
+      "tests": [
+        {
+          "complexity": "C1",
+          "layer": "ut",
+          "source": "apps/desktop/tests/chat-timing.test.ts"
+        },
+        {
+          "complexity": "C2",
+          "layer": "ut",
+          "source": "apps/desktop/tests/workspace-chat-timing.test.ts"
+        }
+      ]
+    },
+    {
+      "owner": "desktop",
       "risk": "P1",
       "source": "apps/desktop/src/views/SearchDialog.tsx",
       "tests": [
@@ -5530,6 +5569,59 @@
       "tests": [
         {
           "source": "apps/desktop/tests/run-session.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        }
+      ]
+    },
+    {
+      "source": "packages/tools/src/loop-guard.ts",
+      "risk": "P1",
+      "owner": "tools",
+      "tests": [
+        {
+          "source": "packages/tools/src/loop-guard.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        },
+        {
+          "source": "packages/tools/src/registry.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/shell-executions.ts",
+      "risk": "P1",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/shell-executions.test.ts",
+          "layer": "ut",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/agent-run/tool-disposition.ts",
+      "risk": "P2",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/agent-run/tool-disposition.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/agent-run/rejected-creation-hints.ts",
+      "risk": "P2",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/agent-run/rejected-creation-hints.test.ts",
           "layer": "ut",
           "complexity": "C2"
         }
@@ -5976,6 +6068,18 @@
       "tests": [
         {
           "source": "packages/schema/src/project-runner-selection.test.ts",
+          "layer": "ut",
+          "complexity": "C1"
+        }
+      ]
+    },
+    {
+      "source": "packages/schema/src/starter-bootstrap-timing.ts",
+      "risk": "P2",
+      "owner": "schema",
+      "tests": [
+        {
+          "source": "packages/schema/src/starter-bootstrap-timing.test.ts",
           "layer": "ut",
           "complexity": "C1"
         }
@@ -6539,6 +6643,54 @@
       ]
     },
     {
+      "source": "services/api/src/agent-run/first-turn-warmup.ts",
+      "risk": "P2",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/agent-run/first-turn-warmup.test.ts",
+          "layer": "ut",
+          "complexity": "C1"
+        }
+      ]
+    },
+    {
+      "source": "services/api/src/agent-run/chat-timing.ts",
+      "risk": "P2",
+      "owner": "api",
+      "tests": [
+        {
+          "source": "services/api/src/agent-run/chat-timing.test.ts",
+          "layer": "ut",
+          "complexity": "C1"
+        }
+      ]
+    },
+    {
+      "source": "apps/desktop/src/api/stream.ts",
+      "risk": "P1",
+      "owner": "desktop",
+      "tests": [
+        {
+          "source": "apps/desktop/tests/api-client.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        }
+      ]
+    },
+    {
+      "source": "apps/desktop/src/state/storage.ts",
+      "risk": "P1",
+      "owner": "desktop",
+      "tests": [
+        {
+          "source": "apps/desktop/tests/bootstrap.test.ts",
+          "layer": "ut",
+          "complexity": "C2"
+        }
+      ]
+    },
+    {
       "source": "services/api/src/runs/steer.ts",
       "risk": "P1",
       "owner": "api",
@@ -6707,6 +6859,30 @@
         {
           "source": "application/test/shell-build-process.st.test.ts",
           "layer": "st",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "apps/desktop/src/app/tool-card-state.ts",
+      "risk": "P1",
+      "owner": "desktop",
+      "tests": [
+        {
+          "source": "apps/desktop/tests/tool-card-handoff.test.tsx",
+          "layer": "ut",
+          "complexity": "C3"
+        }
+      ]
+    },
+    {
+      "source": "apps/desktop/src/views/ToolCardState.tsx",
+      "risk": "P1",
+      "owner": "desktop",
+      "tests": [
+        {
+          "source": "apps/desktop/tests/tool-card-handoff.test.tsx",
+          "layer": "ut",
           "complexity": "C3"
         }
       ]

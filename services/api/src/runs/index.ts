@@ -50,6 +50,7 @@ import { versioningAuthorities } from "../agent-run/versioning-authorities.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 
 import type { EvolveToolRuntime } from "@sciencediscovery/evolve";
 import { RefStore, VersionStore, type TrajectoryStep } from "@sciencediscovery/cas";
@@ -223,6 +224,13 @@ import { classifySubagentFailure } from "@sciencediscovery/specialist";
 import { jiuwenSwarmConfigFromEnv } from "../agent-run/jiuwenswarm-agent.js";
 import { hyperbotConfigFromEnv, hyperbotWebSearchAvailable, type HyperbotAgentConfig } from "../agent-run/hyperbot-agent.js";
 import { resolveHyperbotConnection } from "../agent-run/hyperbot-connection.js";
+import {
+  endChatTiming,
+  finishChatTiming,
+  markChatTiming,
+  spanChatTiming,
+  startChatTiming,
+} from "../agent-run/chat-timing.js";
 import { createConfigurationAgentTools } from "../configuration/agent-tools.js";
 import { runMainRequestExecution, runSubagentTask } from "../agent-run/orchestrators.js";
 import { assertPlanningEvidence, deliveredReferences, evidenceConflict, researchProgress } from "../agent-run/research-progress.js";
@@ -1228,6 +1236,7 @@ async function executeAgentRun(
   } catch (error) {
     throw new ApiStatusError(400, error instanceof Error ? error.message : "Composer references are invalid");
   }
+  markChatTiming(runId, "prep.history", "code");
   let activeSkills: RuntimeSkillSnapshot[];
   let selectedContract: ReturnType<typeof selectedWorkflowContract>;
   let workflowProfiles: WorkflowProfiles[];
@@ -1960,7 +1969,7 @@ async function executeAgentRun(
     sourcePathPrefix?: string,
     parentSubagentId?: string,
     citationChainEnabled = memoryGraphSink.enabled,
-  ): Pick<WorkspaceAgentOptions, "declareArtifact" | "getFileProvenance" | "listArtifacts" | "readArtifact" | "materializeArtifact"> => ({
+  ): Pick<WorkspaceAgentOptions, "declareArtifact" | "getFileProvenance" | "listArtifacts" | "listSubagentArtifacts" | "readArtifact" | "materializeArtifact"> => ({
     materializeArtifact: (input, signal) => materializeArtifact(store, { ...input, signal, sessionId, workspaceRoot, sourcePathPrefix, subagentId: parentSubagentId }),
     declareArtifact: async (input) => {
       const targetArtifact = input.artifactId ? store.getProjectArtifact(session.projectId, input.artifactId) : undefined;
@@ -2013,6 +2022,17 @@ async function executeAgentRun(
       );
     },
     listArtifacts: async () => store.listProjectArtifacts(session.projectId),
+    listSubagentArtifacts: async (subagentId) => {
+      const byArtifactId = new Map<string, { artifactId: string; name: string; version: number }>();
+      for (const { artifact, version } of store.listSessionArtifactOutputs(sessionId)) {
+        if (version.turnId !== subagentId) continue;
+        const existing = byArtifactId.get(artifact.id);
+        if (!existing || version.version > existing.version) {
+          byArtifactId.set(artifact.id, { artifactId: artifact.id, name: artifact.name, version: version.version });
+        }
+      }
+      return [...byArtifactId.values()];
+    },
     readArtifact: async (input) => {
       const artifact = input.artifactId
         ? store.getProjectArtifact(session.projectId, input.artifactId)
@@ -2082,6 +2102,7 @@ async function executeAgentRun(
       });
     },
     enabledConnectorIds: settingsSnapshot.enabledConnectorIds,
+    disabledMcpSources: mcpCatalog.disabledSources(settingsSnapshot.enabledConnectorIds),
     analysisPreflightEnabled: Boolean(workflowContract?.analysisPreflight || workflowProfiles.some(workflow => workflow.profiles.some(profile => profile.contract.analysisPreflight))),
     workflowProfiles: workflowProfiles.map(workflow => ({ skillId: workflow.skillId, profiles: workflow.profiles.map(({ id, description }) => ({ id, description })) })),
     // A disclosure an earlier run of this Session already paid for stays paid.
@@ -2664,6 +2685,7 @@ async function executeAgentRun(
             resolveModelToken: () => store.getModelApiToken(selectedModel.id),
             ...(store.isManagedCreditsModel(selectedModel.id) ? {} : { modelTokenRenewalWaitMs: 0 }),
             enabledConnectorIds: subagentConnectorIds,
+            disabledMcpSources: mcpCatalog.disabledSources(subagentConnectorIds),
             ...(bridgeExternalApprovals ? { requestApproval, externalApprovalWaits } : {}),
             ...(scientificEnvironments ? { environments: scientificEnvironments } : {}),
             managedEnvironmentsAvailable: runnerHealth?.scientificEnvs?.available === true,
@@ -3340,6 +3362,12 @@ async function executeAgentRun(
   if (sessionSpecialist?.allowedTools !== undefined) {
     mainProfile.toolPolicy.allowedToolNames = [...sessionSpecialist.allowedTools];
   }
+  // Chat-timing locals for the model leg: `turn_start` marks when the request is
+  // about to be sent, the first `text_delta` the first token, and
+  // `response_settled` the end of this turn's reply. Reset each turn so
+  // multi-turn runs stay accurate.
+  let modelTurnStartMs: number | undefined;
+  let modelFirstTextMs: number | undefined;
   const observeMainEvent: NonNullable<import("../agent-run/create-agent-run.js").AgentRunBindings["observer"]> = (event) => {
     const publish = (value: RunStreamEvent) => emit({ ...value, ...(event.evidence ? { evidence: event.evidence } : {}) });
     const observation = capabilityObservationEvent(event, "main");
@@ -3362,12 +3390,17 @@ async function executeAgentRun(
     }
     if (event.type === "turn_start") {
       turnNumber += 1;
+      modelTurnStartMs = performance.now();
+      modelFirstTextMs = undefined;
       void publish({ phase: "thinking", turn: turnNumber, type: "agent.phase" });
     }
     if (event.type === "response_start") {
       void publish({ responseId: event.responseId, turn: turnNumber, type: "assistant.response.started" });
     }
     if (event.type === "response_settled") {
+      if (modelFirstTextMs !== undefined) {
+        spanChatTiming(runId, "model.reply_stream", "model", modelFirstTextMs);
+      }
       void publish({ responseId: event.responseId, turn: turnNumber, type: "assistant.response.settled" });
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_delta") {
@@ -3383,6 +3416,10 @@ async function executeAgentRun(
       void publish({ type: "turn.continued", ...(event.stalled ? { stalled: true } : {}) });
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      if (modelFirstTextMs === undefined && modelTurnStartMs !== undefined) {
+        modelFirstTextMs = performance.now();
+        spanChatTiming(runId, "model.first_token", "model", modelTurnStartMs);
+      }
       assistantText += event.assistantMessageEvent.delta;
       void publish({
         delta: event.assistantMessageEvent.delta,
@@ -3552,11 +3589,12 @@ async function executeAgentRun(
     }
     lastAgentUsage = unreportedModelUsage();
     taskInvocationAttempted = true;
+    markChatTiming(runId, "prep.prompt", "code");
     // The first collect runs here rather than beside the setup above: it is
     // inside the `try` whose `finally` stops the timer, so a setup failure
     // cannot leave a collect writing for a run that never executed.
     //
-    // It can legitimately collect nothing. The agent exists by now — 
+    // It can legitimately collect nothing. The agent exists by now —
     // `executeAgentRun` creates it before its first await — but a backend
     // that decides from its own configuration (JiuwenSwarm reading whether
     // Swarm's sub-agents are on) only answers after its own setup, so this
@@ -3569,6 +3607,7 @@ async function executeAgentRun(
     });
     startCollect();
     const initialResult = await started;
+    markChatTiming(runId, "agent.execute", "model");
     if (initialResult.suspended) {
       const request = listConfigurationInteractions(store, sessionId).find((item) =>
         item.runId === runId && CONFIGURATION_PENDING_STATES.has(item.state));
@@ -3684,6 +3723,8 @@ async function executeAgentRun(
     await persistObservedTimeouts();
     await flushWorkspaceRefresh();
     await store.updateSessionRun(sessionId, runId, { assistantMessageId: message.id });
+    markChatTiming(runId, "finalize", "code");
+    finishChatTiming(runId, "completed");
     await emit({
       files: await listWorkspaceFiles(store, sessionId),
       // Re-read so the streamed run.completed carries the chip references
@@ -3959,6 +4000,10 @@ export async function cancelQueuedRunBeforeExecution(
     finishedAt: new Date().toISOString(),
   });
   if (!cancelled) return undefined;
+  // A queued run owns a timing entry from its message request; cancelling it
+  // before execution is this run's terminal state, so release that entry here
+  // (the executed path releases its own in the scheduler's finally).
+  endChatTiming(runId);
   runLog.info("run_cancelled", { reason: "cancelled_before_execution", runId, sessionId });
   await publishRunEvent(store, sessionId, runId, {
     files: await terminalWorkspaceFiles(store, sessionId),
@@ -5036,6 +5081,7 @@ export function scheduleSessionRuns(
           continue;
         }
         currentRun = started;
+        markChatTiming(next.id, "queue.wait", "queue");
         runLog.info("run_started", { runId: next.id, sessionId });
         // One event that cannot be stored must not take the rest of the run's
         // timeline with it, and a discarded publication must not reach the
@@ -5209,6 +5255,7 @@ export function scheduleSessionRuns(
               sessionId,
             });
           }
+          endChatTiming(next.id);
           currentRun = undefined;
           failures = 0;
         }
@@ -5527,6 +5574,7 @@ export async function streamAgentRun(
   evolve: EvolveRuntimeFactory | undefined,
   executionGovernance?: ExecutionGovernance,
 ): Promise<void> {
+  const chatTimingEntryMs = performance.now();
   const run = await createQueuedRun(
     store,
     skillCatalog,
@@ -5536,6 +5584,8 @@ export async function streamAgentRun(
     body,
     ideaTreeRepository,
   );
+  startChatTiming(run.id, sessionId, chatTimingEntryMs);
+  markChatTiming(run.id, "queue.create", "code");
   scheduleSessionRuns(
     store,
     runnerClient,

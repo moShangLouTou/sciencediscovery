@@ -59,7 +59,7 @@ test("system prompt shows produced images by path and links produced files", () 
   assert.match(prompt, /save it as an image file such as PNG/);
   assert.match(prompt, /Declare the useful ones as artifacts/);
   assert.ok(prompt.includes(MAIN_AGENT_FILE_REFERENCE_GUIDANCE));
-assert.equal(WORKSPACE_SYSTEM_PROMPT_VERSION, "m8.9.9");
+assert.equal(WORKSPACE_SYSTEM_PROMPT_VERSION, "m8.9.10");
 });
 
 test("the file-reference guidance reaches the main agent, not a subagent", () => {
@@ -90,6 +90,31 @@ test("managed environment prompt directs mutations through governed tools", () =
   assert.match(prompt, /omit unnecessary exact == pins/i);
   assert.match(prompt, /upgrade or align packages with environment_install/i);
   assert.doesNotMatch(prompt, /only the user can create, install, delete/);
+  // Both the run_shell rule in WORKSPACE_RULES and the environment paragraph
+  // must agree with run_shell's parameter description and prepareShell's
+  // precedence: never tell the model unconditionally to select an ID, and
+  // state that an active local Session selection or global default takes
+  // precedence over an explicit environment_id.
+  assert.match(prompt, /Omit environment_id unless a command needs a specific environment from environment_list/u);
+  assert.match(prompt, /To run in a specific managed or external environment, pass run_shell an environment ID copied from environment_list/u);
+  assert.match(prompt, /run_shell without environment_id uses an active external Session selection or global-default external environment on the local Runner, and otherwise uses the system Shell sandbox \(a Managed Session selection on the local Runner resolves to no environment id, i\.e\., the system Shell sandbox\)/u);
+  assert.match(prompt, /on the local Runner, an active external Session selection, global-default external environment, or Managed Session selection suppresses an explicit environment_id/u);
+  assert.doesNotMatch(prompt, /Select an [Ee]nvironment ID/u);
+});
+
+test("composed prompts omit unconditional environment-ID selection across visibility modes", () => {
+  const prompts = [
+    buildWorkspaceSystemPrompt([], true),
+    buildWorkspaceSystemPrompt([], false),
+    buildWorkspaceSystemPrompt([], true, { visibleToolNames: new Set(["run_shell"]) }),
+    buildWorkspaceSystemPrompt([], true, { disclosedToolNames: new Set(["run_shell"]) }),
+    WORKSPACE_SYSTEM_PROMPT,
+    BASE_WORKSPACE_SYSTEM_PROMPT,
+  ];
+  for (const prompt of prompts) {
+    assert.doesNotMatch(prompt, /Select an [Ee]nvironment ID/u);
+    assert.match(prompt, /Omit environment_id unless a command needs a specific environment from environment_list/u);
+  }
 });
 
 test("system prompt lists selected skill metadata without injecting instructions", () => {

@@ -32,7 +32,7 @@ import { verifySwarmRuntime } from "../../../test/api/swarm-runtime.fixture.js";
 import { expect, test as base, type Product } from "./system-fixture.js";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
-const tag = ["@category:st", "@status:external", "@isolation:global", "@os:linux", "@arch:amd64", "@model:mock", "@mocked", "@swarm:required"];
+const tag = ["@category:st", "@status:external", "@isolation:global", "@os:linux", "@arch:amd64", "@arch:arm64", "@model:mock", "@mocked", "@swarm:required"];
 const general = "scientific-hypothesis-general/v1";
 const water = "water-treatment-materials/v1";
 const hypothesis = "Repeated reference readings reduce measurement drift.";
@@ -218,7 +218,7 @@ test("Desktop shows the general assessor label from the running Swarm research e
     await expect(progress).not.toContainText("scientificValidity");
     expect((await researchView(product, workspace.sessionId, id)).research.template?.id).toBe(general);
     provider.release();
-    await expect(progress).toContainText("Completed", { timeout: 30_000 });
+    await expect(progress).toContainText("Research completed", { timeout: 30_000 });
   } finally { await provider.close(); }
 });
 
@@ -283,7 +283,7 @@ test("Desktop resumes the same paused Swarm research without repeating its saved
 
     provider.release();
     await panel.getByRole("button", { name: "Continue", exact: true }).click();
-    await expect(progress).toContainText("Completed", { timeout: 30_000 });
+    await expect(progress).toContainText("Research completed", { timeout: 30_000 });
     const resumed = candidateOf(await researchView(product, workspace.sessionId, id));
     expect(resumed).toMatchObject({ id: first?.id, stages: { design: savedDesign }, status: "done", score: 6 });
     const research = await product.api(researchList(workspace.sessionId)) as { items: IdeaResearchSummary[] };

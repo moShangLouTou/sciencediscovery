@@ -12,7 +12,7 @@ import { nodeExtraSources, nodeSources, pythonProjects, pythonSources } from '..
 import { normalizeTags } from '../test/support/tagged/tags.mjs';
 import { gate, route } from './tier-policy.mjs';
 
-const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64'] });
+const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64', 'arch:arm64'] });
 const readWorkflow = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
 const workflow = readWorkflow('ci');
@@ -378,7 +378,7 @@ function declaredTagArrays(text, source) {
  * still selects `fixture:standard`, which a guard that merely grepped for
  * `fixture:` would miss.
  */
-const externalStTags = ['category:st', 'tier:l2', 'status:external', 'os:linux', 'arch:amd64', 'npu:none', 'judge:none'];
+const externalStTags = ['category:st', 'tier:l2', 'status:external', 'os:linux', 'arch:amd64', 'arch:arm64', 'npu:none', 'judge:none'];
 
 function isExternalSt(tags) {
   const set = new Set(tags);
@@ -445,8 +445,18 @@ test('accounting and the final gate reject failures and unexpected paid jobs', (
   const publish = readWorkflow('release').split('  publish:\n')[1];
   assert.match(publish, /^    needs: \[version, gate, st-external\]/m);
   const tagPush = { event: 'push', refType: 'tag' };
-  assert.equal(eligible(condition(publish), {}, tagPush), true);
-  assert.equal(eligible(condition(publish), {}, { ...tagPush, success: false }), false);
-  assert.equal(eligible(condition(publish), {}, { ...tagPush, event: 'workflow_dispatch' }), false);
-  assert.equal(eligible(condition(publish), {}, { ...tagPush, refType: 'branch' }), false);
+  const signed = { version: { result: 'success', outputs: { sign_macos: 'true' } } };
+  const unsigned = { version: { result: 'success', outputs: { sign_macos: 'false' } } };
+  // A tag push publishes its draft (first-install DMG + uninstaller; no feed).
+  assert.equal(eligible(condition(publish), unsigned, tagPush), true);
+  assert.equal(eligible(condition(publish), unsigned, { ...tagPush, success: false }), false);
+  assert.equal(eligible(condition(publish), unsigned, { ...tagPush, refType: 'branch' }), false);
+  // A Release dispatch publishes at its tag only when it asked for the signed
+  // macOS build — the one build whose feed Squirrel.Mac can install. A dispatch
+  // on a branch, or without sign-macos, neither publishes nor builds a draft
+  // for a version no tag names.
+  const dispatchAtTag = { event: 'workflow_dispatch', refType: 'tag' };
+  assert.equal(eligible(condition(publish), signed, dispatchAtTag), true);
+  assert.equal(eligible(condition(publish), unsigned, dispatchAtTag), false);
+  assert.equal(eligible(condition(publish), signed, { event: 'workflow_dispatch', refType: 'branch' }), false);
 });

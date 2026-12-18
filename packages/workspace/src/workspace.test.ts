@@ -24,6 +24,7 @@ import { Check } from "typebox/value";
 
 import {
   SYSTEM_SHELL_ENVIRONMENT_REVISION_ID,
+  MAX_SHELL_FOREGROUND_WAIT_MS,
   type ConnectorResult,
   type CreateSkillPackageRequest,
   type Subagent,
@@ -387,6 +388,91 @@ test("run_shell missing or dual command/scriptPath returns retryable INVALID_TOO
     assert.match(details.error.message, /no run_python or run_r/);
   }
   assert.equal(executed, 0, "invalid argument shapes never reach the shell");
+});
+
+test("run_shell answers an out-of-range wait before dispatch and names the bound (#2468 A8)", async () => {
+  const max = MAX_SHELL_FOREGROUND_WAIT_MS;
+  const legalValues = [0, max, "0", String(max)] as const;
+  const illegalValues = [-1, max + 1, max * 2, "abc"] as const;
+  for (const wait of [...legalValues, ...illegalValues]) {
+    let started = 0;
+    let markerWrites = 0;
+    const execution = { id: "execution", state: "completed" } as import("@sciencediscovery/schema").AgentShellExecution;
+    const tools = createWorkspaceTools(process.cwd(), {
+      enabledConnectorIds: [],
+      executePython: async () => { throw new Error("legacy tool must not run"); },
+      executeShell: async () => { throw new Error("managed path only"); },
+      shellExecutions: {
+        start: async (code) => {
+          started += 1;
+          if (code.includes("marker")) markerWrites += 1;
+          return execution;
+        },
+        wait: async () => execution, get: async () => execution, list: () => [execution],
+        logs: async () => ({ chunks: [], nextCursor: 0, truncated: false, retentionTruncated: false }), cancel: async () => execution,
+      },
+    });
+    const tool = tools.find((candidate) => candidate.name === "run_shell");
+    assert.ok(tool);
+
+    const legal = (legalValues as readonly unknown[]).includes(wait);
+    const result = await tool.execute("shell-wait", { command: "printf 'x' >> marker.txt", wait_ms: wait } as never);
+    const details = result.details as { error: Record<string, unknown> };
+    if (legal) {
+      assert.equal(result.isError, false, `wait_ms=${String(wait)} is inside the bound and runs normally`);
+      assert.equal(started, 1);
+      assert.equal(markerWrites, 1);
+      continue;
+    }
+    assert.equal(result.isError, true, `wait_ms=${String(wait)} is outside the bound`);
+    assert.equal(details.error["code"], "INVALID_TOOL_ARGUMENTS");
+    assert.equal(details.error["phase"], "validation");
+    assert.equal(details.error["dispatched"], false, "nothing reached the Runner");
+    assert.equal(details.error["field"], "wait_ms");
+    assert.equal(details.error["received"], wait);
+    assert.equal(details.error["constraint"], `0..${max}`);
+    assert.match(String(details.error["message"]), new RegExp(`0\\.\\.${max}`, "u"));
+    assert.match(String(details.error["message"]), /No command was dispatched and no file was written/u);
+    assert.equal(started, 0, "an out-of-range wait never dispatches");
+    assert.equal(markerWrites, 0, "and writes no marker");
+  }
+});
+
+test("run_shell's schema still names the bound the execute path enforces (#2468 A8)", () => {
+  const tools = createWorkspaceTools(process.cwd(), {
+    enabledConnectorIds: [],
+    executePython: async () => { throw new Error("legacy tool must not run"); },
+    executeShell: async () => { throw new Error("not used"); },
+  });
+  const tool = tools.find((candidate) => candidate.name === "run_shell");
+  assert.ok(tool);
+  const wait = (tool.parameters as { properties: { wait_ms: { description?: string } } }).properties.wait_ms;
+  assert.match(wait.description ?? "", new RegExp(`0\\.\\.${MAX_SHELL_FOREGROUND_WAIT_MS}`, "u"),
+    "the model still sees the contract in the schema");
+  assert.match(wait.description ?? "", /numeric string/u, "and that a numeric string is accepted is stated");
+});
+
+test("run_shell's environment_id says when to omit it and where a valid id comes from", () => {
+  const tools = createWorkspaceTools(process.cwd(), {
+    enabledConnectorIds: [],
+    executePython: async () => { throw new Error("legacy tool must not run"); },
+    executeShell: async () => { throw new Error("not used"); },
+  });
+  const tool = tools.find((candidate) => candidate.name === "run_shell");
+  assert.ok(tool);
+  const environment = (tool.parameters as { properties: { environment_id: { description?: string } } }).properties.environment_id;
+  // Told to pass an id but shown no list, a model invents one ("default") and
+  // the Runner fails the whole call as an unknown environment.
+  assert.match(environment.description ?? "", /[Oo]mit/u, "the model learns that the system Shell needs no id");
+  assert.match(environment.description ?? "", /active external Session selection or global-default external environment.*local Runner.*system Shell sandbox/u,
+    "and that active local external defaults take effect before the system Shell");
+  assert.match(environment.description ?? "", /Managed Session selection on the local Runner resolves to no environment id, i\.e\., the system Shell sandbox/u,
+    "and that Managed mode leaves run_shell on the system Shell sandbox");
+  assert.match(environment.description ?? "", /environment_list/u, "and which tool reports real ids");
+  assert.match(environment.description ?? "", /never guess/u, "and that an invented id is not an option");
+  assert.match(environment.description ?? "", /external Session selection, global-default external environment, or Managed Session selection suppresses an explicit environment_id/u,
+    "and that active local Session or Managed selections suppress a passed id");
+  assert.doesNotMatch(tool.description, /Choose runner_id and environment_id/u);
 });
 
 for (const selection of [
@@ -2718,6 +2804,50 @@ test("two task tool calls can run subagents concurrently", async () => {
   assert.match(task.description, /child workspace is isolated/);
 });
 
+test("task tool uses listSubagentArtifacts so shared-name versions list the child's own artifact", async () => {
+  const timestamp = new Date().toISOString();
+  const tools = createWorkspaceTools(process.cwd(), {
+    enabledConnectorIds: [],
+    executePython: async () => { throw new Error("not used"); },
+    // Simulate a second child appending v2 to an Artifact whose originMeta.subagentId belongs to the first child.
+    listArtifacts: async () => [{
+      createdAt: timestamp,
+      createdInSessionId: "session-1",
+      createdInSessionTitle: "Session 1",
+      currentVersion: 2,
+      id: "shared-artifact",
+      kind: "markdown",
+      logicalName: "notes.md",
+      name: "notes.md",
+      origin: "llm_declared",
+      originMeta: { subagentId: "subagent-first" },
+      projectId: "project-1",
+      sessionId: "session-1",
+      updatedAt: timestamp,
+    }],
+    listSubagentArtifacts: async (subagentId) => subagentId === "subagent-second"
+      ? [{ artifactId: "shared-artifact", name: "notes.md", version: 2 }]
+      : [],
+    runSubagent: async (input): Promise<Subagent> => ({
+      createdAt: timestamp,
+      id: `subagent-${input.description}`,
+      input,
+      maxTurns: DEFAULT_SUBAGENT_MAX_TURNS,
+      parentTurnId: "turn-1",
+      sessionId: "session-1",
+      status: "completed",
+      steps: [],
+      timeoutSeconds: DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+      turnCount: 1,
+    }),
+  });
+  const task = tools.find((candidate) => candidate.name === "task");
+  assert.ok(task);
+  const res = await task.execute("task-second", { description: "second", prompt: "Write notes" });
+  const summary = JSON.parse((res.content[0] as { text: string }).text);
+  assert.deepEqual(summary.artifacts, [{ artifact_id: "shared-artifact", name: "notes.md", version: 2 }]);
+});
+
 test("task tool summarizes failed subagents with status contract metadata", async () => {
   const timestamp = new Date().toISOString();
   const tools = createWorkspaceTools(process.cwd(), {
@@ -2924,7 +3054,13 @@ test("Shell background mode and management tools do not start additional Shells"
   await shell.execute("foreground", { command: "echo next", wait_ms: 5 });
   assert.equal(JSON.parse(calls[3]!).input.background, false);
   assert.equal(calls.at(-1), "wait:job:5");
-  assert.equal((shell.parameters as { properties?: { wait_ms?: { maximum?: number } } }).properties?.wait_ms?.maximum, 300_000);
+  // A8 moved the bound out of the structural schema into execute: the model
+  // still sees it in the description, and the union no longer carries `maximum`
+  // (a structural maximum would reject before execute again). The expected text
+  // is built from the constant, not written as a literal, so a change to the
+  // bound cannot leave this assertion describing an older one.
+  assert.match((shell.parameters as { properties?: { wait_ms?: { description?: string } } }).properties?.wait_ms?.description ?? "",
+    new RegExp(`0\\.\\.${MAX_SHELL_FOREGROUND_WAIT_MS}`, "u"));
   await shell.execute("foreground-default-wait", { command: "echo next" });
   assert.equal(calls.at(-1), "wait:job:30000");
   const statusTool = tools.find((tool) => tool.name === "execution_status")!;
