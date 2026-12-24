@@ -25,7 +25,7 @@ import type { TestContext } from "node:test";
 
 import type { McpGovernanceBroker } from "@sciencediscovery/data-source";
 import type { RunnerClient } from "@sciencediscovery/executor";
-import { ExecutionBlocks, type AgentPermissionRuntime, type PrivilegeRequest } from "@sciencediscovery/governance";
+import { ExecutionBlocks, permissionMatcherResource, type AgentPermissionRuntime, type PrivilegeRequest } from "@sciencediscovery/governance";
 import { createBuiltinMcpSourceRegistry } from "@sciencediscovery/mcp-sources";
 import { prepareShellExecutionContext, type ProvenanceRecorder } from "@sciencediscovery/provenance";
 import type { PermissionAuthorization, SandboxKind, SandboxPtcBridge } from "@sciencediscovery/schema";
@@ -252,6 +252,9 @@ test("bubblewrap local execution pre-authorizes once, mounts unix bridge, suppre
   await f.bindings.shellExecutions!.start("echo hi", { ptcSources: ["pubmed"] }, undefined, "shell-call-bw", "local");
   const connectorCards = f.privileges.filter((p) => p.action === "connector");
   assert.equal(connectorCards.length, 1);
+  const resource = connectorCards[0]!.resource;
+  assert.match(resource, /^ptc:[0-9a-f]{24}$/);
+  assert.equal(permissionMatcherResource("connector", resource), resource, "distinct PTC tool sets must not collapse onto ptc:read-only");
   assert.match(connectorCards[0]!.summary, /Independent of sandbox networkPolicy/);
   assert.match(connectorCards[0]!.summary, /pubmed:search/);
 

@@ -589,7 +589,11 @@ export function createWorkspaceExecutionBindings(
         const ptcAuthorization = await options.permission.requirePrivilege({
           action: "connector",
           executionId: options.executionId,
-          resource: `ptc:read-only:${createHash("sha256").update(JSON.stringify({
+          // Keep the hash in segment 2 because `permissionMatcherResource` and
+          // Desktop `permissionMatchingKey` match connectors on the first two
+          // colon-separated segments; `ptc:read-only:<hash>` would collapse
+          // distinct PTC executions onto one shared `ptc:read-only` key.
+          resource: `ptc:${createHash("sha256").update(JSON.stringify({
             executionId: options.executionId,
             tools: grantedToolKeys,
           })).digest("hex").slice(0, 24)}`,
