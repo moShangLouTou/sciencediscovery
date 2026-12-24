@@ -85,6 +85,10 @@ export interface InvokeMcpToolRequest {
   toolCallId: string;
   toolId: string;
   turnId: string;
+  /** Owning model-level tool call (e.g., `run_shell`) for nested PTC calls. */
+  parentToolCallId?: string;
+  /** Per-execution PTC bridge identifier when invoked from `run_shell`. */
+  ptcExecutionId?: string;
   /** When set, this search ran inside a subagent: products hang off the
    * subagent's child SubTask instead of a per-search SubTask. Absent in
    * main-agent context — behavior unchanged. */
@@ -444,6 +448,8 @@ export class McpGovernanceBroker {
       ...(source.manifest.transport.mcpServerId ? { mcpServerId: source.manifest.transport.mcpServerId } : {}),
       ...(tool.mcpToolName ? { mcpToolName: tool.mcpToolName } : {}),
       ...(options.permissionAuthorizationId ? { permissionAuthorizationId: options.permissionAuthorizationId } : {}),
+      ...(options.request.parentToolCallId ? { parentToolCallId: options.request.parentToolCallId } : {}),
+      ...(options.request.ptcExecutionId ? { ptcExecutionId: options.request.ptcExecutionId } : {}),
       projectId: options.request.projectId,
       ...(options.queueWaitMs !== undefined ? { queueWaitMs: options.queueWaitMs } : {}),
       ...(options.rawResponse ? { rawResponse: options.rawResponse } : {}),
@@ -530,6 +536,8 @@ export class McpGovernanceBroker {
           license: source.manifest.governance.license,
           normalizedResult: cached.normalizedResult,
           ...(permissionAuthorizationId ? { permissionAuthorizationId } : {}),
+          ...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
+          ...(request.ptcExecutionId ? { ptcExecutionId: request.ptcExecutionId } : {}),
           projectId: request.projectId,
           rawResponse: cached.rawResponse,
           request: requestRef,
@@ -710,7 +718,9 @@ export class McpGovernanceBroker {
       const response = await this.gateway.invoke({
         arguments: input,
         context: {
+          ...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
           projectId: request.projectId,
+          ...(request.ptcExecutionId ? { ptcExecutionId: request.ptcExecutionId } : {}),
           sessionId: request.sessionId,
           toolCallId: request.toolCallId,
           turnId: request.turnId,
@@ -861,6 +871,8 @@ export class McpGovernanceBroker {
       ...(tool.mcpToolName ? { mcpToolName: tool.mcpToolName } : {}),
       normalizedResult,
       ...(permissionAuthorizationId ? { permissionAuthorizationId } : {}),
+      ...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
+      ...(request.ptcExecutionId ? { ptcExecutionId: request.ptcExecutionId } : {}),
       projectId: request.projectId,
       queueWaitMs,
       rawResponse,
