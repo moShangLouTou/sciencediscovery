@@ -390,12 +390,23 @@ export interface ShellExecutionRequest extends ShellRecoveryOptions {
    * absent for host/direct execution and for Python/R runs.
    */
   githubReadToken?: string;
+  /**
+   * Ephemeral per-execution connection to the API-hosted PTC bridge. Travels
+   * with the execution (never persisted inside the permission epoch or returned
+   * in execution results); the Runner redacts `token` from logs and env output.
+   */
+  ptcBridge?: SandboxPtcBridge;
   /** Logical persistent workspace resolved below the runner's own data root. */
   runnerWorkspaceKey?: string;
   /** See ScientificExecutionRequest.workspaceExternalRoot. */
   workspaceExternalRoot?: string;
   workspaceRoot: string;
 }
+
+/** Per-execution connection descriptor for the governed PTC HTTP/JSON bridge. */
+export type SandboxPtcBridge =
+  | { kind: "unix"; socketPath: string; token: string }
+  | { kind: "tcp"; port: number; token: string };
 
 /** Actionable interpretation of a Shell failure; stderr remains the source evidence. */
 export interface ShellExecutionDiagnostic {
