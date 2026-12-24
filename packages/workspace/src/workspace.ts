@@ -626,7 +626,7 @@ export interface WorkspaceToolOptions {
     }, signal?: AbortSignal): Promise<unknown>;
   };
   shellExecutions?: {
-    start(code: string, input: { background?: boolean; environmentId?: string; cwd?: string; networkAuthorizationId?: string; directoryAuthorizationId?: string } & import("@sciencediscovery/schema").ShellRecoveryOptions, signal?: AbortSignal, toolCallId?: string, runnerId?: string): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
+    start(code: string, input: { background?: boolean; environmentId?: string; cwd?: string; networkAuthorizationId?: string; directoryAuthorizationId?: string; ptcSources?: string[] } & import("@sciencediscovery/schema").ShellRecoveryOptions, signal?: AbortSignal, toolCallId?: string, runnerId?: string): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
     wait(id: string, waitMs: number, signal?: AbortSignal): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
     list(): import("@sciencediscovery/schema").AgentShellExecution[];
     get(id: string): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
@@ -674,7 +674,7 @@ export interface WorkspaceToolOptions {
     signal?: AbortSignal,
     toolCallId?: string,
     machine?: string,
-    environment?: { environmentId?: string; cwd?: string; networkAuthorizationId?: string; directoryAuthorizationId?: string },
+    environment?: { environmentId?: string; cwd?: string; networkAuthorizationId?: string; directoryAuthorizationId?: string; ptcSources?: string[] },
   ) => Promise<ShellExecutionResult>;
   executeScientific?: (
     language: ScientificLanguage,
@@ -2377,6 +2377,11 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       }, { description: "Explicit NEW continuation attempt from execution_status evidence. Same token/request returns the existing attempt, including unknown; change token only for an intentional new attempt. Runner rechecks all prerequisites; ordinary permissions still apply." })),
       network_authorization_id: Type.Optional(Type.String({ description: "One-use token returned by request_sandbox_network for this Runner, Agent and run. Use it exactly once in a new execution; never reuse a consumed, failed, or older-run token." })),
       directory_authorization_id: Type.Optional(Type.String({ description: "One-use token returned by request_directory_access for this Runner, Agent and run. Use it exactly once in a new run_shell call to mount the approved host directories read-only; never reuse a consumed, failed, or older-run token, and never combine it with network_authorization_id in the same call." })),
+      ptc_sources: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), {
+        maxItems: 16,
+        minItems: 1,
+        description: "Optional. Enable governed Programmatic Tool Calling (`sd_tools`) for the listed enabled built-in read-only MCP source IDs (e.g. [\"pubmed\", \"pdb\", \"uniprot\"]) inside this run_shell call. Independent of sandbox networkPolicy; pauses once before launch for execution-scoped pre-authorization listing the exact read-only tools. Not supported on remote SSH Runners.",
+      })),
       background: Type.Optional(Type.Boolean({ description: "Return after acceptance without waiting (unless wait_ms > 0 is also given). Only use when you have independent non-shell work (e.g. subagent tasks or file reads) to run concurrently; workspace run_shell calls serialize on one write lock." })),
       wait_ms: Type.Optional(Type.Union([Type.Integer(), Type.String({ maxLength: 32 })], {
         description: `Wait budget (default ${DEFAULT_SHELL_FOREGROUND_WAIT_MS} ms in foreground, max ${MAX_SHELL_FOREGROUND_WAIT_MS} ms), not a process timeout. Accepts an integer or a numeric string (for example "30000") within 0..${MAX_SHELL_FOREGROUND_WAIT_MS}; anything outside that range is rejected before dispatch with the field, the received value and the 0..${MAX_SHELL_FOREGROUND_WAIT_MS} bound.`,
@@ -2462,7 +2467,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
             background: params.background ?? false,
             ...(params.recovery_metadata_path ? { recoveryMetadataPath: params.recovery_metadata_path } : {}),
             ...(params.recovery_context ? { recoveryContext: params.recovery_context as import("@sciencediscovery/schema").RecoveryContext } : {}),
-            environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}), ...(params.directory_authorization_id !== undefined ? { directoryAuthorizationId: params.directory_authorization_id } : {}),
+            environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}), ...(params.directory_authorization_id !== undefined ? { directoryAuthorizationId: params.directory_authorization_id } : {}), ...(params.ptc_sources?.length ? { ptcSources: params.ptc_sources } : {}),
           }, signal, toolCallId, params.runner_id);
           const explicitWaitMs = waitMs !== undefined ? Math.max(0, waitMs) : undefined;
           // `background: true` returns on acceptance, except when the caller also
@@ -2506,7 +2511,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
         }
         if (params.background || params.wait_ms !== undefined || params.recovery_context || params.recovery_metadata_path) throw new Error("Managed Shell Execution is unavailable on this runtime");
         const result = await options.executeShell!(code, "ephemeral", signal, toolCallId, params.runner_id, {
-          environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}), ...(params.directory_authorization_id !== undefined ? { directoryAuthorizationId: params.directory_authorization_id } : {}),
+          environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}), ...(params.directory_authorization_id !== undefined ? { directoryAuthorizationId: params.directory_authorization_id } : {}), ...(params.ptc_sources?.length ? { ptcSources: params.ptc_sources } : {}),
         });
         // The command ran and returned; its exit code is the command's verdict.
         const modelView = shellExecutionModelView({ id: result.executionId, result, state: "completed" });

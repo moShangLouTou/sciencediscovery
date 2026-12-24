@@ -2257,6 +2257,12 @@ async function executeAgentRun(
       permission: requestExecution.permission,
       permissionScopeLabel: "in the Session workspace",
       provenanceRecorder,
+      ptc: {
+        broker: mcpBroker,
+        enabledSourceIds: settingsSnapshot.enabledConnectorIds,
+        projectId: session.projectId,
+        registry: mcpRegistry,
+      },
       publishRunEvent: (event) => publishRunEvent(store, sessionId, runId, event),
       runnerClient,
       ...(remoteTargets.length ? { remoteTargets } : {}),
@@ -2840,6 +2846,12 @@ async function executeAgentRun(
               permissionSubagentId: subagent.id,
               artifactPathPrefix: handoff.privateWorkspacePath,
               provenanceRecorder,
+              ptc: {
+                broker: mcpBroker,
+                enabledSourceIds: subagentConnectorIds,
+                projectId: session.projectId,
+                registry: mcpRegistry,
+              },
               publishRunEvent: (event) => publishRunEvent(store, sessionId, runId, event),
               runnerClient,
               ...(remoteTargets.length ? { remoteTargets: remoteTargets.map((target) => ({
