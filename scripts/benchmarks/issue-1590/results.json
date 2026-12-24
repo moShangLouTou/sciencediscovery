@@ -1,0 +1,521 @@
+{
+  "sessions_14x3": {
+    "sessionCount": 14,
+    "artifactsPerSession": 3,
+    "bootSettledMs": 2426,
+    "requestCounts": {
+      "total": 114,
+      "artifactOutputs": 15,
+      "artifacts": 15,
+      "artifactVersions": 45
+    },
+    "dom": {
+      "beforeClick": {
+        "panelMounted": true,
+        "panelDisplay": "none",
+        "appShellHasHiddenClass": true,
+        "outputGroups": 14,
+        "outputHeads": 14,
+        "outputHeadsExpanded": 1,
+        "outputHeadsCollapsed": 13,
+        "listRows": 3,
+        "buttonListRows": 3,
+        "totalDomNodes": 318,
+        "emptyText": null
+      },
+      "afterFirstOpen": {
+        "panelMounted": true,
+        "panelDisplay": "flex",
+        "appShellHasHiddenClass": false,
+        "outputGroups": 14,
+        "outputHeads": 14,
+        "outputHeadsExpanded": 1,
+        "outputHeadsCollapsed": 13,
+        "listRows": 3,
+        "buttonListRows": 3,
+        "totalDomNodes": 314,
+        "emptyText": null
+      },
+      "afterSearch": {
+        "panelMounted": true,
+        "panelDisplay": "flex",
+        "appShellHasHiddenClass": false,
+        "outputGroups": 4,
+        "outputHeads": 4,
+        "outputHeadsExpanded": 4,
+        "outputHeadsCollapsed": 0,
+        "listRows": 4,
+        "buttonListRows": 4,
+        "totalDomNodes": 279,
+        "emptyText": null
+      }
+    },
+    "timingsMs": {
+      "firstOpenPanelVisibleMs": 52,
+      "firstOpenRowAndPaintMs": 87,
+      "closePanelMs": 63,
+      "reopenRowAndPaintMs": 79,
+      "switchToFilesTabMs": 44,
+      "switchToArtifactsTabMs": 65,
+      "searchReportMs": 35,
+      "expandOneCollapsedGroupMs": 69
+    },
+    "traces": {
+      "firstOpen": {
+        "totalDurationMs": 46.66,
+        "scriptingMs": 34.87,
+        "layoutMs": 3.46,
+        "recalcStyleMs": 1.47,
+        "paintMs": 6.29,
+        "compositeMs": 0.56,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 300,
+          "FunctionCall": 43,
+          "RasterTask": 25,
+          "EventDispatch": 24,
+          "PrePaint": 20,
+          "RunMicrotasks": 17,
+          "UpdateLayoutTree": 7,
+          "Layerize": 6,
+          "Commit": 6,
+          "FireAnimationFrame": 4,
+          "Paint": 2,
+          "PaintImage": 2,
+          "Layout": 1
+        }
+      },
+      "reopen": {
+        "totalDurationMs": 36.32,
+        "scriptingMs": 30.23,
+        "layoutMs": 0.45,
+        "recalcStyleMs": 1.04,
+        "paintMs": 4.05,
+        "compositeMs": 0.54,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 316,
+          "FunctionCall": 47,
+          "RasterTask": 25,
+          "EventDispatch": 23,
+          "PrePaint": 19,
+          "RunMicrotasks": 15,
+          "UpdateLayoutTree": 7,
+          "Layerize": 5,
+          "Commit": 5,
+          "FireAnimationFrame": 4,
+          "Paint": 2,
+          "PaintImage": 2,
+          "Layout": 1
+        }
+      },
+      "switchToFiles": {
+        "totalDurationMs": 24.18,
+        "scriptingMs": 21.4,
+        "layoutMs": 0.31,
+        "recalcStyleMs": 0.42,
+        "paintMs": 1.49,
+        "compositeMs": 0.56,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 284,
+          "FunctionCall": 47,
+          "EventDispatch": 21,
+          "PrePaint": 15,
+          "RunMicrotasks": 11,
+          "UpdateLayoutTree": 5,
+          "RasterTask": 5,
+          "FireAnimationFrame": 4,
+          "Layerize": 4,
+          "Commit": 4,
+          "Paint": 3,
+          "Layout": 1
+        }
+      },
+      "switchToArtifacts": {
+        "totalDurationMs": 25.76,
+        "scriptingMs": 23.11,
+        "layoutMs": 0.34,
+        "recalcStyleMs": 0.41,
+        "paintMs": 1.33,
+        "compositeMs": 0.58,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 293,
+          "FunctionCall": 41,
+          "EventDispatch": 22,
+          "PrePaint": 17,
+          "RunMicrotasks": 12,
+          "UpdateLayoutTree": 6,
+          "Layerize": 5,
+          "Commit": 5,
+          "RasterTask": 5,
+          "FireAnimationFrame": 4,
+          "Paint": 4,
+          "Layout": 1
+        }
+      }
+    }
+  },
+  "sessions_35x3": {
+    "sessionCount": 35,
+    "artifactsPerSession": 3,
+    "bootSettledMs": 1657,
+    "requestCounts": {
+      "total": 219,
+      "artifactOutputs": 36,
+      "artifacts": 36,
+      "artifactVersions": 108
+    },
+    "dom": {
+      "beforeClick": {
+        "panelMounted": true,
+        "panelDisplay": "none",
+        "appShellHasHiddenClass": true,
+        "outputGroups": 35,
+        "outputHeads": 35,
+        "outputHeadsExpanded": 1,
+        "outputHeadsCollapsed": 34,
+        "listRows": 3,
+        "buttonListRows": 3,
+        "totalDomNodes": 402,
+        "emptyText": null
+      },
+      "afterFirstOpen": {
+        "panelMounted": true,
+        "panelDisplay": "flex",
+        "appShellHasHiddenClass": false,
+        "outputGroups": 35,
+        "outputHeads": 35,
+        "outputHeadsExpanded": 1,
+        "outputHeadsCollapsed": 34,
+        "listRows": 3,
+        "buttonListRows": 3,
+        "totalDomNodes": 398,
+        "emptyText": null
+      },
+      "afterSearch": {
+        "panelMounted": true,
+        "panelDisplay": "flex",
+        "appShellHasHiddenClass": false,
+        "outputGroups": 4,
+        "outputHeads": 4,
+        "outputHeadsExpanded": 4,
+        "outputHeadsCollapsed": 0,
+        "listRows": 4,
+        "buttonListRows": 4,
+        "totalDomNodes": 279,
+        "emptyText": null
+      }
+    },
+    "timingsMs": {
+      "firstOpenPanelVisibleMs": 47,
+      "firstOpenRowAndPaintMs": 68,
+      "closePanelMs": 46,
+      "reopenRowAndPaintMs": 81,
+      "switchToFilesTabMs": 45,
+      "switchToArtifactsTabMs": 68,
+      "searchReportMs": 35,
+      "expandOneCollapsedGroupMs": 67
+    },
+    "traces": {
+      "firstOpen": {
+        "totalDurationMs": 46.89,
+        "scriptingMs": 36.56,
+        "layoutMs": 2.54,
+        "recalcStyleMs": 1.31,
+        "paintMs": 5.83,
+        "compositeMs": 0.65,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 318,
+          "FunctionCall": 44,
+          "RasterTask": 25,
+          "EventDispatch": 24,
+          "PrePaint": 19,
+          "RunMicrotasks": 17,
+          "UpdateLayoutTree": 7,
+          "Layerize": 5,
+          "Commit": 5,
+          "FireAnimationFrame": 4,
+          "Paint": 2,
+          "PaintImage": 2,
+          "Layout": 1,
+          "MinorGC": 1,
+          "TimerFire": 1
+        }
+      },
+      "reopen": {
+        "totalDurationMs": 38.17,
+        "scriptingMs": 31.36,
+        "layoutMs": 0.69,
+        "recalcStyleMs": 1.16,
+        "paintMs": 4.46,
+        "compositeMs": 0.5,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 325,
+          "FunctionCall": 47,
+          "RasterTask": 25,
+          "EventDispatch": 22,
+          "PrePaint": 17,
+          "RunMicrotasks": 15,
+          "UpdateLayoutTree": 7,
+          "Layerize": 5,
+          "Commit": 5,
+          "FireAnimationFrame": 4,
+          "Paint": 2,
+          "PaintImage": 2,
+          "Layout": 1
+        }
+      },
+      "switchToFiles": {
+        "totalDurationMs": 29,
+        "scriptingMs": 25.84,
+        "layoutMs": 0.62,
+        "recalcStyleMs": 0.42,
+        "paintMs": 1.57,
+        "compositeMs": 0.55,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 291,
+          "FunctionCall": 47,
+          "EventDispatch": 20,
+          "PrePaint": 16,
+          "RunMicrotasks": 11,
+          "UpdateLayoutTree": 5,
+          "RasterTask": 5,
+          "FireAnimationFrame": 4,
+          "Layerize": 4,
+          "Commit": 4,
+          "Paint": 4,
+          "Layout": 1,
+          "MinorGC": 1
+        }
+      },
+      "switchToArtifacts": {
+        "totalDurationMs": 29.61,
+        "scriptingMs": 26.66,
+        "layoutMs": 0.6,
+        "recalcStyleMs": 0.49,
+        "paintMs": 1.32,
+        "compositeMs": 0.55,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 311,
+          "FunctionCall": 41,
+          "EventDispatch": 21,
+          "PrePaint": 16,
+          "RunMicrotasks": 13,
+          "UpdateLayoutTree": 6,
+          "Layerize": 5,
+          "Commit": 5,
+          "Paint": 5,
+          "RasterTask": 5,
+          "FireAnimationFrame": 4,
+          "Layout": 1
+        }
+      }
+    }
+  },
+  "sessions_35x10": {
+    "sessionCount": 35,
+    "artifactsPerSession": 10,
+    "bootSettledMs": 2134,
+    "requestCounts": {
+      "total": 471,
+      "artifactOutputs": 36,
+      "artifacts": 36,
+      "artifactVersions": 360
+    },
+    "dom": {
+      "beforeClick": {
+        "panelMounted": true,
+        "panelDisplay": "none",
+        "appShellHasHiddenClass": true,
+        "outputGroups": 35,
+        "outputHeads": 35,
+        "outputHeadsExpanded": 1,
+        "outputHeadsCollapsed": 34,
+        "listRows": 10,
+        "buttonListRows": 10,
+        "totalDomNodes": 437,
+        "emptyText": null
+      },
+      "afterFirstOpen": {
+        "panelMounted": true,
+        "panelDisplay": "flex",
+        "appShellHasHiddenClass": false,
+        "outputGroups": 35,
+        "outputHeads": 35,
+        "outputHeadsExpanded": 1,
+        "outputHeadsCollapsed": 34,
+        "listRows": 10,
+        "buttonListRows": 10,
+        "totalDomNodes": 433,
+        "emptyText": null
+      },
+      "afterSearch": {
+        "panelMounted": true,
+        "panelDisplay": "flex",
+        "appShellHasHiddenClass": false,
+        "outputGroups": 4,
+        "outputHeads": 4,
+        "outputHeadsExpanded": 4,
+        "outputHeadsCollapsed": 0,
+        "listRows": 4,
+        "buttonListRows": 4,
+        "totalDomNodes": 279,
+        "emptyText": null
+      }
+    },
+    "timingsMs": {
+      "firstOpenPanelVisibleMs": 49,
+      "firstOpenRowAndPaintMs": 70,
+      "closePanelMs": 63,
+      "reopenRowAndPaintMs": 78,
+      "switchToFilesTabMs": 46,
+      "switchToArtifactsTabMs": 66,
+      "searchReportMs": 32,
+      "expandOneCollapsedGroupMs": 68
+    },
+    "traces": {
+      "firstOpen": {
+        "totalDurationMs": 50.98,
+        "scriptingMs": 36.7,
+        "layoutMs": 4.25,
+        "recalcStyleMs": 1.9,
+        "paintMs": 7.64,
+        "compositeMs": 0.49,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 303,
+          "FunctionCall": 43,
+          "RasterTask": 25,
+          "EventDispatch": 24,
+          "PrePaint": 19,
+          "RunMicrotasks": 17,
+          "UpdateLayoutTree": 7,
+          "Layerize": 5,
+          "Commit": 5,
+          "FireAnimationFrame": 4,
+          "Paint": 2,
+          "PaintImage": 2,
+          "Layout": 1
+        }
+      },
+      "reopen": {
+        "totalDurationMs": 35.39,
+        "scriptingMs": 28.58,
+        "layoutMs": 0.69,
+        "recalcStyleMs": 1.2,
+        "paintMs": 4.37,
+        "compositeMs": 0.55,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 316,
+          "FunctionCall": 47,
+          "RasterTask": 25,
+          "EventDispatch": 24,
+          "PrePaint": 18,
+          "RunMicrotasks": 15,
+          "UpdateLayoutTree": 7,
+          "Layerize": 5,
+          "Commit": 5,
+          "FireAnimationFrame": 4,
+          "Paint": 2,
+          "PaintImage": 2,
+          "Layout": 1
+        }
+      },
+      "switchToFiles": {
+        "totalDurationMs": 22.63,
+        "scriptingMs": 19.72,
+        "layoutMs": 0.32,
+        "recalcStyleMs": 0.33,
+        "paintMs": 1.6,
+        "compositeMs": 0.66,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 277,
+          "FunctionCall": 47,
+          "EventDispatch": 21,
+          "PrePaint": 15,
+          "RunMicrotasks": 11,
+          "UpdateLayoutTree": 5,
+          "RasterTask": 5,
+          "FireAnimationFrame": 4,
+          "Layerize": 4,
+          "Commit": 4,
+          "Paint": 4,
+          "Layout": 1
+        }
+      },
+      "switchToArtifacts": {
+        "totalDurationMs": 31.25,
+        "scriptingMs": 28.08,
+        "layoutMs": 0.64,
+        "recalcStyleMs": 0.48,
+        "paintMs": 1.42,
+        "compositeMs": 0.64,
+        "longTasksCount": 0,
+        "longTasksMaxMs": 0,
+        "eventCounts": {
+          "RunTask": 304,
+          "FunctionCall": 41,
+          "EventDispatch": 22,
+          "PrePaint": 17,
+          "RunMicrotasks": 13,
+          "UpdateLayoutTree": 6,
+          "Layerize": 5,
+          "Commit": 5,
+          "Paint": 5,
+          "RasterTask": 5,
+          "FireAnimationFrame": 4,
+          "Layout": 1,
+          "MinorGC": 1
+        }
+      }
+    }
+  },
+  "delayed_loading_check": {
+    "delayMs": 400,
+    "duringLoad": {
+      "panelMounted": true,
+      "panelDisplay": "flex",
+      "appShellHasHiddenClass": false,
+      "outputGroups": 0,
+      "outputHeads": 0,
+      "outputHeadsExpanded": 0,
+      "outputHeadsCollapsed": 0,
+      "listRows": 0,
+      "buttonListRows": 0,
+      "totalDomNodes": 243,
+      "emptyText": "还没有产物。"
+    },
+    "afterLoad": {
+      "panelMounted": true,
+      "panelDisplay": "flex",
+      "appShellHasHiddenClass": false,
+      "outputGroups": 14,
+      "outputHeads": 14,
+      "outputHeadsExpanded": 1,
+      "outputHeadsCollapsed": 13,
+      "listRows": 3,
+      "buttonListRows": 3,
+      "totalDomNodes": 314,
+      "emptyText": null
+    }
+  }
+}

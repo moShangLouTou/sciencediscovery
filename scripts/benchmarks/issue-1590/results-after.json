@@ -1,0 +1,14 @@
+{
+  "sessions_35x10_after": {
+    "artifactOutputs": 36,
+    "artifactDirectory": 36,
+    "legacyArtifacts": 0,
+    "legacyVersions": 0,
+    "totalArtifactRequests": 72
+  },
+  "delayed_loading_after": {
+    "loadingText": "正在加载产物…",
+    "emptyCountDuring": 0,
+    "loadingCountAfter": 0
+  }
+}
