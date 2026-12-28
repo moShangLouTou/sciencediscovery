@@ -2,7 +2,7 @@ import { test as base, expect } from "./system-fixture.js";
 import { createServer } from "node:https";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, symlink, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -22,6 +22,7 @@ type GitProtocol = {
   first: Repository;
   second: Repository;
   paged: Repository;
+  symlink: Repository & { subdirectory: string };
   requests: string[];
   partial: PartialRepository;
   refused: PartialRepository;
@@ -53,6 +54,17 @@ export const test = base.extend<{}, { git: GitProtocol }>({
     };
     const first = await repository("first", ["owned-first-only"]), second = await repository("second", ["owned-second-only"]);
     const paged = await repository("paged", Array.from({ length: 1005 }, (_, index) => `owned-page-${String(index).padStart(4, "0")}`));
+    const symlinkSubdir = "owned-symlink-pkg";
+    const symlinkSource = resolve(directory, "source-symlink");
+    await mkdir(resolve(symlinkSource, symlinkSubdir, "references"), { recursive: true });
+    await writeFile(resolve(symlinkSource, symlinkSubdir, "SKILL.md"), `---\nname: ${symlinkSubdir}\ndescription: Owned symlink rejection fixture.\n---\n\n# ${symlinkSubdir}\n`);
+    await symlink("/etc/passwd", resolve(symlinkSource, symlinkSubdir, "references", "evil-link"));
+    await run("git", ["-C", symlinkSource, "init", "--initial-branch=main"]);
+    await run("git", ["-C", symlinkSource, "add", "."]);
+    await run("git", ["-C", symlinkSource, "-c", "user.name=Owned fixture", "-c", "user.email=owned@example.invalid", "commit", "-m", "Owned symlink fixture"]);
+    const symlinkCommit = (await run("git", ["-C", symlinkSource, "rev-parse", "HEAD"])).stdout.trim();
+    await run("git", ["clone", "--bare", symlinkSource, resolve(exported, "owned", "symlink.git")]);
+    const symlinkRepo = { commit: symlinkCommit, url: "", name: "symlink", subdirectory: symlinkSubdir };
     const resource = "references/calibration.txt";
     const resourceText = "Owned calibration coefficient α = 0.6275.\n";
     const filteredRepository = async (name: string): Promise<PartialRepository & { name: string }> => {
@@ -117,8 +129,8 @@ export const test = base.extend<{}, { git: GitProtocol }>({
       request.on("error", () => child.kill());
     });
     await new Promise<void>(done => server.listen(0, "127.0.0.1", done)); const port = (server.address() as { port: number }).port;
-    for (const repo of [first, second, paged, partial, refused, disconnected]) repo.url = `https://127.0.0.1:${port}/owned/${repo.name}.git`;
-    try { await use({ ca, first, second, paged, partial, refused, disconnected, requests }); }
+    for (const repo of [first, second, paged, symlinkRepo, partial, refused, disconnected]) repo.url = `https://127.0.0.1:${port}/owned/${repo.name}.git`;
+    try { await use({ ca, first, second, paged, symlink: symlinkRepo, partial, refused, disconnected, requests }); }
     finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); for (const child of children) { child.kill(); } await rm(directory, { recursive: true, force: true }); }
   }, { scope: "worker", timeout: 180_000 }],
   productEnvironment: [async ({ git }, use) => { await use({ GIT_SSL_CAINFO: git.ca }); }, { scope: "worker" }],
