@@ -169,6 +169,9 @@ export const test = base.extend<{
           token: "owned-fixture-key",
           model: "round2-local",
         });
+        if (hyperbotRuntime.env.SCIENCE_AGENT_HYPERBOT_URL) {
+          env.SCIENCE_AGENT_HYPERBOT_URL = hyperbotRuntime.env.SCIENCE_AGENT_HYPERBOT_URL;
+        }
       }
       apiChild = launchApi();
       await ready(`${origin}/health`, apiChild);
