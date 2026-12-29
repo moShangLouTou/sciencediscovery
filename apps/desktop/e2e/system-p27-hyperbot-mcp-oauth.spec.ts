@@ -26,6 +26,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY } from "../src/state/storage.js";
 import { expect, test } from "./installed-fixture.js";
 import { P0_TAGS, openSettingsTab, prepareDesktopPage } from "./system-p0-helpers.js";
 
@@ -80,10 +81,13 @@ test.describe("M12-09 packaged Windows MCP OAuth smoke", { tag: [...P0_TAGS] }, 
 
       const restarted = await product.restartApp();
       await prepareDesktopPage(restarted, product);
-      await restarted.evaluate(() => {
-        window.localStorage.setItem("sciencediscovery-desktop:guide", "1");
-        window.localStorage.setItem("sciencediscovery-desktop:locale", "zh-CN");
-      });
+      await restarted.evaluate(
+        ([guideKey, localeKey]) => {
+          window.localStorage.setItem(guideKey, "1");
+          window.localStorage.setItem(localeKey, "zh-CN");
+        },
+        [GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY] as const,
+      );
       await restarted.reload();
       await expect(restarted.locator(".app-shell")).toBeVisible({ timeout: 60_000 });
       await openSettingsTab(restarted, product, "MCP");

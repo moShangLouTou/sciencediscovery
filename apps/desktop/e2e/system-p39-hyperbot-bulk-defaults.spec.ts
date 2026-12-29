@@ -54,9 +54,14 @@ test.describe("M12-08 packaged Windows MCP defaults smoke", { tag: [...P0_TAGS] 
       const dialog = page.getByRole("dialog", { name: "设置", exact: true });
       await dialog.locator(".mcp-server-card").filter({ hasText: name }).locator("button.mcp-card-identity").click();
       let details = page.getByRole("dialog", { name: "服务器详情", exact: true });
+      const enableSaved = page.waitForResponse(
+        (res) => res.url().endsWith(`/api/mcp/servers/${serverId}`) && res.request().method() === "PUT",
+      );
       await details.getByRole("switch", { name: `${name} · 启用服务`, exact: true }).click();
+      expect((await enableSaved).status()).toBe(200);
       await expect(details.getByRole("switch", { name: `${name} · 启用服务`, exact: true })).toBeChecked();
-      await expect(details.getByText("正在保存", { exact: true })).toHaveCount(0);
+      await expect(details.locator(".mcp-card-saving")).toHaveCount(0);
+      await expect(details.getByText("保存中…", { exact: true })).toHaveCount(0);
       await details.getByRole("switch", { name: "默认使用", exact: true }).click();
 
       await expect.poll(async () => {
