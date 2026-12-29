@@ -1229,12 +1229,14 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
           return json(route, 200, { ...state.sessions[index], messages: state.sessions[index]!.messages ?? [] });
         }
         if (method === "PATCH") {
-          const patch = JSON.parse(body ?? "{}") as Partial<SessionRecord>;
+          const patch = JSON.parse(body ?? "{}") as Partial<SessionRecord> & { specialistId?: string | null };
           // Every write on the service stamps `updatedAt`, and the app leans on
           // that to drop an older copy of the record arriving out of order. A
           // mock that left the timestamp alone would let a stale replay look
           // exactly as fresh as the rename it must not undo.
-          state.sessions[index] = { ...state.sessions[index]!, ...patch, updatedAt: newUpdatedAt() };
+          const next = { ...state.sessions[index]!, ...patch, updatedAt: newUpdatedAt() };
+          if (patch.specialistId === null) delete next.specialistId;
+          state.sessions[index] = next;
           return json(route, 200, state.sessions[index]);
         }
         if (method === "DELETE") {
