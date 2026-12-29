@@ -88,6 +88,8 @@ test.describe("M12-09 packaged Windows MCP OAuth smoke", { tag: [...P0_TAGS] }, 
       await afterDetails.getByRole("button", { name: "测试", exact: true }).click();
       await expect(afterDetails.locator(".mcp-detail-tools")).toContainText("echo", { timeout: 15_000 });
     } finally {
+      await installedState.page.keyboard.press("Escape").catch(() => undefined);
+      await installedState.page.keyboard.press("Escape").catch(() => undefined);
       if (serverId) await product.api(`/api/mcp/servers/${serverId}`, undefined, "DELETE").catch(() => undefined);
       await provider.close().catch(() => undefined);
     }

@@ -96,6 +96,20 @@ async function waitForProcessExit(child: ChildProcess | undefined, timeoutMs: nu
   });
 }
 
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout(undefined), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function restartShutdown(
   browser: Browser | undefined,
   child: ChildProcess | undefined,
@@ -104,14 +118,18 @@ async function restartShutdown(
 ): Promise<boolean> {
   // Prefer a graceful Electron/Chromium close so LevelDB flushes localStorage
   // (e.g. GUIDE_STORAGE_KEY / LOCALE_STORAGE_KEY) before relaunch (#3047).
+  // Bound CDP close calls because Windows packaged Electron may stall or
+  // never ACK `Browser.close` while keeping the tray alive.
   if (browser) {
     try {
-      const cdp = await browser.newBrowserCDPSession();
-      await cdp.send("Browser.close").catch(() => undefined);
+      const cdp = await withTimeout(browser.newBrowserCDPSession(), 3_000);
+      if (cdp) {
+        await withTimeout(cdp.send("Browser.close").catch(() => undefined), 3_000);
+      }
     } catch { /* socket may drop as Electron exits */ }
-    await browser.close().catch(() => undefined);
+    await withTimeout(browser.close().catch(() => undefined), 3_000);
   }
-  const exitedGracefully = await waitForProcessExit(child, 10_000);
+  const exitedGracefully = await waitForProcessExit(child, 3_000);
   // Sweep any remaining isolated child/sidecar processes that could still hold
   // dataDir locks or loopback ports across relaunch; Chromium has already
   // flushed localStorage when exitedGracefully is true.
@@ -141,6 +159,25 @@ async function completeWizardIfPresent(page: Page, timeoutMs = 120_000): Promise
   await expect(confirmBtn).toBeVisible({ timeout: 30_000 });
   await confirmBtn.click();
   await expect.poll(() => page.url().startsWith("http://127.0.0.1:") || page.url().startsWith("http://localhost:"), { timeout: timeoutMs }).toBe(true);
+}
+
+async function bootstrapOnboarding(page: Page, waitSelector: string): Promise<void> {
+  // Re-seed GUIDE_STORAGE_KEY and default LOCALE_STORAGE_KEY (preserving any
+  // explicit locale a spec already stored) on every launch and restart so the
+  // first-run tour cannot reappear after a forced kill or origin change (#3047).
+  await page.evaluate(([guideKey, localeKey]) => {
+    window.localStorage.setItem(guideKey, "1");
+    if (!window.localStorage.getItem(localeKey)) {
+      window.localStorage.setItem(localeKey, "zh-CN");
+    }
+  }, [GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY] as const);
+  await page.reload();
+  await page.waitForSelector(".app-shell, .boot-page, .login-page, main", { timeout: 60_000 }).catch(() => {});
+  const skipLoginBtn = page.getByRole("button", { name: /暂不登录|Skip.*sign.*in/i });
+  if (await skipLoginBtn.isVisible().catch(() => false)) {
+    await skipLoginBtn.click();
+  }
+  await page.waitForSelector(waitSelector, { timeout: 60_000 });
 }
 
 async function readAuthToken(page: Page, dataDir: string): Promise<string> {
@@ -302,17 +339,7 @@ export const test = base.extend<{
       console.log(`[installed-fixture] model registered & set default: ${profile.id}`);
 
       // Dismiss onboarding / login gate and first-run guide on the installed window.
-      await currentPage.evaluate(([guideKey, localeKey]) => {
-        window.localStorage.setItem(guideKey, "1");
-        window.localStorage.setItem(localeKey, "zh-CN");
-      }, [GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY] as const);
-      await currentPage.reload();
-      await currentPage.waitForSelector(".app-shell, .boot-page, .login-page, main", { timeout: 60_000 }).catch(() => {});
-      const skipLoginBtn = currentPage.getByRole("button", { name: /暂不登录|Skip.*sign.*in/i });
-      if (await skipLoginBtn.isVisible().catch(() => false)) {
-        await skipLoginBtn.click();
-      }
-      await currentPage.waitForSelector(".app-shell, .boot-page", { timeout: 60_000 });
+      await bootstrapOnboarding(currentPage, ".app-shell, .boot-page");
       console.log(`[installed-fixture] ready: app-shell=${await currentPage.locator(".app-shell").count()}, boot-page=${await currentPage.locator(".boot-page").count()}`);
 
       let state: InstalledState;
@@ -332,6 +359,7 @@ export const test = base.extend<{
           child = next.child;
           browser = next.browser;
           currentPage = next.page;
+          await bootstrapOnboarding(currentPage, ".app-shell");
           if (state) {
             state.child = next.child;
             state.browser = next.browser;
