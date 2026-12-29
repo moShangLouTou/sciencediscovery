@@ -79,7 +79,7 @@ test.describe("M15-02 packaged Windows model and thinking persistence", { tag: [
     } finally {
       if (projectId) await product.api(`/api/projects/${projectId}`, { confirmationId: projectId }, "DELETE").catch(() => undefined);
       if (modelId) await product.api(`/api/models/${modelId}`, { replacementModelId: product.model.id }, "DELETE").catch(() => undefined);
-      await stub.close().catch(() => undefined);
+      await stub.stop().catch(() => undefined);
     }
   });
 });

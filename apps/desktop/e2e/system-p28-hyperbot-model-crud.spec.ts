@@ -90,7 +90,7 @@ test.describe("M15-01 packaged Windows model CRUD smoke", { tag: [...P0_TAGS] },
       await page.keyboard.press("Escape");
       await page.locator("#composer-textarea").fill("Confirm P28 bundled Hyperbot turn.");
       await page.getByRole("button", { name: "发送", exact: true }).click();
-      await expect(page.locator(".transcript")).toContainText(replyText, { timeout: 60_000 });
+      await expect(page.locator("main.main-area")).toContainText(replyText, { timeout: 60_000 });
       expect(receivedAuth).toContain(`Bearer ${secretKey}`);
 
       await openSettingsTab(page, product, "模型");

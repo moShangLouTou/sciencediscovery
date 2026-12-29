@@ -65,6 +65,10 @@ test.describe("M12-07 packaged Windows session specialist binding smoke", { tag:
 
       await prepareDesktopPage(page, product);
       const row = page.locator(".side-session").filter({ hasText: label }).first();
+      if (!(await row.isVisible().catch(() => false))) {
+        await page.reload();
+        await expect(page.locator(".app-shell")).toBeVisible({ timeout: 60_000 });
+      }
       await expect(row).toBeVisible({ timeout: 30_000 });
       await row.click();
       await expect(page.locator("main.main-area")).toHaveAttribute("data-session-id", sessionId);

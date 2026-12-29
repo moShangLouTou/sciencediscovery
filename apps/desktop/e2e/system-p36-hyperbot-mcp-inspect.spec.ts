@@ -63,6 +63,8 @@ test.describe("M12-05 packaged Windows MCP test & catalog smoke", { tag: [...P0_
       const details = page.getByRole("dialog", { name: "服务器详情", exact: true });
       await expect(details.getByRole("alert")).toBeVisible();
     } finally {
+      await page.keyboard.press("Escape").catch(() => undefined);
+      await page.keyboard.press("Escape").catch(() => undefined);
       if (serverId) {
         await fetch(`${product.origin}/api/mcp/servers/${serverId}`, {
           method: "DELETE",

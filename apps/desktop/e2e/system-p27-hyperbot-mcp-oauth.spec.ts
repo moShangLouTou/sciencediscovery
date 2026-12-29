@@ -80,6 +80,12 @@ test.describe("M12-09 packaged Windows MCP OAuth smoke", { tag: [...P0_TAGS] }, 
 
       const restarted = await product.restartApp();
       await prepareDesktopPage(restarted, product);
+      await restarted.evaluate(() => {
+        window.localStorage.setItem("sciencediscovery-desktop:guide", "1");
+        window.localStorage.setItem("sciencediscovery-desktop:locale", "zh-CN");
+      });
+      await restarted.reload();
+      await expect(restarted.locator(".app-shell")).toBeVisible({ timeout: 60_000 });
       await openSettingsTab(restarted, product, "MCP");
       const afterDetails = restarted.getByRole("dialog", { name: "服务器详情", exact: true });
       await restarted.locator(".mcp-server-card").filter({ hasText: name }).locator(".mcp-card-identity").click();
