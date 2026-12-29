@@ -81,6 +81,44 @@ function killIsolatedTree(userData: string, dataDir: string, pid?: number): void
   }
 }
 
+async function waitForProcessExit(child: ChildProcess | undefined, timeoutMs: number): Promise<boolean> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return true;
+  return await new Promise<boolean>((resolveExit) => {
+    const onExit = () => {
+      clearTimeout(timer);
+      resolveExit(true);
+    };
+    const timer = setTimeout(() => {
+      child.off("exit", onExit);
+      resolveExit(false);
+    }, timeoutMs);
+    child.once("exit", onExit);
+  });
+}
+
+async function restartShutdown(
+  browser: Browser | undefined,
+  child: ChildProcess | undefined,
+  userData: string,
+  dataDir: string,
+): Promise<boolean> {
+  // Prefer a graceful Electron/Chromium close so LevelDB flushes localStorage
+  // (e.g. GUIDE_STORAGE_KEY / LOCALE_STORAGE_KEY) before relaunch (#3047).
+  if (browser) {
+    try {
+      const cdp = await browser.newBrowserCDPSession();
+      await cdp.send("Browser.close").catch(() => undefined);
+    } catch { /* socket may drop as Electron exits */ }
+    await browser.close().catch(() => undefined);
+  }
+  const exitedGracefully = await waitForProcessExit(child, 10_000);
+  // Sweep any remaining isolated child/sidecar processes that could still hold
+  // dataDir locks or loopback ports across relaunch; Chromium has already
+  // flushed localStorage when exitedGracefully is true.
+  killIsolatedTree(userData, dataDir, exitedGracefully ? undefined : child?.pid);
+  return exitedGracefully;
+}
+
 async function findMainPage(browser: Browser, timeoutMs = 120_000): Promise<{ context: BrowserContext; page: Page }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -288,8 +326,8 @@ export const test = base.extend<{
         api,
         protocol,
         restartApp: async () => {
-          await browser?.close().catch(() => {});
-          killIsolatedTree(userData, dataDir, child?.pid);
+          const exitedGracefully = await restartShutdown(browser, child, userData, dataDir);
+          console.log(`[installed-fixture] restartApp gracefulExit=${exitedGracefully}`);
           const next = await launchInstalled();
           child = next.child;
           browser = next.browser;
